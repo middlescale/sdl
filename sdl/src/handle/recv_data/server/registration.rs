@@ -19,13 +19,16 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             let error_type = if registration_error_is_auth_pending(error_reason, &reason) {
                 ErrorType::AuthPending
             } else {
+                // Keep fixed-IP conflicts visible without stopping the runtime
+                // as the legacy IpAlreadyExists error packet does.
                 ErrorType::Unknown
             };
             self.callback.error(ErrorInfo::new_msg(
                 error_type,
-                format!(
-                    "registration rejected: code={}, reason={}",
-                    response.error_code, reason
+                registration_rejection_message(
+                    self.runtime.config.ip,
+                    response.error_code,
+                    &reason,
                 ),
             ));
             if should_retry_registration_with_fresh_handshake(
@@ -233,6 +236,16 @@ pub(super) fn should_retry_registration_with_fresh_handshake(
         .contains("missing required handshake capability")
 }
 
+fn registration_rejection_message(fixed_ip: Option<Ipv4Addr>, code: u32, reason: &str) -> String {
+    // Older Control versions report this conflict as a generic rejection.
+    if let Some(ip) =
+        fixed_ip.filter(|ip| reason.trim() == format!("virtual ip {ip} already in use"))
+    {
+        return format!("registration rejected: code={code}, fixed virtual IP {ip} is already in use; change or remove the configured IP");
+    }
+    format!("registration rejected: code={code}, reason={reason}")
+}
+
 pub(super) fn registration_error_is_auth_pending(
     error_reason: RegistrationErrorReason,
     reason: &str,
@@ -251,6 +264,18 @@ pub(super) fn registration_error_is_auth_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_ip_conflict_has_an_actionable_status_message() {
+        let ip = Ipv4Addr::new(10, 26, 0, 7);
+        let reason = "virtual ip 10.26.0.7 already in use";
+        assert!(registration_rejection_message(Some(ip), 1999, reason)
+            .contains("fixed virtual IP 10.26.0.7 is already in use"));
+        assert_eq!(
+            registration_rejection_message(None, 1999, reason),
+            "registration rejected: code=1999, reason=virtual ip 10.26.0.7 already in use"
+        );
+    }
 
     #[test]
     fn refresh_gateway_grant_after_registration_only_for_offline_recovery_without_grant() {

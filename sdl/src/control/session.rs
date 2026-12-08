@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -525,16 +525,32 @@ impl ControlSession {
         self.send_service_payload(transport, &[])
     }
 
+    /// Sends a registration request with the caller's explicit IP change policy.
+    /// SDL's own reconnect path uses `register_with_configured_ip_policy` instead.
     pub fn send_registration_request(
         &self,
         is_fast: bool,
         allow_ip_change: bool,
     ) -> anyhow::Result<()> {
-        let mut ip = self.config.ip;
-        let current_device = self.current_device();
-        if ip.is_none() {
-            ip = Some(current_device.virtual_ip);
-        }
+        let ip = self
+            .config
+            .ip
+            .or_else(|| Some(self.current_device().virtual_ip));
+        self.send_registration_request_for_ip(ip, is_fast, allow_ip_change)
+    }
+
+    pub(crate) fn register_with_configured_ip_policy(&self) -> anyhow::Result<()> {
+        let (ip, allow_ip_change) =
+            registration_ip_policy(self.config.ip, self.current_device().virtual_ip);
+        self.send_registration_request_for_ip(ip, false, allow_ip_change)
+    }
+
+    fn send_registration_request_for_ip(
+        &self,
+        ip: Option<Ipv4Addr>,
+        is_fast: bool,
+        allow_ip_change: bool,
+    ) -> anyhow::Result<()> {
         let online_kx_pub = self
             .data_plane
             .peer_crypto
@@ -1010,6 +1026,18 @@ fn retry_cooldown_elapsed(last_attempt_at_ms: u64, now_ms: u64, cooldown: Durati
         || now_ms.saturating_sub(last_attempt_at_ms) >= cooldown.as_millis() as u64
 }
 
+fn registration_ip_policy(
+    configured_ip: Option<Ipv4Addr>,
+    current_ip: Ipv4Addr,
+) -> (Option<Ipv4Addr>, bool) {
+    match configured_ip {
+        Some(ip) => (Some(ip), false),
+        // A resumed client prefers its last address, but Control may have
+        // reclaimed it while the device was offline.
+        None => ((!current_ip.is_unspecified()).then_some(current_ip), true),
+    }
+}
+
 fn remaining_interval(last_run: Instant, interval: Duration) -> Duration {
     interval.saturating_sub(last_run.elapsed())
 }
@@ -1030,11 +1058,34 @@ fn control_reconnect_delay(
 mod tests {
     use super::{
         control_reconnect_delay, gateway_grant_refresh_mode, next_periodic_repunch_target,
-        remaining_interval, retry_cooldown_elapsed,
+        registration_ip_policy, remaining_interval, retry_cooldown_elapsed,
     };
     use std::net::Ipv4Addr;
     use std::time::Duration;
     use std::time::Instant;
+
+    #[test]
+    fn automatic_registration_prefers_previous_ip_but_allows_reassignment() {
+        let previous_ip = Ipv4Addr::new(10, 26, 0, 7);
+        assert_eq!(
+            registration_ip_policy(None, previous_ip),
+            (Some(previous_ip), true)
+        );
+        assert_eq!(
+            registration_ip_policy(None, Ipv4Addr::UNSPECIFIED),
+            (None, true)
+        );
+    }
+
+    #[test]
+    fn fixed_registration_never_allows_reassignment() {
+        let fixed_ip = Ipv4Addr::new(10, 26, 0, 7);
+        let previous_ip = Ipv4Addr::new(10, 26, 0, 8);
+        assert_eq!(
+            registration_ip_policy(Some(fixed_ip), previous_ip),
+            (Some(fixed_ip), false)
+        );
+    }
 
     #[test]
     fn remaining_interval_sleeps_only_until_the_actual_deadline() {

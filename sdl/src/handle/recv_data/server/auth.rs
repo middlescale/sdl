@@ -56,7 +56,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             ack.user_id, ack.group, ack.device_id
         );
         self.callback.success();
-        self.register(current_device, endpoint, true)?;
+        self.register(current_device)?;
         Ok(())
     }
 

@@ -163,7 +163,7 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
                 HandshakeInfo::new_no_secret(response.version, response.capabilities);
             if self.callback.handshake(handshake_info) {
                 //没有加密，则发送注册请求
-                self.register(current_device, endpoint, false)?;
+                self.register(current_device)?;
             }
 
             return Ok(());
@@ -404,12 +404,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         Ok(())
     }
 
-    fn register(
-        &self,
-        current_device: &CurrentDeviceInfo,
-        _endpoint: TransportEndpoint,
-        allow_ip_change: bool,
-    ) -> anyhow::Result<()> {
+    fn register(&self, current_device: &CurrentDeviceInfo) -> anyhow::Result<()> {
         if current_device.status.online() {
             log::info!("已连接的不需要注册，{:?}", self.runtime.config);
             return Ok(());
@@ -417,7 +412,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         log::info!("发送注册请求，{:?}", self.runtime.config);
         self.runtime
             .control_session
-            .send_registration_request(false, allow_ip_change)?;
+            .register_with_configured_ip_policy()?;
         Ok(())
     }
 
@@ -442,7 +437,6 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 }
                 self.runtime.state.peers.crypto.clear_all();
                 self.runtime.control_session.send_handshake()?;
-                // self.register(current_device, runtime, endpoint)?;
             }
             InErrorPacket::AddressExhausted => {
                 // 地址用尽
