@@ -35,16 +35,18 @@ pub fn local_ready(enabled: bool, egress_interface: &Option<String>) -> bool {
             .unwrap_or(false)
 }
 
-fn validate_iface_name(value: &str, label: &str) -> anyhow::Result<()> {
+pub(super) fn validate_iface_name(value: &str, label: &str) -> anyhow::Result<()> {
     if value.is_empty() {
         anyhow::bail!("{label} cannot be empty");
     }
     if value.len() > 64 {
         anyhow::bail!("{label} too long");
     }
-    if !value
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '_' | '-'))
+    if value.starts_with('-')
+        || matches!(value, "." | "..")
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '_' | '-'))
     {
         anyhow::bail!("{label} contains invalid characters");
     }

@@ -55,12 +55,7 @@ pub(crate) fn add_route(name: &str, address: Ipv4Addr, netmask: Ipv4Addr) -> io:
         format!("{address}/{prefix_len}")
     };
     if let Err(ip_err) = exe_linux_ip_route_cmd(name, &route_target) {
-        let fallback_cmd = if netmask.is_broadcast() {
-            format!("route add -host {:?} {}", address, name)
-        } else {
-            format!("route add -net {}/{} {}", address, prefix_len, name)
-        };
-        if let Err(route_err) = exe_cmd(&fallback_cmd) {
+        if let Err(route_err) = run_linux_legacy_route("add", name, address, netmask) {
             return Err(io::Error::new(
                 route_err.kind(),
                 format!("ip route error: {ip_err}; fallback route error: {route_err}"),
@@ -91,12 +86,7 @@ pub(crate) fn delete_route(name: &str, address: Ipv4Addr, netmask: Ipv4Addr) -> 
         super::command_timeout::NETWORK_COMMAND_TIMEOUT,
     )?;
     if !out.status.success() {
-        let fallback_cmd = if netmask.is_broadcast() {
-            format!("route del -host {:?} {}", address, name)
-        } else {
-            format!("route del -net {}/{} {}", address, prefix_len, name)
-        };
-        if let Err(route_err) = exe_cmd(&fallback_cmd) {
+        if let Err(route_err) = run_linux_legacy_route("del", name, address, netmask) {
             return Err(io::Error::new(
                 route_err.kind(),
                 format!(
@@ -134,7 +124,34 @@ fn exe_linux_ip_route_cmd(name: &str, route_target: &str) -> io::Result<()> {
     }
     Ok(())
 }
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
+fn run_linux_legacy_route(
+    operation: &str,
+    name: &str,
+    address: Ipv4Addr,
+    netmask: Ipv4Addr,
+) -> io::Result<()> {
+    let (target_kind, target) = if netmask.is_broadcast() {
+        ("-host", address.to_string())
+    } else {
+        (
+            "-net",
+            format!("{address}/{}", u32::from(netmask).count_ones()),
+        )
+    };
+    let mut command = std::process::Command::new("route");
+    command.args([operation, target_kind, &target, name]);
+    let out = super::command_timeout::output(
+        &mut command,
+        super::command_timeout::NETWORK_COMMAND_TIMEOUT,
+    )?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("{command:?} failed: {out:?}")));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn exe_cmd(cmd: &str) -> io::Result<std::process::Output> {
     use std::process::Command;
     println!("exe cmd: {}", cmd);
