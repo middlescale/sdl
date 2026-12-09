@@ -1,4 +1,5 @@
 //! Exit-node route/DNS orchestration and platform operations.
+use super::validate_iface_name;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use anyhow::Context;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -33,24 +34,6 @@ pub fn local_ready(enabled: bool, egress_interface: &Option<String>) -> bool {
             .as_ref()
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false)
-}
-
-pub(super) fn validate_iface_name(value: &str, label: &str) -> anyhow::Result<()> {
-    if value.is_empty() {
-        anyhow::bail!("{label} cannot be empty");
-    }
-    if value.len() > 64 {
-        anyhow::bail!("{label} too long");
-    }
-    if value.starts_with('-')
-        || matches!(value, "." | "..")
-        || !value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '_' | '-'))
-    {
-        anyhow::bail!("{label} contains invalid characters");
-    }
-    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

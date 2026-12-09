@@ -38,16 +38,46 @@ pub(crate) fn exe_cmd(cmd: &str) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn add_route(name: &str, address: Ipv4Addr, netmask: Ipv4Addr) -> io::Result<()> {
-    let cmd = format!(
-        "route -n add {} -netmask {} -interface {}",
-        address, netmask, name
-    );
-    exe_cmd(&cmd)?;
+    validate_route_interface(name)?;
+    let mut command = macos_add_route_command(name, address, netmask);
+    let out = super::command_timeout::output(
+        &mut command,
+        super::command_timeout::NETWORK_COMMAND_TIMEOUT,
+    )?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("{command:?} failed: {out:?}")));
+    }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_add_route_command(
+    name: &str,
+    address: Ipv4Addr,
+    netmask: Ipv4Addr,
+) -> std::process::Command {
+    let mut command = std::process::Command::new("route");
+    command.args([
+        "-n",
+        "add",
+        &address.to_string(),
+        "-netmask",
+        &netmask.to_string(),
+        "-interface",
+        name,
+    ]);
+    command
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn validate_route_interface(name: &str) -> io::Result<()> {
+    super::validate_iface_name(name, "route interface")
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn add_route(name: &str, address: Ipv4Addr, netmask: Ipv4Addr) -> io::Result<()> {
+    validate_route_interface(name)?;
     let prefix_len = u32::from(netmask).count_ones();
     let route_target = if netmask.is_broadcast() {
         format!("{address}/32")
@@ -69,6 +99,7 @@ pub(crate) fn add_route(name: &str, address: Ipv4Addr, netmask: Ipv4Addr) -> io:
 pub(crate) fn delete_route(name: &str, address: Ipv4Addr, netmask: Ipv4Addr) -> io::Result<()> {
     use std::process::Command;
 
+    validate_route_interface(name)?;
     let prefix_len = u32::from(netmask).count_ones();
     let route_target = if netmask.is_broadcast() {
         format!("{address}/32")
@@ -151,19 +182,26 @@ fn run_linux_legacy_route(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn exe_cmd(cmd: &str) -> io::Result<std::process::Output> {
-    use std::process::Command;
-    println!("exe cmd: {}", cmd);
-    let out = super::command_timeout::output(
-        Command::new("sh").arg("-c").arg(cmd),
-        super::command_timeout::NETWORK_COMMAND_TIMEOUT,
-    )?;
-    if !out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("cmd={},out={:?}", cmd, out),
-        ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_route_passes_interface_as_a_separate_argument() {
+        let command = macos_add_route_command(
+            "utun9",
+            Ipv4Addr::new(224, 0, 0, 0),
+            Ipv4Addr::new(240, 0, 0, 0),
+        );
+        assert_eq!(command.get_program(), "route");
+        assert!(command.get_args().eq([
+            "-n",
+            "add",
+            "224.0.0.0",
+            "-netmask",
+            "240.0.0.0",
+            "-interface",
+            "utun9"
+        ]));
     }
-    Ok(out)
 }

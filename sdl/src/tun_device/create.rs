@@ -38,13 +38,34 @@ pub fn create_device(config: DeviceConfig) -> Result<Arc<SyncDevice>, ErrorInfo>
     Ok(device)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn validate_tun_name(name: &str) -> io::Result<()> {
+    crate::net::validate_iface_name(name, "TUN device name")
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    if name.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "TUN device name must be at most {} bytes",
+                libc::IFNAMSIZ - 1
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
 fn create_sync_device(config: &DeviceConfig) -> io::Result<Arc<SyncDevice>> {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = config.device_name.as_deref() {
+        validate_tun_name(name)?;
+    }
     let mut tun_builder = tun_rs::DeviceBuilder::new();
     tun_builder = tun_builder.ipv4(config.virtual_ip, config.virtual_netmask, None);
 
     match &config.device_name {
         None => {
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            #[cfg(target_os = "windows")]
             {
                 tun_builder = tun_builder.name(DEFAULT_TUN_NAME);
             }
@@ -59,52 +80,85 @@ fn create_sync_device(config: &DeviceConfig) -> io::Result<Arc<SyncDevice>> {
         tun_builder = tun_builder.metric(0).ring_capacity(4 * 1024 * 1024);
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        let device_name = config
-            .device_name
-            .clone()
-            .unwrap_or(DEFAULT_TUN_NAME.to_string());
-        delete_device(&device_name);
-        let device = tun_builder.mtu(config.mtu as u16).build_sync()?;
-        device.set_nonblocking(true)?;
-        set_device_up(&device_name)?;
-        Ok(Arc::new(device))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let device = tun_builder.mtu(config.mtu as u16).build_sync()?;
-        Ok(Arc::new(device))
-    }
+    let device = tun_builder.mtu(config.mtu as u16).build_sync()?;
+    Ok(Arc::new(device))
 }
 
 #[cfg(target_os = "linux")]
-fn delete_device(name: &str) {
-    // 删除默认网卡，此操作有风险，后续可能去除
-    use std::process::Command;
-    let cmd = format!("ip link delete {}", name);
-    let delete_tun = Command::new("sh")
-        .arg("-c")
-        .arg(&cmd)
-        .output()
-        .expect("sh exec error!");
-    if !delete_tun.status.success() {
-        log::warn!("删除网卡失败:{:?}", delete_tun);
-    }
+fn create_sync_device(config: &DeviceConfig) -> io::Result<Arc<SyncDevice>> {
+    let name = config.device_name.as_deref().unwrap_or(DEFAULT_TUN_NAME);
+    let device = open_exclusive_tun(name)?;
+    device.set_mtu(config.mtu as u16)?;
+    device.set_network_address(config.virtual_ip, config.virtual_netmask, None)?;
+    device.enabled(true)?;
+    device.set_nonblocking(true)?;
+    Ok(Arc::new(device))
 }
 
 #[cfg(target_os = "linux")]
-fn set_device_up(name: &str) -> io::Result<()> {
-    use std::process::Command;
+fn open_exclusive_tun(name: &str) -> io::Result<SyncDevice> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
 
-    let cmd = format!("ip link set dev {} up", name);
-    let out = Command::new("sh").arg("-c").arg(&cmd).output()?;
-    if !out.status.success() {
+    validate_tun_name(name)?;
+    let fd = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")?;
+    // SAFETY: a zeroed ifreq is valid, and the validated name fits with a NUL terminator.
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dest, src) in req.ifr_name.iter_mut().zip(name.bytes()) {
+        *dest = src as libc::c_char;
+    }
+    // The exclusive flag makes the kernel reject existing interfaces atomically.
+    // Do not attach to or delete a device just because its name matches.
+    req.ifr_ifru.ifru_flags =
+        (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as libc::c_short;
+    // SAFETY: the descriptor is open and req has the layout required by TUNSETIFF.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF, &mut req) } < 0 {
+        let err = io::Error::last_os_error();
         return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("cmd={},out={:?}", cmd, out),
+            err.kind(),
+            format!("cannot create exclusive TUN device {name}: {err}"),
         ));
     }
-    Ok(())
+    // SAFETY: TUNSETIFF succeeded, and ownership of the descriptor moves to SyncDevice.
+    unsafe { SyncDevice::from_fd(fd.into_raw_fd()) }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tun_names_must_fit_in_ifreq_and_cannot_be_options_or_paths() {
+        assert!(validate_tun_name("utun9").is_ok());
+        assert!(validate_tun_name("sdl-tun.2").is_ok());
+        assert!(validate_tun_name(&"a".repeat(libc::IFNAMSIZ - 1)).is_ok());
+        for invalid in ["", "-tun", "..", "a/b", "a b", "a\nb", "a%u"] {
+            assert_eq!(
+                validate_tun_name(invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            validate_tun_name(&"a".repeat(libc::IFNAMSIZ))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
+    fn linux_tun_refuses_existing_device_and_releases_its_name_on_drop() -> io::Result<()> {
+        let name = format!("sdl-x{:08x}", rand::random::<u32>());
+        let device = open_exclusive_tun(&name)?;
+        assert_eq!(device.name()?, name);
+        assert!(open_exclusive_tun(&name).is_err());
+        assert_eq!(device.name()?, name);
+        drop(device);
+        open_exclusive_tun(&name)?;
+        Ok(())
+    }
 }

@@ -7,8 +7,8 @@ use std::thread;
 use std::time::Duration;
 
 use crate::net::command_timeout::{output, NETWORK_COMMAND_TIMEOUT};
-use crate::net::exit_node::validate_iface_name;
 use crate::net::system_route::{add_route, delete_route};
+use crate::net::validate_iface_name;
 use crate::DnsProfile;
 
 const DNS_ROUTE_READY_TIMEOUT: Duration = Duration::from_secs(4);

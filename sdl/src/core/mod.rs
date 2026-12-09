@@ -161,6 +161,10 @@ impl Config {
         if name.is_empty() || name.len() > 128 {
             return Err(anyhow!("name too long"));
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(device_name) = device_name.as_deref() {
+            crate::tun_device::create::validate_tun_name(device_name)?;
+        }
         if !cipher_model.is_runtime_supported() {
             return Err(anyhow!(
                 "unsupported runtime cipher model '{}', only aes_gcm is allowed",

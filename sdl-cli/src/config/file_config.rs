@@ -691,6 +691,21 @@ server_address: https://control.middlescale.net/control
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn into_runtime_config_rejects_invalid_tun_name() {
+        let file_conf = FileConfig {
+            device_name: Some("bad name".into()),
+            ..FileConfig::default()
+        };
+        let err = file_conf
+            .into_runtime_config()
+            .expect_err("invalid device name");
+        assert!(err
+            .to_string()
+            .contains("TUN device name contains invalid characters"));
+    }
+
+    #[test]
     fn into_runtime_config_rejects_cipher_model_none() {
         let mut file_conf = FileConfig::default();
         file_conf.cipher_model = Some("none".to_string());
