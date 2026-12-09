@@ -161,27 +161,7 @@ fn validate_dns_interface(interface_name: &str) -> io::Result<()> {
 }
 
 fn routing_domain(value: &str) -> io::Result<String> {
-    let domain = value.strip_prefix('~').unwrap_or(value);
-    let domain = domain.strip_suffix('.').unwrap_or(domain);
-    // A root routing domain (`~.`) belongs to exit-node DNS, not split DNS.
-    if domain.len() <= 253
-        && domain.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-    {
-        Ok(format!("~{domain}"))
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid split DNS routing domain {value:?}"),
-        ))
-    }
+    super::split_dns_domain(value).map(|domain| format!("~{domain}"))
 }
 
 fn build_apply_commands(interface_name: &str, profile: &DnsProfile) -> io::Result<[Command; 3]> {
