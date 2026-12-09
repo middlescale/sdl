@@ -25,7 +25,7 @@ use crate::data_plane::route_manager::RouteManager;
 use crate::data_plane::route_state::RouteState;
 use crate::data_plane::runtime::DataPlaneRuntime;
 use crate::data_plane::stats::DataPlaneStats;
-use crate::handle::recv_data::RecvDataHandler;
+use crate::handle::recv_data::{PacketIngress, RecvDataHandler};
 use crate::handle::{ConnectStatus, CurrentDeviceInfo};
 use crate::nat::punch::{NatInfo, Punch};
 use crate::nat::punch_workers::{spawn_punch_workers, PunchCoordinator};
@@ -271,7 +271,7 @@ impl Sdl {
             let handler = handler.clone();
             gateway_sessions.start(stop_manager.clone(), move |mut packet, endpoint| {
                 let mut extend = [0u8; crate::protocol::BUFFER_SIZE];
-                handler.handle(&mut packet, &mut extend, endpoint);
+                handler.handle(&mut packet, &mut extend, endpoint, PacketIngress::Gateway);
             })?;
         }
 
@@ -280,7 +280,9 @@ impl Sdl {
             stop_manager.clone(),
             {
                 let handler = handler.clone();
-                move |buf, extend, endpoint| handler.handle(buf, extend, endpoint)
+                move |buf, extend, endpoint| {
+                    handler.handle(buf, extend, endpoint, PacketIngress::DirectUdp)
+                }
             },
             {
                 let runtime = runtime.clone();
@@ -369,7 +371,7 @@ impl Sdl {
                 let handler = control_handler;
                 move |mut packet, endpoint| {
                     let mut extend = [0u8; crate::protocol::BUFFER_SIZE];
-                    handler.handle(&mut packet, &mut extend, endpoint);
+                    handler.handle(&mut packet, &mut extend, endpoint, PacketIngress::Control);
                 }
             })?;
         {

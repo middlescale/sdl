@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use crate::data_plane::stats::DataPlaneStats;
 use crate::handle::now_time;
 use crate::proto::message::{GatewayAccessGrant, GatewayChannelKind};
-use crate::protocol::NetPacket;
+use crate::protocol::{service_packet, NetPacket, Protocol};
 use crate::transport::gateway_udp_channel::GatewayUdpChannel;
 use crate::transport::http2_channel::Http2Channel;
 use crate::transport::quic_channel::{PacketCallback, QuicChannel};
@@ -29,6 +29,21 @@ impl UdpStopHandle {
             let _ = stop_sender.send(());
         }
         self.stopped_receiver.recv_timeout(timeout).is_ok()
+    }
+}
+
+fn permits_gateway_packet(
+    protocol: Protocol,
+    transport_protocol: u8,
+    authenticated: impl FnOnce() -> bool,
+) -> bool {
+    match protocol {
+        Protocol::Service => {
+            service_packet::Protocol::from(transport_protocol)
+                == service_packet::Protocol::GatewayConnectAck
+        }
+        Protocol::Control | Protocol::IpTurn => authenticated(),
+        _ => false,
     }
 }
 
@@ -111,46 +126,41 @@ impl GatewaySession {
             "gateway-{}-{runtime_id}",
             sanitize_worker_name(self.endpoint)
         );
-        let endpoint = self.endpoint;
-        let stats = self.stats.clone();
+        let session = self.clone();
         let on_packet = on_packet.clone();
-        let session_active = self.active.clone();
+        let forward = move |packet: Vec<u8>, remote_endpoint| {
+            if !session.active.load() {
+                return;
+            }
+            let Ok(frame) = NetPacket::new(packet.as_slice()) else {
+                return;
+            };
+            // The transport has checked the frame. Only the ACK may get
+            // through before this session has completed its gateway handshake.
+            if !permits_gateway_packet(frame.protocol(), frame.transport_protocol(), || {
+                session.relay_ingress_available()
+            }) {
+                return;
+            }
+            session
+                .stats
+                .record_transport_down(session.endpoint.ip(), packet.len());
+            on_packet(packet, remote_endpoint);
+        };
         match &self.channel {
-            GatewayTransport::Quic(channel) => channel.start_named(
-                stop_manager.clone(),
-                &worker_name,
-                move |packet: Vec<u8>, remote_endpoint| {
-                    if !session_active.load() {
-                        return;
-                    }
-                    stats.record_transport_down(endpoint.ip(), packet.len());
-                    on_packet(packet, remote_endpoint);
-                },
-            ),
+            GatewayTransport::Quic(channel) => {
+                channel.start_named(stop_manager.clone(), &worker_name, forward)
+            }
             GatewayTransport::Https(channel) => {
-                let session_active = self.active.clone();
-                channel.start_named(
-                    stop_manager.clone(),
-                    &worker_name,
-                    move |packet: Vec<u8>, remote_endpoint| {
-                        if !session_active.load() {
-                            return;
-                        }
-                        stats.record_transport_down(endpoint.ip(), packet.len());
-                        on_packet(packet, remote_endpoint);
-                    },
-                )
+                channel.start_named(stop_manager.clone(), &worker_name, forward)
             }
             GatewayTransport::Udp(channel) => {
                 let runtime_active = Arc::new(AtomicCell::new(true));
                 let callback_runtime_active = runtime_active.clone();
-                let session_active = self.active.clone();
                 let callback: PacketCallback = Arc::new(move |packet: Vec<u8>, remote_endpoint| {
-                    if !session_active.load() || !callback_runtime_active.load() {
-                        return;
+                    if callback_runtime_active.load() {
+                        forward(packet, remote_endpoint);
                     }
-                    stats.record_transport_down(endpoint.ip(), packet.len());
-                    on_packet(packet, remote_endpoint);
                 });
                 self.start_udp(
                     stop_manager,
@@ -161,6 +171,19 @@ impl GatewaySession {
                 )
             }
         }
+    }
+
+    fn relay_ingress_available(&self) -> bool {
+        let state = self.state.lock();
+        if !state.is_available(now_time() as i64) {
+            return false;
+        }
+        let generation = match &self.channel {
+            GatewayTransport::Quic(channel) => channel.connection_generation(),
+            GatewayTransport::Https(channel) => channel.connection_generation(),
+            GatewayTransport::Udp(_) => return true,
+        };
+        generation != 0 && generation == state.authenticated_transport_generation
     }
 
     pub(super) fn start_udp(
@@ -369,6 +392,23 @@ pub(super) fn sanitize_worker_name(addr: SocketAddr) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gateway_only_admits_connect_ack_before_authentication() {
+        use super::{permits_gateway_packet, service_packet, Protocol};
+
+        let ack = service_packet::Protocol::GatewayConnectAck.into();
+        let registration = service_packet::Protocol::RegistrationResponse.into();
+        assert!(permits_gateway_packet(Protocol::Service, ack, || false));
+        assert!(!permits_gateway_packet(Protocol::IpTurn, 0, || false));
+        assert!(!permits_gateway_packet(Protocol::Control, 0, || false));
+        assert!(permits_gateway_packet(Protocol::IpTurn, 0, || true));
+        assert!(permits_gateway_packet(Protocol::Control, 0, || true));
+        assert!(!permits_gateway_packet(
+            Protocol::Service,
+            registration,
+            || true
+        ));
+    }
     use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::time::Duration;

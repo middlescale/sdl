@@ -9,7 +9,7 @@ use crate::handle::recv_data::client::ClientPacketHandler;
 use crate::handle::recv_data::server::ServerPacketHandler;
 use crate::handle::recv_data::turn::TurnPacketHandler;
 use crate::handle::{CurrentDeviceInfo, SELF_IP};
-use crate::protocol::{NetPacket, HEAD_LEN};
+use crate::protocol::{service_packet, NetPacket, Protocol, HEAD_LEN};
 use crate::transport::TransportEndpoint;
 use crate::tun_device::TunDeviceWriter;
 
@@ -20,6 +20,36 @@ mod turn;
 static STALE_PACKET_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
 static STALE_PACKET_DROP_LOG_LIMITER: OnceLock<crate::util::limit::ConcurrentRateLimiter> =
     OnceLock::new();
+
+/// Set by the receive callback, never inferred from the packet or endpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PacketIngress {
+    DirectUdp,
+    Control,
+    // GatewaySession accepts only its bootstrap ACK before authentication.
+    Gateway,
+}
+
+impl PacketIngress {
+    fn permits(
+        self,
+        protocol: Protocol,
+        transport_protocol: u8,
+        gateway_source: bool,
+        server_packet: bool,
+    ) -> bool {
+        let gateway_ack = protocol == Protocol::Service
+            && service_packet::Protocol::from(transport_protocol)
+                == service_packet::Protocol::GatewayConnectAck;
+        match self {
+            Self::DirectUdp => !gateway_source && !server_packet,
+            Self::Control => server_packet && !gateway_ack,
+            Self::Gateway => {
+                gateway_ack || matches!(protocol, Protocol::Control | Protocol::IpTurn)
+            }
+        }
+    }
+}
 
 fn log_sampled_stale_drop(head: &[u8], route_addr: std::net::SocketAddr) {
     let count = STALE_PACKET_DROP_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -47,12 +77,18 @@ pub(crate) struct RecvDataHandler<Call> {
 }
 
 impl<Call: SdlCallback> RecvDataHandler<Call> {
-    pub(crate) fn handle(&self, buf: &mut [u8], extend: &mut [u8], endpoint: TransportEndpoint) {
+    pub(crate) fn handle(
+        &self,
+        buf: &mut [u8],
+        extend: &mut [u8],
+        endpoint: TransportEndpoint,
+        ingress: PacketIngress,
+    ) {
         if buf.len() < HEAD_LEN {
             return;
         }
         //判断stun响应包
-        if endpoint.protocol.is_udp() {
+        if ingress == PacketIngress::DirectUdp {
             if let Ok(rs) = self.runtime.nat_test.recv_data(endpoint.addr, buf) {
                 if rs {
                     if self
@@ -66,7 +102,7 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
                 }
             }
         }
-        if let Err(e) = self.handle0(buf, extend, endpoint) {
+        if let Err(e) = self.handle0(buf, extend, endpoint, ingress) {
             log::error!(
                 "[{}]-{:?}-{:?}",
                 thread::current().name().unwrap_or(""),
@@ -93,6 +129,7 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
         buf: &mut [u8],
         extend: &mut [u8],
         endpoint: TransportEndpoint,
+        ingress: PacketIngress,
     ) -> anyhow::Result<()> {
         let net_packet = NetPacket::new(buf)?;
 
@@ -102,6 +139,15 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
             return Ok(());
         }
         let current_device = self.runtime.state.current_device.load();
+        let server_packet = is_control_or_service_packet(&net_packet, &current_device);
+        if !ingress.permits(
+            net_packet.protocol(),
+            net_packet.transport_protocol(),
+            current_device.is_gateway_vip(&net_packet.source()),
+            server_packet,
+        ) {
+            return Ok(());
+        }
         let dest = net_packet.destination();
         if dest == current_device.virtual_ip
             || dest.is_broadcast()
@@ -110,7 +156,7 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
             || dest.is_unspecified()
             || dest == current_device.broadcast_ip
         {
-            if is_control_or_service_packet(&net_packet, &current_device) {
+            if server_packet {
                 //服务端-客户端包
                 self.server
                     .handle(net_packet, extend, endpoint, &current_device)
@@ -132,12 +178,37 @@ fn is_control_or_service_packet<B: AsRef<[u8]>>(
     current_device: &CurrentDeviceInfo,
 ) -> bool {
     match net_packet.protocol() {
-        crate::protocol::Protocol::Service | crate::protocol::Protocol::Error => true,
-        crate::protocol::Protocol::Control => {
+        Protocol::Service | Protocol::Error => true,
+        Protocol::Control => {
             current_device.is_control_vip(&net_packet.source())
                 || current_device.is_gateway_vip(&net_packet.source())
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_payload_requires_gateway_ingress() {
+        assert!(!PacketIngress::DirectUdp.permits(Protocol::IpTurn, 0, true, false));
+        assert!(!PacketIngress::Control.permits(Protocol::IpTurn, 0, true, false));
+        assert!(PacketIngress::Gateway.permits(Protocol::IpTurn, 0, true, false));
+        assert!(PacketIngress::DirectUdp.permits(Protocol::IpTurn, 0, false, false));
+    }
+
+    #[test]
+    fn gateway_ack_and_control_service_messages_require_their_own_ingress() {
+        let ack = service_packet::Protocol::GatewayConnectAck.into();
+        let registration = service_packet::Protocol::RegistrationResponse.into();
+        assert!(PacketIngress::Gateway.permits(Protocol::Service, ack, true, true));
+        assert!(!PacketIngress::DirectUdp.permits(Protocol::Service, ack, true, true));
+        assert!(!PacketIngress::Control.permits(Protocol::Service, ack, true, true));
+        assert!(!PacketIngress::Gateway.permits(Protocol::Service, registration, true, true));
+        assert!(!PacketIngress::DirectUdp.permits(Protocol::Service, registration, false, true));
+        assert!(PacketIngress::Control.permits(Protocol::Service, registration, false, true));
     }
 }
 

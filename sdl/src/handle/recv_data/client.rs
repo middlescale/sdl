@@ -74,9 +74,6 @@ fn log_sampled_drop(
     }
 }
 
-fn requires_peer_decrypt(source: Ipv4Addr, current_device: &CurrentDeviceInfo) -> bool {
-    source != current_device.virtual_gateway
-}
 /// 处理来源于客户端的包
 #[derive(Clone)]
 pub(crate) struct ClientPacketHandler {
@@ -310,9 +307,10 @@ impl PacketHandler for ClientPacketHandler {
         current_device: &CurrentDeviceInfo,
     ) -> anyhow::Result<()> {
         let source = net_packet.source();
-        if requires_peer_decrypt(source, current_device)
-            && !self.runtime.state.peers.contains(&source)
-        {
+        // RecvDataHandler has already rejected gateway-sourced packets unless
+        // they arrived through the authenticated gateway receive path.
+        let is_peer = !current_device.is_gateway_vip(&source);
+        if is_peer && !self.runtime.state.peers.contains(&source) {
             log_sampled_drop(
                 &UNKNOWN_PEER_DROP_COUNT,
                 &UNKNOWN_PEER_DROP_LOG_LIMITER,
@@ -325,9 +323,7 @@ impl PacketHandler for ClientPacketHandler {
             );
             return Ok(());
         }
-        if requires_peer_decrypt(source, current_device)
-            && !self.decrypt_by_route(&source, endpoint, &mut net_packet)?
-        {
+        if is_peer && !self.decrypt_by_route(&source, endpoint, &mut net_packet)? {
             return Ok(());
         }
         let packet_len = net_packet.buffer().as_ref().len();
@@ -412,41 +408,6 @@ impl ClientPacketHandler {
                 .control_session()
                 .request_direct_recovery_for(peer_ip);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::requires_peer_decrypt;
-    use crate::handle::CurrentDeviceInfo;
-    use std::net::Ipv4Addr;
-
-    #[test]
-    fn virtual_gateway_packets_skip_peer_decrypt() {
-        let current_device = CurrentDeviceInfo::new(
-            Ipv4Addr::new(10, 26, 0, 3),
-            Ipv4Addr::new(255, 255, 255, 0),
-            Ipv4Addr::new(10, 26, 0, 1),
-        );
-
-        assert!(!requires_peer_decrypt(
-            Ipv4Addr::new(10, 26, 0, 1),
-            &current_device
-        ));
-    }
-
-    #[test]
-    fn peer_packets_still_require_peer_decrypt() {
-        let current_device = CurrentDeviceInfo::new(
-            Ipv4Addr::new(10, 26, 0, 3),
-            Ipv4Addr::new(255, 255, 255, 0),
-            Ipv4Addr::new(10, 26, 0, 1),
-        );
-
-        assert!(requires_peer_decrypt(
-            Ipv4Addr::new(10, 26, 0, 5),
-            &current_device
-        ));
     }
 }
 
