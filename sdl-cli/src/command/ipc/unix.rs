@@ -138,6 +138,7 @@ pub(crate) fn read_frame_with_deadline(
     stream: &UnixStream,
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
+    stream.set_nonblocking(true)?;
     read_frame(&mut DeadlineIo {
         stream,
         deadline: Instant::now() + timeout,
@@ -145,6 +146,7 @@ pub(crate) fn read_frame_with_deadline(
 }
 
 pub(crate) fn write_frame_with_deadline(stream: &UnixStream, payload: &[u8]) -> io::Result<()> {
+    stream.set_nonblocking(true)?;
     write_frame(
         &mut DeadlineIo {
             stream,
@@ -160,28 +162,61 @@ struct DeadlineIo<'a> {
 }
 
 impl DeadlineIo<'_> {
-    fn remaining(&self) -> io::Result<Duration> {
+    fn remaining_ms(&self) -> io::Result<libc::c_int> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(timed_out());
         }
-        Ok(remaining)
+        Ok(remaining
+            .as_millis()
+            .max(1)
+            .min(u128::from(libc::c_int::MAX as u32)) as libc::c_int)
+    }
+
+    fn wait_ready(&self, events: libc::c_short) -> io::Result<()> {
+        loop {
+            let timeout_ms = self.remaining_ms()?;
+            let mut pollfd = libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events,
+                revents: 0,
+            };
+            // SAFETY: pollfd points to a single valid libc::pollfd struct.
+            let rc = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+            if rc > 0 {
+                if pollfd.revents & libc::POLLNVAL != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid SDL IPC socket descriptor",
+                    ));
+                }
+                return Ok(());
+            }
+            if rc == 0 {
+                return Err(timed_out());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
     }
 
     fn operation<T>(
         &mut self,
-        mut call: impl FnMut(&UnixStream, Duration) -> io::Result<T>,
+        events: libc::c_short,
+        mut call: impl FnMut(&UnixStream) -> io::Result<T>,
     ) -> io::Result<T> {
+        // Use non-blocking I/O + poll instead of SO_RCVTIMEO/SO_SNDTIMEO:
+        // macOS returns EINVAL from setsockopt once the peer has closed its end,
+        // even when unread response bytes are still buffered.
         loop {
-            match call(self.stream, self.remaining()?) {
+            self.remaining_ms()?;
+            match call(self.stream) {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Err(timed_out())
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.wait_ready(events)?;
                 }
                 result => return result,
             }
@@ -195,19 +230,13 @@ fn timed_out() -> io::Error {
 
 impl Read for DeadlineIo<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.operation(|mut stream, remaining| {
-            stream.set_read_timeout(Some(remaining))?;
-            stream.read(buf)
-        })
+        self.operation(libc::POLLIN, |mut stream| stream.read(buf))
     }
 }
 
 impl Write for DeadlineIo<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.operation(|mut stream, remaining| {
-            stream.set_write_timeout(Some(remaining))?;
-            stream.write(buf)
-        })
+        self.operation(libc::POLLOUT, |mut stream| stream.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -228,6 +257,13 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         let (reader, writer) = UnixStream::pair().unwrap();
         write_frame_with_deadline(&writer, b"status").unwrap();
+        drop(writer);
+        assert_eq!(
+            read_frame_with_deadline(&reader, Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
         assert_eq!(
             read_frame_with_deadline(&reader, IO_TIMEOUT).unwrap(),
             b"status"
