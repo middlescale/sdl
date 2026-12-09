@@ -118,6 +118,8 @@ mod recovery_delay_tests {
 }
 
 struct ServiceManager {
+    #[cfg(any(unix, windows))]
+    service_state: Mutex<LocalServiceState>,
     config: Mutex<Config>,
     saved_config: Mutex<FileConfig>,
     runtime: Mutex<Option<Arc<Sdl>>>,
@@ -642,6 +644,8 @@ impl ServiceManager {
 
     fn new(config: Config, saved_config: FileConfig) -> Self {
         Self {
+            #[cfg(any(unix, windows))]
+            service_state: Mutex::new(read_service_state().unwrap_or_default()),
             config: Mutex::new(config),
             saved_config: Mutex::new(saved_config),
             runtime: Mutex::new(None),
@@ -662,11 +666,21 @@ impl ServiceManager {
     where
         F: FnOnce(&mut LocalServiceState),
     {
+        #[cfg(any(unix, windows))]
+        let mut state = self.service_state.lock().unwrap();
+        #[cfg(not(any(unix, windows)))]
         let mut state = read_service_state().unwrap_or_default();
         f(&mut state);
         if let Err(e) = write_service_state(&state) {
             log::warn!("write service state failed: {:?}", e);
         }
+    }
+
+    fn state_snapshot(&self) -> LocalServiceState {
+        #[cfg(any(unix, windows))]
+        return self.service_state.lock().unwrap().clone();
+        #[cfg(not(any(unix, windows)))]
+        read_service_state().unwrap_or_default()
     }
 
     fn current_config(&self) -> Config {
@@ -692,7 +706,7 @@ impl ServiceManager {
 
     fn stopped_info(&self) -> Info {
         let config = self.current_config();
-        let state = read_service_state().unwrap_or_default();
+        let state = self.state_snapshot();
         let (auth_status, auth_detail) = crate::command::describe_auth_state(&state);
         let channel_policy = match config.use_channel_type {
             UseChannelType::Relay => "relay".to_string(),
@@ -1494,7 +1508,8 @@ impl CommandHandler for ServiceCommandHandler {
     fn info(&self) -> io::Result<Info> {
         match self.0.current_runtime() {
             Ok(vnt) => {
-                let mut info = crate::command::command_info(vnt.as_ref());
+                let mut info =
+                    crate::command::command_info_from_state(vnt.as_ref(), self.0.state_snapshot());
                 let desired_name = self.0.current_config().name;
                 if info.name != desired_name {
                     info.restart_required = true;
@@ -1656,6 +1671,16 @@ impl CommandHandler for ServiceCommandHandler {
     }
 
     fn auth(&self, auth: AuthCommand) -> io::Result<String> {
+        #[cfg(any(unix, windows))]
+        let vnt = self.0.current_runtime()?;
+        #[cfg(any(unix, windows))]
+        self.0.mutate_state(|state| {
+            state.auth_pending = true;
+            state.auth_message = None;
+            state.last_error = None;
+            state.authenticated_user_id = None;
+            state.authenticated_group = None;
+        });
         {
             let mut config = self.0.config.lock().unwrap();
             config.auth_user_id = Some(auth.user_id.clone());
@@ -1667,6 +1692,7 @@ impl CommandHandler for ServiceCommandHandler {
             saved_config.user_id = Some(auth.user_id.clone());
         }
         self.0.persist_saved_config();
+        #[cfg(not(any(unix, windows)))]
         let vnt = self.0.current_runtime()?;
         vnt.request_device_auth(auth.user_id, auth.group, auth.ticket)
             .map(|_| "device auth request submitted to local service".to_string())
@@ -1677,6 +1703,11 @@ impl CommandHandler for ServiceCommandHandler {
         self.0
             .switch_user(&switch.user_id)
             .map_err(|e| io::Error::other(format!("switch failed: {e:?}")))
+    }
+
+    #[cfg(any(unix, windows))]
+    fn auth_state(&self) -> io::Result<LocalServiceState> {
+        Ok(self.0.state_snapshot())
     }
 }
 
@@ -1933,6 +1964,18 @@ impl RunningService {
                 return Err(1);
             }
         };
+        #[cfg(all(feature = "command", any(unix, windows)))]
+        let command_listener = match crate::command::ipc::bind_listener() {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!("cannot bind SDL command socket: {err}");
+                return Err(1);
+            }
+        };
+        #[cfg(any(unix, windows))]
+        if let Err(e) = write_saved_config(&saved_config) {
+            log::warn!("write saved config at service start failed: {:?}", e);
+        }
         let build_version = crate::build_version_string();
         println!("sdl-service version {}", build_version);
         log::info!("sdl-service version {}", build_version);
@@ -1963,7 +2006,12 @@ impl RunningService {
             std::thread::Builder::new()
                 .name("CommandServer".into())
                 .spawn(move || {
-                    if let Err(e) = CommandServer::new().start(ServiceCommandHandler(manager_c)) {
+                    #[cfg(any(unix, windows))]
+                    let result = CommandServer::new()
+                        .serve(command_listener, ServiceCommandHandler(manager_c));
+                    #[cfg(not(any(unix, windows)))]
+                    let result = CommandServer::new().start(ServiceCommandHandler(manager_c));
+                    if let Err(e) = result {
                         log::warn!("cmd:{:?}", e);
                     }
                 })
@@ -2018,6 +2066,17 @@ pub fn run_service_process(args: Vec<String>) -> i32 {
 }
 
 pub fn run_service_from_args(args: Vec<String>) -> i32 {
+    #[cfg(unix)]
+    {
+        if !root_check::is_app_elevated() {
+            eprintln!("Please run sdl-service as root");
+            return 1;
+        }
+        if let Err(err) = crate::cli::prepare_unix_service_dirs() {
+            eprintln!("cannot prepare SDL service directories: {err}");
+            return 1;
+        }
+    }
     if let Err(e) = crate::cli::ensure_service_device_key_path() {
         log::error!("prepare device key path failed: {:?}", e);
         println!("{}", style(format!("Error {:?}", e)).red());
@@ -2042,6 +2101,7 @@ pub(crate) fn run_service_with_shutdown(
     saved_config: FileConfig,
     shutdown_receiver: std::sync::mpsc::Receiver<()>,
 ) -> i32 {
+    #[cfg(not(any(unix, windows)))]
     if let Err(e) = write_saved_config(&saved_config) {
         log::warn!("write saved config at service start failed: {:?}", e);
     }

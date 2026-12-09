@@ -13,7 +13,7 @@ use crate::command::entity::{
 
 pub mod client;
 pub mod entity;
-mod ipc;
+pub(crate) mod ipc;
 pub mod server;
 pub mod service_state;
 
@@ -407,7 +407,13 @@ fn route_path_label(route: Option<&Route>, next_hop_is_gateway: bool) -> Option<
 }
 
 pub fn command_info(sdl: &Sdl) -> Info {
-    let service_state = service_state::read_service_state().unwrap_or_default();
+    command_info_from_state(sdl, service_state::read_service_state().unwrap_or_default())
+}
+
+pub(crate) fn command_info_from_state(
+    sdl: &Sdl,
+    service_state: service_state::LocalServiceState,
+) -> Info {
     let config = sdl.config();
     let current_device = sdl.current_device();
     let gateway_summary = sdl.gateway_session_summary();

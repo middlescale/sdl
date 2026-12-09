@@ -2,10 +2,12 @@ use crate::command::entity::{
     DeviceItem, ExitNodeItem, ExitNodeStatus, GatewayItem, Info, RouteItem, TrafficSummary,
 };
 use crate::command::ipc;
+#[cfg(not(any(unix, windows)))]
 use interprocess::local_socket::traits::ListenerExt;
 use sdl::data_plane::use_channel_type::UseChannelType;
 use serde::Deserialize;
 use std::io;
+#[cfg(any(test, not(any(unix, windows))))]
 use std::io::{Read, Write};
 use std::str::FromStr;
 
@@ -51,6 +53,13 @@ impl CommandServer {
 }
 
 pub trait CommandHandler: Send + Sync + 'static {
+    #[cfg(any(unix, windows))]
+    fn auth_state(&self) -> io::Result<crate::command::service_state::LocalServiceState> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "authentication state unavailable",
+        ))
+    }
     fn route(&self) -> io::Result<Vec<RouteItem>>;
     fn list(&self) -> io::Result<Vec<DeviceItem>>;
     fn info(&self) -> io::Result<Info>;
@@ -78,6 +87,15 @@ impl CommandServer {
         H: CommandHandler,
     {
         let listener = ipc::bind_listener()?;
+        self.serve(listener, handler)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn serve<H: CommandHandler>(
+        self,
+        listener: interprocess::local_socket::Listener,
+        handler: H,
+    ) -> io::Result<()> {
         log::info!("启动后台本地命令socket");
 
         for conn in listener.incoming() {
@@ -94,8 +112,200 @@ impl CommandServer {
         }
         Ok(())
     }
+
+    #[cfg(unix)]
+    pub(crate) fn serve<H: CommandHandler>(
+        self,
+        listener: std::os::unix::net::UnixListener,
+        handler: H,
+    ) -> io::Result<()> {
+        Self::serve_bounded(
+            || listener.accept().map(|(stream, _)| stream),
+            handler,
+            handle_unix_connection,
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn serve<H: CommandHandler>(
+        self,
+        mut listener: ipc::windows::PipeListener,
+        handler: H,
+    ) -> io::Result<()> {
+        Self::serve_bounded(|| listener.accept(), handler, handle_windows_connection)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn serve_bounded<H, S>(
+        mut accept: impl FnMut() -> io::Result<S>,
+        handler: H,
+        handle: fn(&S, &H, &std::sync::Mutex<()>) -> io::Result<()>,
+    ) -> io::Result<()>
+    where
+        H: CommandHandler,
+        S: Send + 'static,
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        const MAX_CONNECTIONS: usize = 16;
+        struct Slot(Arc<AtomicUsize>);
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+
+        let connections = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+        let mutations = Arc::new(Mutex::new(()));
+        log::info!("local command socket listening");
+        loop {
+            let stream = accept_with_retry(&mut accept, std::thread::sleep)?;
+            if connections.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                continue;
+            }
+            connections.fetch_add(1, Ordering::AcqRel);
+            let slot = Slot(connections.clone());
+            let handler = handler.clone();
+            let mutations = mutations.clone();
+            if let Err(err) = std::thread::Builder::new()
+                .name("sdl-ipc".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    // Timeouts, overload, and malformed input are not service errors.
+                    if let Err(err) = handle(&stream, handler.as_ref(), &mutations) {
+                        log::debug!("local command socket connection closed: {err}");
+                    }
+                })
+            {
+                log::warn!("could not start local command worker: {err}");
+            }
+        }
+    }
 }
 
+#[cfg(any(unix, windows))]
+fn accept_with_retry<S>(
+    accept: &mut impl FnMut() -> io::Result<S>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> io::Result<S> {
+    use std::time::Duration;
+
+    const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+    const MAX_BACKOFF: Duration = Duration::from_secs(2);
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        match accept() {
+            Ok(stream) => return Ok(stream),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if is_invalid_listener(&err) => return Err(err),
+            Err(err) => {
+                if backoff == INITIAL_BACKOFF {
+                    log::warn!("local command socket accept failed; retrying: {err}");
+                } else {
+                    log::debug!("local command socket accept still failing: {err}");
+                }
+                sleep(backoff);
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn is_invalid_listener(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    return matches!(
+        error.raw_os_error(),
+        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL)
+    );
+    #[cfg(windows)]
+    return error.raw_os_error()
+        == Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32);
+}
+
+#[cfg(unix)]
+fn handle_unix_connection<H: CommandHandler>(
+    stream: &std::os::unix::net::UnixStream,
+    handler: &H,
+    mutations: &std::sync::Mutex<()>,
+) -> io::Result<()> {
+    let uid = ipc::peer_uid(stream)?;
+    let request = ipc::read_frame_with_deadline(stream, std::time::Duration::from_secs(3))?;
+    let cmd = std::str::from_utf8(&request).map_err(io::Error::other)?;
+    let out = encode_result(authorized_command(uid == 0, cmd, handler, mutations));
+    ipc::write_frame_with_deadline(stream, out.as_bytes())
+}
+
+#[cfg(windows)]
+fn handle_windows_connection<H: CommandHandler>(
+    stream: &ipc::windows::PipeStream,
+    handler: &H,
+    mutations: &std::sync::Mutex<()>,
+) -> io::Result<()> {
+    let request = ipc::read_frame_with_deadline(stream, std::time::Duration::from_secs(3))?;
+    let cmd = std::str::from_utf8(&request)
+        .map_err(io::Error::other)?
+        .trim();
+    let authorized = !is_read_only_command(cmd) && stream.client_is_admin().unwrap_or(false);
+    let out = encode_result(authorized_command(authorized, cmd, handler, mutations));
+    ipc::windows::write_response(stream, out.as_bytes())
+}
+
+#[cfg(any(unix, windows))]
+fn is_read_only_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "status"
+            | "info"
+            | "list"
+            | "route"
+            | "gateway"
+            | "traffic"
+            | "exit_node:status"
+            | "exit_node:list"
+    )
+}
+
+#[cfg(any(unix, windows))]
+fn authorized_command<H: CommandHandler>(
+    may_manage: bool,
+    cmd: &str,
+    handler: &H,
+    mutations: &std::sync::Mutex<()>,
+) -> io::Result<String> {
+    let cmd = cmd.trim();
+    if is_read_only_command(cmd) {
+        return command(cmd, handler);
+    }
+    if !may_manage {
+        #[cfg(unix)]
+        let message = "SDL management command requires root; use sudo";
+        #[cfg(windows)]
+        let message = "SDL management command requires an elevated administrator; run PowerShell as administrator";
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    }
+    if cmd == "auth:state" {
+        return serde_yaml::to_string(&handler.auth_state()?).map_err(io::Error::other);
+    }
+    let _guard = mutations.try_lock().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another SDL management command is running; retry shortly",
+        )
+    })?;
+    command(cmd, handler)
+}
+
+fn encode_result(result: io::Result<String>) -> String {
+    result.unwrap_or_else(|err| {
+        serde_yaml::to_string(&format!("error {err}"))
+            .unwrap_or_else(|ser_err| format!("error {ser_err:?}"))
+    })
+}
+
+#[cfg(any(test, not(any(unix, windows))))]
 fn handle_connection<S, H>(conn: &mut S, handler: &H) -> io::Result<()>
 where
     S: Read + Write,
@@ -103,10 +313,7 @@ where
 {
     let frame = ipc::read_frame(conn)?;
     let cmd = std::str::from_utf8(&frame).map_err(io::Error::other)?;
-    let out = command(cmd, handler).unwrap_or_else(|e| {
-        serde_yaml::to_string(&format!("error {}", e))
-            .unwrap_or_else(|ser_err| format!("error {:?}", ser_err))
-    });
+    let out = encode_result(command(cmd, handler));
     ipc::write_frame(conn, out.as_bytes())
 }
 
@@ -202,6 +409,7 @@ where
             } else if let Some(value) = cmd.strip_prefix("auth:") {
                 match serde_json::from_str::<AuthCommand>(value.trim()) {
                     Ok(auth) => {
+                        #[cfg(not(any(unix, windows)))]
                         let _ = crate::command::service_state::clear_service_state();
                         serde_yaml::to_string(&handler.auth(auth)?)
                             .unwrap_or_else(|e| format!("error {:?}", e))
@@ -212,6 +420,7 @@ where
             } else if let Some(value) = cmd.strip_prefix("switch:") {
                 match serde_json::from_str::<SwitchCommand>(value.trim()) {
                     Ok(switch) => {
+                        #[cfg(not(any(unix, windows)))]
                         let _ = crate::command::service_state::clear_service_state();
                         serde_yaml::to_string(&handler.switch_user(switch)?)
                             .unwrap_or_else(|e| format!("error {:?}", e))
@@ -235,6 +444,107 @@ mod tests {
     use super::*;
 
     struct StubHandler;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn ipc_accept_recovers_after_interrupted_and_transient_errors() {
+        use std::time::Duration;
+
+        #[cfg(unix)]
+        let transient = io::Error::from_raw_os_error(libc::EMFILE);
+        #[cfg(windows)]
+        let transient =
+            io::Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32);
+        let mut attempts = [
+            Err(io::ErrorKind::Interrupted.into()),
+            Err(io::ErrorKind::ConnectionAborted.into()),
+            Err(transient),
+            Ok(42),
+        ]
+        .into_iter();
+        let mut delays = Vec::new();
+        assert_eq!(
+            accept_with_retry(&mut || attempts.next().unwrap(), |delay| delays.push(delay))
+                .unwrap(),
+            42
+        );
+        assert_eq!(
+            delays,
+            [Duration::from_millis(50), Duration::from_millis(100)]
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn ipc_accept_stops_if_the_listener_handle_is_invalid() {
+        #[cfg(unix)]
+        let code = libc::EBADF;
+        #[cfg(windows)]
+        let code = windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32;
+        let err = accept_with_retry::<()>(&mut || Err(io::Error::from_raw_os_error(code)), |_| {
+            panic!("invalid listener must not retry")
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(code));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn credentials_gate_commands_before_dispatch() {
+        let lock = std::sync::Mutex::new(());
+        assert!(authorized_command(false, "list", &StubHandler, &lock).is_ok());
+        for cmd in [
+            "auth:unparsed",
+            "switch:unparsed",
+            "down",
+            "exit_node:clear",
+            "gateway_set:auto",
+        ] {
+            let err = authorized_command(false, cmd, &StubHandler, &lock).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{cmd}");
+        }
+        let _held = lock.lock().unwrap();
+        assert_eq!(
+            authorized_command(true, "down", &StubHandler, &lock)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(authorized_command(false, "list", &StubHandler, &lock).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_unix_client_does_not_block_a_read_only_request() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let (idle_server, idle_client) = UnixStream::pair().unwrap();
+        let (query_server, query_client) = UnixStream::pair().unwrap();
+        let mutations = Arc::new(Mutex::new(()));
+        let idle_worker = {
+            let mutations = mutations.clone();
+            std::thread::spawn(move || {
+                handle_unix_connection(&idle_server, &StubHandler, &mutations)
+            })
+        };
+        let query_worker = std::thread::spawn(move || {
+            handle_unix_connection(&query_server, &StubHandler, &mutations)
+        });
+        ipc::write_frame_with_deadline(&query_client, b"list").unwrap();
+        let response =
+            ipc::read_frame_with_deadline(&query_client, Duration::from_secs(1)).unwrap();
+        assert!(serde_yaml::from_slice::<Vec<DeviceItem>>(&response)
+            .unwrap()
+            .is_empty());
+        drop(idle_client);
+        assert_eq!(
+            idle_worker.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        query_worker.join().unwrap().unwrap();
+    }
 
     impl CommandHandler for StubHandler {
         fn route(&self) -> io::Result<Vec<RouteItem>> {

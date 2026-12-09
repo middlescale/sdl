@@ -34,21 +34,77 @@ pub(crate) fn install_root() -> io::Result<PathBuf> {
 }
 
 pub fn app_home() -> io::Result<PathBuf> {
-    let path = install_root()?.join("env");
-    if !path.exists() {
-        std::fs::create_dir_all(&path)?;
+    #[cfg(unix)]
+    return Ok(unix_state_root()?.join("env"));
+    #[cfg(not(unix))]
+    {
+        let path = install_root()?.join("env");
+        if !path.exists() {
+            std::fs::create_dir_all(&path)?;
+        }
+        Ok(path)
     }
-    let _ = crate::fs_access::ensure_user_access(&path, 0o700);
-    Ok(path)
 }
 
 pub(crate) fn profiles_home() -> io::Result<PathBuf> {
-    let path = install_root()?.join("profiles");
-    if !path.exists() {
-        std::fs::create_dir_all(&path)?;
+    #[cfg(unix)]
+    return Ok(unix_state_root()?.join("profiles"));
+    #[cfg(not(unix))]
+    {
+        let path = install_root()?.join("profiles");
+        if !path.exists() {
+            std::fs::create_dir_all(&path)?;
+        }
+        Ok(path)
     }
-    let _ = crate::fs_access::ensure_user_access(&path, 0o700);
-    Ok(path)
+}
+
+#[cfg(unix)]
+fn unix_state_root() -> io::Result<PathBuf> {
+    match std::env::var_os("SDL_STATE_ROOT") {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => install_root(),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn command_socket_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    return PathBuf::from("/var/run/sdl");
+    #[cfg(not(target_os = "macos"))]
+    PathBuf::from("/run/sdl")
+}
+
+#[cfg(unix)]
+pub(crate) fn prepare_unix_service_dirs() -> io::Result<()> {
+    crate::fs_access::trusted_dir(&unix_state_root()?, None)?;
+    crate::fs_access::trusted_dir(&app_home()?, Some(0o700))?;
+    crate::fs_access::trusted_dir(&profiles_home()?, Some(0o700))?;
+    match crate::fs_access::read_private(&app_home()?.join("device-id")) {
+        Ok(id) if !id.trim().is_empty() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty SDL device-id; restore the original identity before starting the service",
+            ))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    if let Some(path) = std::env::var_os("SDL_DEVICE_KEY_PATH").filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+        crate::fs_access::trusted_dir(parent, None).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "SDL_DEVICE_KEY_PATH requires an existing trusted parent directory {}: {err}",
+                    parent.display()
+                ),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 pub fn parse_args_config() -> anyhow::Result<Option<(Config, config::FileConfig)>> {
@@ -75,6 +131,10 @@ fn default_service_file_config() -> config::FileConfig {
 
 fn load_service_file_config(conf: Option<&str>) -> anyhow::Result<config::FileConfig> {
     if let Some(path) = conf {
+        #[cfg(all(unix, not(test)))]
+        if crate::root_check::is_app_elevated() {
+            crate::fs_access::validate_privileged_config(std::path::Path::new(path))?;
+        }
         return config::read_file_config(path).map_err(|e| anyhow!("conf err {}", e));
     }
     if let Some(saved) = config::read_saved_file_config()? {
@@ -279,10 +339,21 @@ fn init_logging() {
     // Honor an explicit log4rs.yaml placed under app_home() (absolute path, so
     // it works even when the service CWD is not the install dir, e.g. Windows
     // services start with CWD = System32).
+    #[cfg(unix)]
+    if let Ok(path) = app_home().map(|path| path.join("log4rs.yaml")) {
+        if let Ok(config) = crate::fs_access::read_private(&path) {
+            // The root-owned directory and private file were checked before loading.
+            if !config.is_empty() && log4rs::init_file(&path, Default::default()).is_ok() {
+                return;
+            }
+        }
+    }
+    #[cfg(not(unix))]
     let yaml_path = match app_home() {
         Ok(p) => p.join("log4rs.yaml"),
         Err(_) => PathBuf::from("log4rs.yaml"),
     };
+    #[cfg(not(unix))]
     if yaml_path.exists() {
         if log4rs::init_file(&yaml_path, Default::default()).is_ok() {
             return;

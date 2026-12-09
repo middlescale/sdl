@@ -1,4 +1,5 @@
 use crate::command::client::CommandClient;
+#[cfg(not(any(unix, windows)))]
 use crate::command::service_state::read_service_state;
 use crate::console_out;
 use std::thread;
@@ -935,7 +936,14 @@ fn handle_switch(args: &[String]) -> i32 {
 fn wait_for_auth_result(user_id: &str, group: &str) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut saw_pending = false;
+    #[cfg(any(unix, windows))]
+    let mut client = CommandClient::new().map_err(|e| format!("auth state IPC failed: {e}"))?;
     while Instant::now() < deadline {
+        #[cfg(any(unix, windows))]
+        let state = client
+            .auth_state()
+            .map_err(|e| format!("auth state IPC failed: {e}"))?;
+        #[cfg(not(any(unix, windows)))]
         let state = read_service_state().map_err(|e| format!("auth state read failed: {}", e))?;
         if let Some(last_error) = state.last_error {
             return Err(format!("auth failed: {}", last_error));

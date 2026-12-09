@@ -1,5 +1,7 @@
 use fs2::FileExt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -15,6 +17,13 @@ impl ServiceInstanceGuard {
 }
 
 pub fn acquire_service_lock() -> io::Result<ServiceInstanceGuard> {
+    #[cfg(unix)]
+    let path = {
+        let dir = crate::cli::command_socket_dir();
+        crate::fs_access::trusted_dir(&dir, Some(0o755))?;
+        dir.join("service.lock")
+    };
+    #[cfg(not(unix))]
     let path = crate::cli::app_home()?.join("service.lock");
     acquire_service_lock_at(&path)
 }
@@ -26,13 +35,15 @@ fn acquire_service_lock_at(path: &Path) -> io::Result<ServiceInstanceGuard> {
         }
     }
 
+    #[cfg(unix)]
+    let mut file = crate::fs_access::open_lock_file(path)?;
+    #[cfg(not(unix))]
     let mut file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(path)?;
-    crate::fs_access::ensure_user_access(path, 0o600)?;
 
     file.try_lock_exclusive().map_err(|err| {
         io::Error::new(

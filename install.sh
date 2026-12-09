@@ -14,7 +14,7 @@ Options:
   --install-dir <dir>   Install root for binaries and env files (default: /opt/sdl)
   --link-dir <dir>      Directory for sdl/sdl-service symlinks (default: /usr/local/bin)
   --service-name <name> Service name/label basename (default: sdl-service)
-  --user <name>         Non-root user that should own env files and command.sock
+  --user <name>         Grant the user's primary group read-only IPC access
   --overwrite-config    Replace an existing env/config.json with the installer copy
   --preserve-config     Keep an existing env/config.json without prompting (default)
   -h, --help            Show this help
@@ -88,8 +88,54 @@ if [[ ! -x "${SOURCE_DIR}/sdl-service" ]]; then
   exit 1
 fi
 
-TARGET_UID="$(id -u "${TARGET_USER}")"
 TARGET_GID="$(id -g "${TARGET_USER}")"
+umask 077
+
+prepare_trusted_install_dir() {
+  local dir="$1" owner mode
+  [[ "${dir}" == /* && "${dir}/" != *'/../'* && "${dir}/" != *'/./'* ]] || {
+    echo "install directory must be an absolute path without traversal: ${dir}" >&2; exit 1;
+  }
+  if [[ "${dir}" != / ]]; then
+    prepare_trusted_install_dir "$(dirname "${dir}")"
+  fi
+  if [[ -L "${dir}" ]]; then
+    echo "refusing symlink in install directory: ${dir}" >&2; exit 1
+  fi
+  if [[ ! -e "${dir}" ]]; then
+    install -d -m 755 "${dir}"
+  fi
+  if [[ "${OS_NAME}" == Darwin ]]; then
+    owner="$(stat -f '%u' "${dir}")"
+    mode="$(stat -f '%Lp' "${dir}")"
+  else
+    owner="$(stat -c '%u' "${dir}")"
+    mode="$(stat -c '%a' "${dir}")"
+  fi
+  if [[ ! -d "${dir}" || "${owner}" != 0 ]] || (( (8#${mode} & 022) != 0 )); then
+    echo "SDL install directory and its parents must be root-owned and not writable by other users: ${dir}" >&2; exit 1
+  fi
+}
+
+seal_private_file() {
+  local path="$1" temp links
+  if [[ ! -e "${path}" && ! -L "${path}" ]]; then return 0; fi
+  if [[ -L "${path}" || ! -f "${path}" ]]; then
+    echo "refusing non-regular SDL state file: ${path}" >&2; exit 1
+  fi
+  if [[ "${OS_NAME}" == Darwin ]]; then
+    links="$(stat -f '%l' "${path}")"
+  else
+    links="$(stat -c '%h' "${path}")"
+  fi
+  if [[ "${links}" != 1 ]]; then
+    echo "refusing multiply-linked SDL state file: ${path}" >&2; exit 1
+  fi
+  # Do not elevate the old inode: a user may still hold it open for writing.
+  temp="$(mktemp "${path}.private.XXXXXX")"
+  install -o 0 -g 0 -m 600 "${path}" "${temp}"
+  mv -f "${temp}" "${path}"
+}
 
 copy_env_file_if_present() {
   local name="$1"
@@ -409,26 +455,29 @@ install_config_file_if_present() {
   log_step "Keeping existing config.json (default non-interactive behavior)"
 }
 
-apply_env_ownership() {
-  log_step "Applying env ownership for ${TARGET_USER} (${TARGET_UID}:${TARGET_GID})"
-  chown "${TARGET_UID}:${TARGET_GID}" "${INSTALL_DIR}/env"
-  chmod 700 "${INSTALL_DIR}/env"
-  chown "${TARGET_UID}:${TARGET_GID}" "${INSTALL_DIR}/profiles"
-  chmod 700 "${INSTALL_DIR}/profiles"
-  for name in config.json device-id device.key service-state.json; do
-    if [[ -f "${INSTALL_DIR}/env/${name}" ]]; then
-      chown "${TARGET_UID}:${TARGET_GID}" "${INSTALL_DIR}/env/${name}"
-      chmod 600 "${INSTALL_DIR}/env/${name}"
+seal_service_state() {
+  local dir name path
+  for dir in "${INSTALL_DIR}/env" "${INSTALL_DIR}/profiles"; do
+    if [[ -L "${dir}" || ( -e "${dir}" && ! -d "${dir}" ) ]]; then
+      echo "refusing non-directory SDL state path: ${dir}" >&2; exit 1
     fi
+    install -d -m 700 "${dir}"
+    chown 0:0 "${dir}"
+    chmod 700 "${dir}"
+  done
+  for name in config.json device-id device.key service-state.json; do
+    seal_private_file "${INSTALL_DIR}/env/${name}"
+  done
+  for path in "${INSTALL_DIR}/profiles/"*.json; do
+    seal_private_file "${path}"
   done
 }
 
 prepare_install_tree() {
   log_step "Preparing install directories under ${INSTALL_DIR}"
-  install -d -m 755 "${INSTALL_DIR}"
-  install -d -m 700 "${INSTALL_DIR}/env"
-  install -d -m 700 "${INSTALL_DIR}/profiles"
-  install -d -m 755 "${INSTALL_DIR}/log"
+  prepare_trusted_install_dir "${INSTALL_DIR}"
+  seal_service_state
+  prepare_trusted_install_dir "${INSTALL_DIR}/log"
   install -d -m 755 "${LINK_DIR}"
 
   log_step "Installing sdl and sdl-service binaries"
@@ -446,8 +495,6 @@ prepare_install_tree() {
   sanitize_profile_configs
   ensure_device_id_file
   ensure_device_key_file
-
-  apply_env_ownership
 
   log_step "Updating CLI symlinks in ${LINK_DIR}"
   ln -sfn "${INSTALL_DIR}/sdl" "${LINK_DIR}/sdl"
@@ -486,8 +533,7 @@ RestartSec=3
 TimeoutStopSec=15
 KillMode=control-group
 Environment=RUST_LOG=info
-Environment=SUDO_UID=${TARGET_UID}
-Environment=SUDO_GID=${TARGET_GID}
+Environment=SDL_IPC_QUERY_GID=${TARGET_GID}
 Environment=SDL_DEVICE_KEY_PATH=${INSTALL_DIR}/env/device.key
 
 [Install]
@@ -502,7 +548,7 @@ EOF
   echo "Installed SDL to ${INSTALL_DIR}"
   echo "Symlinked CLI tools into ${LINK_DIR}"
   echo "Started systemd service ${SERVICE_NAME}"
-  echo "env ownership user: ${TARGET_USER} (${TARGET_UID}:${TARGET_GID})"
+  echo "Read-only SDL CLI access: primary group of ${TARGET_USER} (gid ${TARGET_GID})"
 }
 
 install_launchd_service() {
@@ -545,9 +591,7 @@ install_launchd_service() {
   <dict>
     <key>RUST_LOG</key>
     <string>info</string>
-    <key>SUDO_UID</key>
-    <string>${TARGET_UID}</string>
-    <key>SUDO_GID</key>
+    <key>SDL_IPC_QUERY_GID</key>
     <string>${TARGET_GID}</string>
     <key>SDL_DEVICE_KEY_PATH</key>
     <string>${INSTALL_DIR}/env/device.key</string>
@@ -568,7 +612,7 @@ EOF
   echo "Symlinked CLI tools into ${LINK_DIR}"
   echo "Started launchd service ${launchd_label}"
   echo "Logs: ${INSTALL_DIR}/log/${SERVICE_NAME}.out.log / ${INSTALL_DIR}/log/${SERVICE_NAME}.err.log"
-  echo "env ownership user: ${TARGET_USER} (${TARGET_UID}:${TARGET_GID})"
+  echo "Read-only SDL CLI access: primary group of ${TARGET_USER} (gid ${TARGET_GID})"
 }
 
 case "${OS_NAME}" in

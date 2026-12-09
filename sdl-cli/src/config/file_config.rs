@@ -218,7 +218,6 @@ pub fn user_config_path(user_id: &str) -> std::io::Result<PathBuf> {
     if !dir.exists() {
         std::fs::create_dir_all(&dir)?;
     }
-    let _ = crate::fs_access::ensure_user_access(&dir, 0o700);
     Ok(dir.join(format!("{}.json", encode_user_id_for_path(user_id))))
 }
 
@@ -295,10 +294,9 @@ pub fn read_saved_config() -> anyhow::Result<Option<(Config, FileConfig)>> {
 
 pub fn read_saved_file_config() -> anyhow::Result<Option<FileConfig>> {
     let path = saved_config_path()?;
-    if !path.exists() {
+    let Some(contents) = read_private_config(&path)? else {
         return Ok(None);
-    }
-    let contents = std::fs::read_to_string(&path)?;
+    };
     if let Ok(active_config) = serde_yaml::from_str::<ActiveConfig>(&contents) {
         if active_config.config_version != FILE_CONFIG_VERSION {
             return Err(anyhow!(
@@ -320,10 +318,7 @@ pub fn read_saved_file_config() -> anyhow::Result<Option<FileConfig>> {
         return Ok(Some(file_conf));
     }
 
-    let file_conf = read_file_config(
-        path.to_str()
-            .ok_or_else(|| anyhow!("invalid config path"))?,
-    )?;
+    let file_conf = parse_config_str(&contents)?;
     if let Some(user_id) = file_conf.user_id.as_deref() {
         write_user_config(user_id, &file_conf)?;
         write_active_user_id(user_id)?;
@@ -341,8 +336,7 @@ pub fn write_active_user_id(user_id: &str) -> anyhow::Result<()> {
         config_version: FILE_CONFIG_VERSION,
         active_user_id: user_id.to_string(),
     })?;
-    std::fs::write(&path, contents)?;
-    crate::fs_access::ensure_user_access(&path, 0o600)?;
+    crate::fs_access::write_private(&path, contents.as_bytes())?;
     Ok(())
 }
 
@@ -355,8 +349,7 @@ pub fn write_saved_config(file_conf: &FileConfig) -> anyhow::Result<()> {
 
     let path = saved_config_path()?;
     let contents = serde_json::to_string_pretty(file_conf)?;
-    std::fs::write(&path, contents)?;
-    crate::fs_access::ensure_user_access(&path, 0o600)?;
+    crate::fs_access::write_private(&path, contents.as_bytes())?;
     Ok(())
 }
 
@@ -370,14 +363,18 @@ pub fn read_user_config(user_id: &str) -> anyhow::Result<Option<(Config, FileCon
 
 pub fn read_user_file_config(user_id: &str) -> anyhow::Result<Option<FileConfig>> {
     let path = user_config_path(user_id)?;
-    if !path.exists() {
-        return Ok(None);
+    read_private_config(&path)?
+        .as_deref()
+        .map(parse_config_str)
+        .transpose()
+}
+
+fn read_private_config(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match crate::fs_access::read_private(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
-    read_file_config(
-        path.to_str()
-            .ok_or_else(|| anyhow!("invalid config path"))?,
-    )
-    .map(Some)
 }
 
 pub fn write_user_config(user_id: &str, file_conf: &FileConfig) -> anyhow::Result<()> {
@@ -385,8 +382,7 @@ pub fn write_user_config(user_id: &str, file_conf: &FileConfig) -> anyhow::Resul
     let mut file_conf = file_conf.clone();
     file_conf.user_id = Some(user_id.to_string());
     let contents = serde_json::to_string_pretty(&file_conf)?;
-    std::fs::write(&path, contents)?;
-    crate::fs_access::ensure_user_access(&path, 0o600)?;
+    crate::fs_access::write_private(&path, contents.as_bytes())?;
     Ok(())
 }
 

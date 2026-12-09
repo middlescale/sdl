@@ -25,16 +25,15 @@ pub fn get_device_id() -> String {
             return String::new();
         }
     };
-    if let Ok(id) = std::fs::read_to_string(path_buf.as_path()) {
+    if let Ok(id) = crate::fs_access::read_private(&path_buf) {
         let id = id.trim();
         if !id.is_empty() {
             return id.to_string();
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
-    if let Err(e) = std::fs::write(&path_buf, &id) {
+    if let Err(e) = crate::fs_access::write_private(&path_buf, id.as_bytes()) {
         log::warn!("write device-id failed: {:?}", e);
     }
-    let _ = crate::fs_access::ensure_user_access(&path_buf, 0o600);
     id
 }

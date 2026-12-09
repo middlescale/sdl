@@ -109,6 +109,12 @@ impl CommandClient {
         let cmd = format!("auth:{}", serde_json::to_string(&cmd).unwrap());
         self.send_string_cmd(cmd.as_bytes())
     }
+    #[cfg(any(unix, windows))]
+    pub(crate) fn auth_state(
+        &mut self,
+    ) -> io::Result<crate::command::service_state::LocalServiceState> {
+        self.send_cmd_with_timeout(b"auth:state", std::time::Duration::from_secs(3))
+    }
     pub fn switch_user(&mut self, user_id: &str) -> io::Result<String> {
         let cmd = serde_json::json!({
             "user_id": user_id,
@@ -117,25 +123,26 @@ impl CommandClient {
         self.send_string_cmd(cmd.as_bytes())
     }
     fn send_cmd<V: DeserializeOwned>(&mut self, cmd: &[u8]) -> io::Result<V> {
-        let mut stream = ipc::connect_stream()?;
-        ipc::write_frame(&mut stream, cmd)?;
-        let response = ipc::read_frame(&mut stream)?;
-        match serde_yaml::from_slice::<V>(&response) {
-            Ok(val) => Ok(val),
-            Err(e) => {
-                log::error!(
-                    "send_cmd {:?} {:?},{:?}",
-                    std::str::from_utf8(cmd),
-                    std::str::from_utf8(&response),
-                    e
-                );
-                Err(io::Error::other(format!(
-                    "data error {:?} buf_len={}",
-                    e,
-                    response.len()
-                )))
-            }
+        #[cfg(any(unix, windows))]
+        return self.send_cmd_with_timeout(cmd, std::time::Duration::from_secs(120));
+        #[cfg(not(any(unix, windows)))]
+        {
+            let mut stream = ipc::connect_stream()?;
+            ipc::write_frame(&mut stream, cmd)?;
+            let response = ipc::read_frame(&mut stream)?;
+            decode_response(&response)
         }
+    }
+    #[cfg(any(unix, windows))]
+    fn send_cmd_with_timeout<V: DeserializeOwned>(
+        &mut self,
+        cmd: &[u8],
+        timeout: std::time::Duration,
+    ) -> io::Result<V> {
+        let stream = ipc::connect_stream()?;
+        ipc::write_frame_with_deadline(&stream, cmd)?;
+        let response = ipc::read_frame_with_deadline(&stream, timeout)?;
+        decode_response(&response)
     }
     fn send_string_cmd(&mut self, cmd: &[u8]) -> io::Result<String> {
         let value: String = self.send_cmd(cmd)?;
@@ -147,5 +154,16 @@ impl CommandClient {
     }
     pub fn suspend(&mut self) -> io::Result<String> {
         self.send_string_cmd(b"suspend")
+    }
+}
+
+fn decode_response<V: DeserializeOwned>(response: &[u8]) -> io::Result<V> {
+    match serde_yaml::from_slice::<V>(response) {
+        Ok(val) => Ok(val),
+        Err(e) => Err(io::Error::other(format!(
+            "data error {:?} buf_len={}",
+            e,
+            response.len()
+        ))),
     }
 }

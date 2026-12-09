@@ -1,47 +1,45 @@
+#[cfg(not(any(unix, windows)))]
 use interprocess::local_socket::{prelude::*, ConnectOptions, ListenerOptions, Name};
 use std::io::{self, Read, Write};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 use interprocess::local_socket::GenericFilePath;
-#[cfg(windows)]
-use interprocess::local_socket::GenericNamespaced;
 
 pub const COMMAND_MAX_MESSAGE_SIZE: usize = 65536 * 8;
 
-#[cfg(windows)]
-fn command_name() -> io::Result<Name<'static>> {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let app_home = crate::cli::app_home()?;
-    let mut hasher = DefaultHasher::new();
-    app_home.hash(&mut hasher);
-    let name = format!("sdl-command-{:016x}", hasher.finish());
-    name.to_ns_name::<GenericNamespaced>().map(Name::into_owned)
-}
-
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 fn command_name() -> io::Result<Name<'static>> {
     let path = crate::cli::app_home()?.join("command.sock");
     path.to_fs_name::<GenericFilePath>().map(Name::into_owned)
 }
 
+#[cfg(not(any(unix, windows)))]
 pub fn bind_listener() -> io::Result<LocalSocketListener> {
     let listener = ListenerOptions::new()
         .name(command_name()?)
         .try_overwrite(true)
         .create_sync()?;
-    #[cfg(not(windows))]
-    {
-        let path = crate::cli::app_home()?.join("command.sock");
-        crate::fs_access::ensure_user_access(&path, 0o600)?;
-    }
     Ok(listener)
 }
 
+#[cfg(not(any(unix, windows)))]
 pub fn connect_stream() -> io::Result<LocalSocketStream> {
     ConnectOptions::new().name(command_name()?).connect_sync()
 }
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{bind_listener, connect_stream};
+#[cfg(unix)]
+pub(crate) use unix::{peer_uid, read_frame_with_deadline, write_frame_with_deadline};
+
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(windows)]
+pub use windows::{bind_listener, connect_stream};
+#[cfg(windows)]
+pub(crate) use windows::{read_frame_with_deadline, write_frame_with_deadline};
 
 pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
     let len = payload.len();

@@ -361,7 +361,7 @@ function Copy-EnvFileIfExists([string]$name) {
 
 function Add-DirectoryAccessRule(
     [Security.AccessControl.DirectorySecurity]$Acl,
-    [string]$Identity,
+    [Security.Principal.SecurityIdentifier]$Identity,
     [Security.AccessControl.FileSystemRights]$Rights
 ) {
     $rule = New-Object Security.AccessControl.FileSystemAccessRule(
@@ -371,7 +371,7 @@ function Add-DirectoryAccessRule(
 
 function Add-FileAccessRule(
     [Security.AccessControl.FileSecurity]$Acl,
-    [string]$Identity,
+    [Security.Principal.SecurityIdentifier]$Identity,
     [Security.AccessControl.FileSystemRights]$Rights
 ) {
     $rule = New-Object Security.AccessControl.FileSystemAccessRule(
@@ -379,39 +379,30 @@ function Add-FileAccessRule(
     $Acl.AddAccessRule($rule) | Out-Null
 }
 
-function Set-SharedEnvAcl([string]$path) {
-    # The CLI and service intentionally share app_home() under <InstallDir>\env.
-    # Non-admin users need read/traverse access to compute the IPC pipe name and
-    # read local status. Writes to shared config/state are performed by the
-    # elevated service through IPC, so ordinary users do not get Modify here.
-    $acl = Get-Acl -LiteralPath $path
-    $acl.SetAccessRuleProtection($true, $false) | Out-Null
-    Add-DirectoryAccessRule $acl "NT AUTHORITY\SYSTEM" "FullControl"
-    Add-DirectoryAccessRule $acl "BUILTIN\Administrators" "FullControl"
-    Add-DirectoryAccessRule $acl "BUILTIN\Users" "ReadAndExecute"
-    $owner = New-Object Security.Principal.NTAccount("BUILTIN\Administrators")
-    $acl.SetOwner($owner)
-    Set-Acl -LiteralPath $path -AclObject $acl
-}
-
 function Set-ServicePrivateDirAcl([string]$path) {
-    $acl = Get-Acl -LiteralPath $path
+    if ((Get-Item -Force -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point as private SDL directory: $path"
+    }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false) | Out-Null
-    Add-DirectoryAccessRule $acl "NT AUTHORITY\SYSTEM" "FullControl"
-    Add-DirectoryAccessRule $acl "BUILTIN\Administrators" "FullControl"
-    $owner = New-Object Security.Principal.NTAccount("BUILTIN\Administrators")
-    $acl.SetOwner($owner)
+    Add-DirectoryAccessRule $acl ([Security.Principal.SecurityIdentifier]::new("S-1-5-18")) "FullControl"
+    $admins = [Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")
+    Add-DirectoryAccessRule $acl $admins "FullControl"
+    $acl.SetOwner($admins)
     Set-Acl -LiteralPath $path -AclObject $acl
 }
 
 function Protect-PrivateEnvFile([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return }
-    $acl = Get-Acl -LiteralPath $path
+    if ((Get-Item -Force -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point as private SDL file: $path"
+    }
+    $acl = New-Object Security.AccessControl.FileSecurity
     $acl.SetAccessRuleProtection($true, $false) | Out-Null
-    Add-FileAccessRule $acl "NT AUTHORITY\SYSTEM" "FullControl"
-    Add-FileAccessRule $acl "BUILTIN\Administrators" "FullControl"
-    $owner = New-Object Security.Principal.NTAccount("BUILTIN\Administrators")
-    $acl.SetOwner($owner)
+    Add-FileAccessRule $acl ([Security.Principal.SecurityIdentifier]::new("S-1-5-18")) "FullControl"
+    $admins = [Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")
+    Add-FileAccessRule $acl $admins "FullControl"
+    $acl.SetOwner($admins)
     Set-Acl -LiteralPath $path -AclObject $acl
 }
 
@@ -531,6 +522,17 @@ New-Item -ItemType Directory -Force -Path $envDir | Out-Null
 New-Item -ItemType Directory -Force -Path $profilesDir | Out-Null
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
+# The CLI gets state through the command pipe; it does not need to traverse env.
+try {
+    Set-ServicePrivateDirAcl $envDir
+    Set-ServicePrivateDirAcl $profilesDir
+    foreach ($name in "config.json", "device-id", "device.key", "service-state.json", "log4rs.yaml") {
+        Protect-PrivateEnvFile (Join-Path $envDir $name)
+    }
+} catch {
+    Die "Could not secure SDL service state directories: $_"
+}
+
 Log-Step "Installing sdl.exe, sdl-service.exe, wintun.dll"
 Copy-Item -LiteralPath $sdlSrc        -Destination (Join-Path $InstallDir "sdl.exe")        -Force
 Copy-Item -LiteralPath $sdlServiceSrc -Destination (Join-Path $InstallDir "sdl-service.exe") -Force
@@ -554,15 +556,6 @@ $deviceIdPath = Join-Path $envDir "device-id"
 $deviceKeyPath = Join-Path $envDir "device.key"
 Ensure-DeviceIdFile $deviceIdPath
 Ensure-DeviceKeyFile $deviceKeyPath
-
-# Allow non-admin users to run `sdl` while keeping private env files restricted.
-try {
-    Set-SharedEnvAcl $envDir
-    Set-ServicePrivateDirAcl $profilesDir
-    Protect-PrivateEnvFile $deviceKeyPath
-} catch {
-    Log-Warn "Could not update ACL on $envDir or $profilesDir : $_"
-}
 
 # --- register service ------------------------------------------------------
 $binPath = '"' + (Join-Path $InstallDir "sdl-service.exe") + '"'
@@ -602,7 +595,7 @@ Write-Host ""
 Write-Host "Installed SDL to $InstallDir"
 Write-Host "Service: $ServiceName (Automatic, delayed start, restart on failure, current status: $serviceStatus)"
 Write-Host "CLI 'sdl' is on the machine PATH (open a new shell to use it)"
-Write-Host "env dir: $envDir (service-owned state; non-admin CLI users have read/traverse access)"
+Write-Host "env dir: $envDir (private to SYSTEM and administrators; CLI queries use the command pipe)"
 Write-Host "profiles dir: $profilesDir (saved per-user profiles)"
 Write-Host "device id: $deviceIdPath (generated only when missing)"
 Write-Host "device key: $deviceKeyPath (used by service via SDL_DEVICE_KEY_PATH)"
