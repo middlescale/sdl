@@ -1,3 +1,4 @@
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -7,7 +8,6 @@ use crate::core::SdlRuntime;
 use crate::handle::callback::SdlCallback;
 use crate::handle::recv_data::client::ClientPacketHandler;
 use crate::handle::recv_data::server::ServerPacketHandler;
-use crate::handle::recv_data::turn::TurnPacketHandler;
 use crate::handle::{CurrentDeviceInfo, SELF_IP};
 use crate::protocol::{service_packet, NetPacket, Protocol, HEAD_LEN};
 use crate::transport::TransportEndpoint;
@@ -15,7 +15,6 @@ use crate::tun_device::TunDeviceWriter;
 
 mod client;
 mod server;
-mod turn;
 
 static STALE_PACKET_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
 static STALE_PACKET_DROP_LOG_LIMITER: OnceLock<crate::util::limit::ConcurrentRateLimiter> =
@@ -71,7 +70,6 @@ fn log_sampled_stale_drop(head: &[u8], route_addr: std::net::SocketAddr) {
 #[derive(Clone)]
 pub(crate) struct RecvDataHandler<Call> {
     runtime: Arc<SdlRuntime>,
-    turn: TurnPacketHandler,
     client: ClientPacketHandler,
     server: ServerPacketHandler<Call>,
 }
@@ -114,11 +112,9 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
 
     pub(crate) fn new(runtime: Arc<SdlRuntime>, device: TunDeviceWriter, callback: Call) -> Self {
         let server = ServerPacketHandler::new(runtime.clone(), device.clone(), callback);
-        let client = ClientPacketHandler::new(runtime.clone(), device.clone());
-        let turn = TurnPacketHandler::new(runtime.clone());
+        let client = ClientPacketHandler::new(runtime.clone(), device);
         Self {
             runtime,
-            turn,
             client,
             server,
         }
@@ -133,12 +129,15 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
     ) -> anyhow::Result<()> {
         let net_packet = NetPacket::new(buf)?;
 
-        let extend = NetPacket::unchecked(extend);
         if net_packet.ttl() == 0 || net_packet.origin_ttl() < net_packet.ttl() {
             log_sampled_stale_drop(net_packet.head(), endpoint.addr);
             return Ok(());
         }
         let current_device = self.runtime.state.current_device.load();
+        // Clients terminate overlay packets; transit traffic belongs on a gateway.
+        if !is_local_destination(net_packet.destination(), &current_device) {
+            return Ok(());
+        }
         let server_packet = is_control_or_service_packet(&net_packet, &current_device);
         if !ingress.permits(
             net_packet.protocol(),
@@ -148,29 +147,24 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
         ) {
             return Ok(());
         }
-        let dest = net_packet.destination();
-        if dest == current_device.virtual_ip
-            || dest.is_broadcast()
-            || dest.is_multicast()
-            || dest == SELF_IP
-            || dest.is_unspecified()
-            || dest == current_device.broadcast_ip
-        {
-            if server_packet {
-                //服务端-客户端包
-                self.server
-                    .handle(net_packet, extend, endpoint, &current_device)
-            } else {
-                //客户端-客户端包
-                self.client
-                    .handle(net_packet, extend, endpoint, &current_device)
-            }
+        let extend = NetPacket::unchecked(extend);
+        if server_packet {
+            self.server
+                .handle(net_packet, extend, endpoint, &current_device)
         } else {
-            //转发包
-            self.turn
+            self.client
                 .handle(net_packet, extend, endpoint, &current_device)
         }
     }
+}
+
+fn is_local_destination(dest: Ipv4Addr, current_device: &CurrentDeviceInfo) -> bool {
+    dest == current_device.virtual_ip
+        || dest.is_broadcast()
+        || dest.is_multicast()
+        || dest == SELF_IP
+        || dest.is_unspecified()
+        || dest == current_device.broadcast_ip
 }
 
 fn is_control_or_service_packet<B: AsRef<[u8]>>(
@@ -190,6 +184,32 @@ fn is_control_or_service_packet<B: AsRef<[u8]>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_dispatch_accepts_local_destinations_but_rejects_transit_unicast() {
+        let local_ip = Ipv4Addr::new(10, 26, 0, 3);
+        let gateway_ip = Ipv4Addr::new(10, 26, 0, 1);
+        let device = CurrentDeviceInfo::new(local_ip, Ipv4Addr::new(255, 255, 255, 0), gateway_ip);
+        for dest in [
+            local_ip,
+            Ipv4Addr::BROADCAST,
+            device.broadcast_ip,
+            Ipv4Addr::new(224, 0, 0, 251),
+            SELF_IP,
+            Ipv4Addr::UNSPECIFIED,
+        ] {
+            assert!(
+                is_local_destination(dest, &device),
+                "local destination: {dest}"
+            );
+        }
+        for dest in [gateway_ip, Ipv4Addr::new(10, 26, 0, 5)] {
+            assert!(
+                !is_local_destination(dest, &device),
+                "transit destination: {dest}"
+            );
+        }
+    }
 
     #[test]
     fn gateway_payload_requires_gateway_ingress() {
