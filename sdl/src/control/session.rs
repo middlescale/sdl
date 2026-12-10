@@ -86,6 +86,7 @@ pub struct ControlSession {
     data_plane_stats: DataPlaneStats,
     nat_test: NatTest,
     negotiated_capabilities: Arc<RwLock<HashSet<String>>>,
+    registration_nonce: Arc<RwLock<Option<Vec<u8>>>>,
     last_control_packet_at_ms: Arc<AtomicU64>,
     unanswered_heartbeats: Arc<std::sync::atomic::AtomicU32>,
     reconnect_failure_count: Arc<std::sync::atomic::AtomicU32>,
@@ -113,6 +114,7 @@ impl ControlSession {
             data_plane_stats,
             nat_test,
             negotiated_capabilities,
+            registration_nonce: Arc::new(RwLock::new(None)),
             last_control_packet_at_ms: Arc::new(AtomicU64::new(0)),
             unanswered_heartbeats: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             reconnect_failure_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -557,11 +559,32 @@ impl ControlSession {
             .ensure_online_session_key()
             .public_key()
             .to_vec();
+        let registration_signature = match self
+            .registration_nonce
+            .read()
+            .clone()
+            .filter(|nonce| !nonce.is_empty())
+        {
+            Some(nonce) => build_registration_signature(
+                &self.config.device_id,
+                &self.config.device_pub_key,
+                &self.config.token,
+                &online_kx_pub,
+                &nonce,
+            )?,
+            None => {
+                log::warn!(
+                    "control handshake did not provide registration_nonce; sending legacy unsigned registration request"
+                );
+                Vec::new()
+            }
+        };
         let packet = registrar::registration_request_packet(
             self.config.token.clone(),
             self.config.device_id.clone(),
             self.config.device_pub_key.clone(),
             online_kx_pub,
+            registration_signature,
             self.config.name.clone(),
             ip,
             is_fast,
@@ -672,8 +695,13 @@ impl ControlSession {
         negotiated.extend(capabilities.iter().cloned());
     }
 
+    pub fn set_registration_nonce(&self, nonce: Vec<u8>) {
+        *self.registration_nonce.write() = (!nonce.is_empty()).then_some(nonce);
+    }
+
     fn clear_negotiated_capabilities(&self) {
         self.negotiated_capabilities.write().clear();
+        *self.registration_nonce.write() = None;
     }
 
     fn has_capability(&self, capability: &str) -> bool {
@@ -894,6 +922,50 @@ impl ControlSession {
             }
         }
     }
+}
+
+const REGISTRATION_PROOF_DOMAIN: &[u8] = b"sdl-registration-proof-v1";
+
+fn build_registration_signed_payload(
+    nonce: &[u8],
+    group: &str,
+    device_id: &str,
+    device_pub_key: &[u8],
+    online_kx_pub: &[u8],
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(
+        REGISTRATION_PROOF_DOMAIN.len()
+            + nonce.len()
+            + group.len()
+            + device_id.len()
+            + device_pub_key.len()
+            + online_kx_pub.len()
+            + 24,
+    );
+    append_len_prefixed(&mut payload, REGISTRATION_PROOF_DOMAIN);
+    append_len_prefixed(&mut payload, nonce);
+    append_len_prefixed(&mut payload, group.as_bytes());
+    append_len_prefixed(&mut payload, device_id.as_bytes());
+    append_len_prefixed(&mut payload, device_pub_key);
+    append_len_prefixed(&mut payload, online_kx_pub);
+    payload
+}
+
+fn build_registration_signature(
+    device_id: &str,
+    device_pub_key: &[u8],
+    group: &str,
+    online_kx_pub: &[u8],
+    nonce: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let payload = build_registration_signed_payload(
+        nonce,
+        group,
+        device_id,
+        device_pub_key,
+        online_kx_pub,
+    );
+    sign_device_payload(device_id, &payload)
 }
 
 fn build_device_auth_signature(

@@ -15,6 +15,7 @@ pub fn registration_request_packet(
     device_id: String,
     device_pub_key: Vec<u8>,
     online_kx_pub: Vec<u8>,
+    registration_signature: Vec<u8>,
     name: String,
     ip: Option<Ipv4Addr>,
     is_fast: bool,
@@ -25,6 +26,7 @@ pub fn registration_request_packet(
     request.device_id = device_id;
     request.device_pub_key = device_pub_key;
     request.online_kx_pub = online_kx_pub;
+    request.registration_signature = registration_signature;
     request.name = name;
     if let Some(ip) = ip {
         request.virtual_ip = ip.into();
@@ -155,6 +157,7 @@ mod tests {
             "dev-1".to_string(),
             vec![1, 2, 3],
             vec![4, 5, 6],
+            vec![7; 64],
             "node-1".to_string(),
             Some(virtual_ip),
             false,
@@ -164,6 +167,7 @@ mod tests {
 
         let request = RegistrationRequest::parse_from_bytes(packet.payload()).unwrap();
         assert_eq!(Ipv4Addr::from(request.virtual_ip), virtual_ip);
+        assert_eq!(request.registration_signature, vec![7; 64]);
         assert!(request.allow_ip_change);
         assert!(!request.is_fast);
     }
@@ -175,6 +179,7 @@ mod tests {
             "dev-1".to_string(),
             vec![1, 2, 3],
             vec![4, 5, 6],
+            vec![8; 64],
             "node-1".to_string(),
             None,
             false,
@@ -184,6 +189,7 @@ mod tests {
 
         let request = RegistrationRequest::parse_from_bytes(packet.payload()).unwrap();
         assert_eq!(request.virtual_ip, 0);
+        assert_eq!(request.registration_signature, vec![8; 64]);
         assert!(!request.allow_ip_change);
     }
 }

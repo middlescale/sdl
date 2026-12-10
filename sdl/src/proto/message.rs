@@ -194,6 +194,8 @@ pub struct HandshakeResponse {
     pub key_finger: ::std::string::String,
     // @@protoc_insertion_point(field:HandshakeResponse.capabilities)
     pub capabilities: ::std::vec::Vec<::std::string::String>,
+    // @@protoc_insertion_point(field:HandshakeResponse.registration_nonce)
+    pub registration_nonce: ::std::vec::Vec<u8>,
     // special fields
     // @@protoc_insertion_point(special_field:HandshakeResponse.special_fields)
     pub special_fields: ::protobuf::SpecialFields,
@@ -211,7 +213,7 @@ impl HandshakeResponse {
     }
 
     fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
-        let mut fields = ::std::vec::Vec::with_capacity(4);
+        let mut fields = ::std::vec::Vec::with_capacity(5);
         let mut oneofs = ::std::vec::Vec::with_capacity(0);
         fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
             "version",
@@ -232,6 +234,11 @@ impl HandshakeResponse {
             "capabilities",
             |m: &HandshakeResponse| { &m.capabilities },
             |m: &mut HandshakeResponse| { &mut m.capabilities },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "registration_nonce",
+            |m: &HandshakeResponse| { &m.registration_nonce },
+            |m: &mut HandshakeResponse| { &mut m.registration_nonce },
         ));
         ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<HandshakeResponse>(
             "HandshakeResponse",
@@ -263,6 +270,9 @@ impl ::protobuf::Message for HandshakeResponse {
                 42 => {
                     self.capabilities.push(is.read_string()?);
                 },
+                50 => {
+                    self.registration_nonce = is.read_bytes()?;
+                },
                 tag => {
                     ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                 },
@@ -287,6 +297,9 @@ impl ::protobuf::Message for HandshakeResponse {
         for value in &self.capabilities {
             my_size += ::protobuf::rt::string_size(5, &value);
         };
+        if !self.registration_nonce.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(6, &self.registration_nonce);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
         self.special_fields.cached_size().set(my_size as u32);
         my_size
@@ -305,6 +318,9 @@ impl ::protobuf::Message for HandshakeResponse {
         for v in &self.capabilities {
             os.write_string(5, &v)?;
         };
+        if !self.registration_nonce.is_empty() {
+            os.write_bytes(6, &self.registration_nonce)?;
+        }
         os.write_unknown_fields(self.special_fields.unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -326,6 +342,7 @@ impl ::protobuf::Message for HandshakeResponse {
         self.public_key.clear();
         self.key_finger.clear();
         self.capabilities.clear();
+        self.registration_nonce.clear();
         self.special_fields.clear();
     }
 
@@ -335,6 +352,7 @@ impl ::protobuf::Message for HandshakeResponse {
             public_key: ::std::vec::Vec::new(),
             key_finger: ::std::string::String::new(),
             capabilities: ::std::vec::Vec::new(),
+            registration_nonce: ::std::vec::Vec::new(),
             special_fields: ::protobuf::SpecialFields::new(),
         };
         &instance
@@ -380,6 +398,8 @@ pub struct RegistrationRequest {
     pub device_pub_key: ::std::vec::Vec<u8>,
     // @@protoc_insertion_point(field:RegistrationRequest.online_kx_pub)
     pub online_kx_pub: ::std::vec::Vec<u8>,
+    // @@protoc_insertion_point(field:RegistrationRequest.registration_signature)
+    pub registration_signature: ::std::vec::Vec<u8>,
     // special fields
     // @@protoc_insertion_point(special_field:RegistrationRequest.special_fields)
     pub special_fields: ::protobuf::SpecialFields,
@@ -397,7 +417,7 @@ impl RegistrationRequest {
     }
 
     fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
-        let mut fields = ::std::vec::Vec::with_capacity(9);
+        let mut fields = ::std::vec::Vec::with_capacity(10);
         let mut oneofs = ::std::vec::Vec::with_capacity(0);
         fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
             "token",
@@ -444,6 +464,11 @@ impl RegistrationRequest {
             |m: &RegistrationRequest| { &m.online_kx_pub },
             |m: &mut RegistrationRequest| { &mut m.online_kx_pub },
         ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "registration_signature",
+            |m: &RegistrationRequest| { &m.registration_signature },
+            |m: &mut RegistrationRequest| { &mut m.registration_signature },
+        ));
         ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<RegistrationRequest>(
             "RegistrationRequest",
             fields,
@@ -489,6 +514,9 @@ impl ::protobuf::Message for RegistrationRequest {
                 90 => {
                     self.online_kx_pub = is.read_bytes()?;
                 },
+                98 => {
+                    self.registration_signature = is.read_bytes()?;
+                },
                 tag => {
                     ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                 },
@@ -528,6 +556,9 @@ impl ::protobuf::Message for RegistrationRequest {
         if !self.online_kx_pub.is_empty() {
             my_size += ::protobuf::rt::bytes_size(11, &self.online_kx_pub);
         }
+        if !self.registration_signature.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(12, &self.registration_signature);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
         self.special_fields.cached_size().set(my_size as u32);
         my_size
@@ -561,6 +592,9 @@ impl ::protobuf::Message for RegistrationRequest {
         if !self.online_kx_pub.is_empty() {
             os.write_bytes(11, &self.online_kx_pub)?;
         }
+        if !self.registration_signature.is_empty() {
+            os.write_bytes(12, &self.registration_signature)?;
+        }
         os.write_unknown_fields(self.special_fields.unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -587,6 +621,7 @@ impl ::protobuf::Message for RegistrationRequest {
         self.allow_ip_change = false;
         self.device_pub_key.clear();
         self.online_kx_pub.clear();
+        self.registration_signature.clear();
         self.special_fields.clear();
     }
 
@@ -601,6 +636,7 @@ impl ::protobuf::Message for RegistrationRequest {
             allow_ip_change: false,
             device_pub_key: ::std::vec::Vec::new(),
             online_kx_pub: ::std::vec::Vec::new(),
+            registration_signature: ::std::vec::Vec::new(),
             special_fields: ::protobuf::SpecialFields::new(),
         };
         &instance
@@ -9272,106 +9308,108 @@ impl PunchResultCode {
 static file_descriptor_proto_data: &'static [u8] = b"\
     \n\rmessage.proto\"o\n\x10HandshakeRequest\x12\x18\n\x07version\x18\x01\
     \x20\x01(\tR\x07version\x12\x1d\n\nkey_finger\x18\x03\x20\x01(\tR\tkeyFi\
-    nger\x12\"\n\x0ccapabilities\x18\x04\x20\x03(\tR\x0ccapabilities\"\x8f\
+    nger\x12\"\n\x0ccapabilities\x18\x04\x20\x03(\tR\x0ccapabilities\"\xbe\
     \x01\n\x11HandshakeResponse\x12\x18\n\x07version\x18\x01\x20\x01(\tR\x07\
     version\x12\x1d\n\npublic_key\x18\x03\x20\x01(\x0cR\tpublicKey\x12\x1d\n\
     \nkey_finger\x18\x04\x20\x01(\tR\tkeyFinger\x12\"\n\x0ccapabilities\x18\
-    \x05\x20\x03(\tR\x0ccapabilities\"\xa0\x02\n\x13RegistrationRequest\x12\
-    \x14\n\x05token\x18\x01\x20\x01(\tR\x05token\x12\x1b\n\tdevice_id\x18\
-    \x02\x20\x01(\tR\x08deviceId\x12\x12\n\x04name\x18\x03\x20\x01(\tR\x04na\
-    me\x12\x17\n\x07is_fast\x18\x04\x20\x01(\x08R\x06isFast\x12\x18\n\x07ver\
-    sion\x18\x05\x20\x01(\tR\x07version\x12\x1d\n\nvirtual_ip\x18\x06\x20\
-    \x01(\x07R\tvirtualIp\x12&\n\x0fallow_ip_change\x18\x07\x20\x01(\x08R\ra\
-    llowIpChange\x12$\n\x0edevice_pub_key\x18\n\x20\x01(\x0cR\x0cdevicePubKe\
-    y\x12\"\n\ronline_kx_pub\x18\x0b\x20\x01(\x0cR\x0bonlineKxPub\"u\n\nDnsP\
-    rofile\x12\x18\n\x07servers\x18\x01\x20\x03(\tR\x07servers\x12#\n\rmatch\
-    _domains\x18\x02\x20\x03(\tR\x0cmatchDomains\x12(\n\x10peer_name_domain\
-    \x18\x03\x20\x01(\tR\x0epeerNameDomain\"F\n\x0fDnsQueryRequest\x12\x1d\n\
-    \nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\x14\n\x05query\x18\x02\
-    \x20\x01(\x0cR\x05query\"c\n\x10DnsQueryResponse\x12\x1d\n\nrequest_id\
-    \x18\x01\x20\x01(\x04R\trequestId\x12\x1a\n\x08response\x18\x02\x20\x01(\
-    \x0cR\x08response\x12\x14\n\x05error\x18\x03\x20\x01(\tR\x05error\"\xa0\
-    \x05\n\x14RegistrationResponse\x12\x1d\n\nvirtual_ip\x18\x01\x20\x01(\
-    \x07R\tvirtualIp\x12'\n\x0fvirtual_gateway\x18\x02\x20\x01(\x07R\x0evirt\
-    ualGateway\x12'\n\x0fvirtual_netmask\x18\x03\x20\x01(\x07R\x0evirtualNet\
-    mask\x12\x14\n\x05epoch\x18\x04\x20\x01(\rR\x05epoch\x125\n\x10device_in\
-    fo_list\x18\x05\x20\x03(\x0b2\x0b.DeviceInfoR\x0edeviceInfoList\x12\x1b\
-    \n\tpublic_ip\x18\x06\x20\x01(\x07R\x08publicIp\x12\x1f\n\x0bpublic_port\
-    \x18\x07\x20\x01(\rR\npublicPort\x12\x1f\n\x0bpublic_ipv6\x18\x08\x20\
-    \x01(\x0cR\npublicIpv6\x12E\n\x14gateway_access_grant\x18\t\x20\x01(\x0b\
-    2\x13.GatewayAccessGrantR\x12gatewayAccessGrant\x12\x1d\n\nerror_code\
-    \x18\n\x20\x01(\rR\terrorCode\x12#\n\rerror_message\x18\x0b\x20\x01(\tR\
-    \x0cerrorMessage\x12,\n\x0bdns_profile\x18\x0c\x20\x01(\x0b2\x0b.DnsProf\
-    ileR\ndnsProfile\x12G\n\x15gateway_access_grants\x18\r\x20\x03(\x0b2\x13\
-    .GatewayAccessGrantR\x13gatewayAccessGrants\x12,\n\x12gateway_policy_rev\
-    \x18\x0e\x20\x01(\x04R\x10gatewayPolicyRev\x12;\n\x0cerror_reason\x18\
-    \x0f\x20\x01(\x0e2\x18.RegistrationErrorReasonR\x0berrorReason\"\xb8\x01\
-    \n\x0eGatewayChannel\x12'\n\x04kind\x18\x01\x20\x01(\x0e2\x13.GatewayCha\
-    nnelKindR\x04kind\x12\x12\n\x04addr\x18\x02\x20\x01(\tR\x04addr\x12\x1f\
-    \n\x0bserver_name\x18\x03\x20\x01(\tR\nserverName\x12$\n\x0eudp_public_k\
-    ey\x18\x05\x20\x01(\x0cR\x0cudpPublicKey\x12\x1c\n\nudp_key_id\x18\x06\
-    \x20\x01(\tR\x08udpKeyIdJ\x04\x08\x04\x10\x05\"\xeb\x04\n\x12GatewayAcce\
-    ssGrant\x12\x16\n\x06ticket\x18\x01\x20\x01(\x0cR\x06ticket\x121\n\x15ti\
-    cket_expire_unix_ms\x18\x02\x20\x01(\x03R\x12ticketExpireUnixMs\x12\x1d\
-    \n\nsession_id\x18\x03\x20\x01(\x04R\tsessionId\x12\x1d\n\npolicy_rev\
-    \x18\x04\x20\x01(\x04R\tpolicyRev\x121\n\x14gateway_capabilities\x18\x05\
-    \x20\x03(\tR\x13gatewayCapabilities\x12\x1d\n\nlease_secs\x18\x06\x20\
-    \x01(\rR\tleaseSecs\x12\x1d\n\ngrace_secs\x18\x07\x20\x01(\rR\tgraceSecs\
-    \x12(\n\x10gateway_group_id\x18\x08\x20\x01(\tR\x0egatewayGroupId\x128\n\
-    \x0fgateway_channel\x18\t\x20\x01(\x0b2\x0f.GatewayChannelR\x0egatewayCh\
-    annel\x12\x1d\n\ngateway_id\x18\r\x20\x01(\tR\tgatewayId\x12:\n\x1asoft_\
-    refresh_after_unix_ms\x18\x0e\x20\x01(\x03R\x16softRefreshAfterUnixMs\
-    \x12-\n\x13hard_expire_unix_ms\x18\x0f\x20\x01(\x03R\x10hardExpireUnixMs\
-    J\x04\x08\n\x10\x0bJ\x04\x08\x0b\x10\x0cJ\x04\x08\x0c\x10\rR\x10gateway_\
-    channelsR\x1dselected_gateway_channel_kindR\x16gateway_udp_public_keyR\
-    \x12gateway_udp_key_id\"\xcd\x01\n\x1aRefreshGatewayGrantRequest\x12\x1d\
-    \n\nvirtual_ip\x18\x01\x20\x01(\x07R\tvirtualIp\x12\x1b\n\tdevice_id\x18\
-    \x02\x20\x01(\tR\x08deviceId\x12&\n\x0flast_session_id\x18\x03\x20\x01(\
-    \x04R\rlastSessionId\x12&\n\x0flast_policy_rev\x18\x04\x20\x01(\x04R\rla\
-    stPolicyRev\x12#\n\rforce_reissue\x18\x05\x20\x01(\x08R\x0cforceReissue\
-    \"\xc6\x02\n\x1bRefreshGatewayGrantResponse\x12\x1d\n\nhas_update\x18\
-    \x01\x20\x01(\x08R\thasUpdate\x12E\n\x14gateway_access_grant\x18\x02\x20\
-    \x01(\x0b2\x13.GatewayAccessGrantR\x12gatewayAccessGrant\x12\x16\n\x06re\
-    ason\x18\x03\x20\x01(\tR\x06reason\x12G\n\x15gateway_access_grants\x18\
-    \x04\x20\x03(\x0b2\x13.GatewayAccessGrantR\x13gatewayAccessGrants\x12,\n\
-    \x12gateway_policy_rev\x18\x05\x20\x01(\x04R\x10gatewayPolicyRev\x122\n\
-    \x06result\x18\x06\x20\x01(\x0e2\x1a.RefreshGatewayGrantResultR\x06resul\
-    t\"\xcb\x03\n\x13GatewayTicketClaims\x12\x1b\n\tticket_id\x18\x01\x20\
-    \x01(\tR\x08ticketId\x12\x1b\n\tdevice_id\x18\x02\x20\x01(\tR\x08deviceI\
-    d\x12\x1d\n\nvirtual_ip\x18\x03\x20\x01(\x07R\tvirtualIp\x12\x1d\n\nsess\
-    ion_id\x18\x04\x20\x01(\x04R\tsessionId\x12'\n\x0fpolicy_revision\x18\
-    \x05\x20\x01(\x04R\x0epolicyRevision\x12\x1f\n\x0bgateway_ids\x18\x06\
-    \x20\x03(\tR\ngatewayIds\x12(\n\x10gateway_group_id\x18\x07\x20\x01(\tR\
-    \x0egatewayGroupId\x12)\n\x11issued_at_unix_ms\x18\x08\x20\x01(\x03R\x0e\
-    issuedAtUnixMs\x12+\n\x12not_before_unix_ms\x18\t\x20\x01(\x03R\x0fnotBe\
-    foreUnixMs\x12$\n\x0eexpire_unix_ms\x18\n\x20\x01(\x03R\x0cexpireUnixMs\
-    \x12$\n\x0elease_cap_secs\x18\x0b\x20\x01(\rR\x0cleaseCapSecs\x12$\n\x0e\
-    grace_cap_secs\x18\x0c\x20\x01(\rR\x0cgraceCapSecs\"t\n\x13SignedGateway\
-    Ticket\x12\x10\n\x03alg\x18\x01\x20\x01(\tR\x03alg\x12\x15\n\x06key_id\
-    \x18\x02\x20\x01(\tR\x05keyId\x12\x16\n\x06claims\x18\x03\x20\x01(\x0cR\
-    \x06claims\x12\x1c\n\tsignature\x18\x04\x20\x01(\x0cR\tsignature\"\xa1\
-    \x01\n\x14GatewayReportRequest\x12\x1d\n\ngateway_id\x18\x01\x20\x01(\tR\
-    \tgatewayId\x12\x1a\n\x08endpoint\x18\x02\x20\x01(\tR\x08endpoint\x12\"\
-    \n\x0ccapabilities\x18\x04\x20\x03(\tR\x0ccapabilities\x12$\n\x0ereport_\
-    unix_ms\x18\x05\x20\x01(\x03R\x0creportUnixMsJ\x04\x08\x03\x10\x04\"\x7f\
-    \n\x10GatewayReportAck\x12\x0e\n\x02ok\x18\x01\x20\x01(\x08R\x02ok\x12\
-    \x16\n\x06reason\x18\x02\x20\x01(\tR\x06reason\x12\x1d\n\ngateway_id\x18\
-    \x03\x20\x01(\tR\tgatewayId\x12$\n\x0eexpire_unix_ms\x18\x04\x20\x01(\
-    \x03R\x0cexpireUnixMs\"\xe5\x01\n\x13GatewayConnectHello\x12\x1b\n\tdevi\
-    ce_id\x18\x01\x20\x01(\tR\x08deviceId\x12\x1d\n\nvirtual_ip\x18\x02\x20\
-    \x01(\x07R\tvirtualIp\x12\x1d\n\nsession_id\x18\x03\x20\x01(\x04R\tsessi\
-    onId\x12\x16\n\x06ticket\x18\x04\x20\x01(\x0cR\x06ticket\x12\x14\n\x05no\
-    nce\x18\x05\x20\x01(\x0cR\x05nonce\x12-\n\x13client_time_unix_ms\x18\x06\
-    \x20\x01(\x03R\x10clientTimeUnixMs\x12\x16\n\x06reauth\x18\n\x20\x01(\
-    \x08R\x06reauth\"\xb3\x02\n\x11GatewayConnectAck\x12\x0e\n\x02ok\x18\x01\
-    \x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\x02\x20\x01(\tR\x06reason\
-    \x12\x1d\n\nsession_id\x18\x03\x20\x01(\x04R\tsessionId\x12%\n\x0enegoti\
-    ated_mtu\x18\x04\x20\x01(\rR\rnegotiatedMtu\x12%\n\x0ekeepalive_secs\x18\
-    \x05\x20\x01(\rR\rkeepaliveSecs\x12/\n\x14lease_expire_unix_ms\x18\x06\
-    \x20\x01(\x03R\x11leaseExpireUnixMs\x12/\n\x14grace_expire_unix_ms\x18\
-    \x07\x20\x01(\x03R\x11graceExpireUnixMs\x12'\n\x0freauth_required\x18\
-    \x08\x20\x01(\x08R\x0ereauthRequired\"\x9d\x01\n\x11DeviceAuthRequest\
-    \x12\x17\n\x07user_id\x18\x01\x20\x01(\tR\x06userId\x12\x14\n\x05group\
+    \x05\x20\x03(\tR\x0ccapabilities\x12-\n\x12registration_nonce\x18\x06\
+    \x20\x01(\x0cR\x11registrationNonce\"\xd7\x02\n\x13RegistrationRequest\
+    \x12\x14\n\x05token\x18\x01\x20\x01(\tR\x05token\x12\x1b\n\tdevice_id\
+    \x18\x02\x20\x01(\tR\x08deviceId\x12\x12\n\x04name\x18\x03\x20\x01(\tR\
+    \x04name\x12\x17\n\x07is_fast\x18\x04\x20\x01(\x08R\x06isFast\x12\x18\n\
+    \x07version\x18\x05\x20\x01(\tR\x07version\x12\x1d\n\nvirtual_ip\x18\x06\
+    \x20\x01(\x07R\tvirtualIp\x12&\n\x0fallow_ip_change\x18\x07\x20\x01(\x08\
+    R\rallowIpChange\x12$\n\x0edevice_pub_key\x18\n\x20\x01(\x0cR\x0cdeviceP\
+    ubKey\x12\"\n\ronline_kx_pub\x18\x0b\x20\x01(\x0cR\x0bonlineKxPub\x125\n\
+    \x16registration_signature\x18\x0c\x20\x01(\x0cR\x15registrationSignatur\
+    e\"u\n\nDnsProfile\x12\x18\n\x07servers\x18\x01\x20\x03(\tR\x07servers\
+    \x12#\n\rmatch_domains\x18\x02\x20\x03(\tR\x0cmatchDomains\x12(\n\x10pee\
+    r_name_domain\x18\x03\x20\x01(\tR\x0epeerNameDomain\"F\n\x0fDnsQueryRequ\
+    est\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\x14\n\x05\
+    query\x18\x02\x20\x01(\x0cR\x05query\"c\n\x10DnsQueryResponse\x12\x1d\n\
+    \nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\x1a\n\x08response\x18\
+    \x02\x20\x01(\x0cR\x08response\x12\x14\n\x05error\x18\x03\x20\x01(\tR\
+    \x05error\"\xa0\x05\n\x14RegistrationResponse\x12\x1d\n\nvirtual_ip\x18\
+    \x01\x20\x01(\x07R\tvirtualIp\x12'\n\x0fvirtual_gateway\x18\x02\x20\x01(\
+    \x07R\x0evirtualGateway\x12'\n\x0fvirtual_netmask\x18\x03\x20\x01(\x07R\
+    \x0evirtualNetmask\x12\x14\n\x05epoch\x18\x04\x20\x01(\rR\x05epoch\x125\
+    \n\x10device_info_list\x18\x05\x20\x03(\x0b2\x0b.DeviceInfoR\x0edeviceIn\
+    foList\x12\x1b\n\tpublic_ip\x18\x06\x20\x01(\x07R\x08publicIp\x12\x1f\n\
+    \x0bpublic_port\x18\x07\x20\x01(\rR\npublicPort\x12\x1f\n\x0bpublic_ipv6\
+    \x18\x08\x20\x01(\x0cR\npublicIpv6\x12E\n\x14gateway_access_grant\x18\t\
+    \x20\x01(\x0b2\x13.GatewayAccessGrantR\x12gatewayAccessGrant\x12\x1d\n\n\
+    error_code\x18\n\x20\x01(\rR\terrorCode\x12#\n\rerror_message\x18\x0b\
+    \x20\x01(\tR\x0cerrorMessage\x12,\n\x0bdns_profile\x18\x0c\x20\x01(\x0b2\
+    \x0b.DnsProfileR\ndnsProfile\x12G\n\x15gateway_access_grants\x18\r\x20\
+    \x03(\x0b2\x13.GatewayAccessGrantR\x13gatewayAccessGrants\x12,\n\x12gate\
+    way_policy_rev\x18\x0e\x20\x01(\x04R\x10gatewayPolicyRev\x12;\n\x0cerror\
+    _reason\x18\x0f\x20\x01(\x0e2\x18.RegistrationErrorReasonR\x0berrorReaso\
+    n\"\xb8\x01\n\x0eGatewayChannel\x12'\n\x04kind\x18\x01\x20\x01(\x0e2\x13\
+    .GatewayChannelKindR\x04kind\x12\x12\n\x04addr\x18\x02\x20\x01(\tR\x04ad\
+    dr\x12\x1f\n\x0bserver_name\x18\x03\x20\x01(\tR\nserverName\x12$\n\x0eud\
+    p_public_key\x18\x05\x20\x01(\x0cR\x0cudpPublicKey\x12\x1c\n\nudp_key_id\
+    \x18\x06\x20\x01(\tR\x08udpKeyIdJ\x04\x08\x04\x10\x05\"\xeb\x04\n\x12Gat\
+    ewayAccessGrant\x12\x16\n\x06ticket\x18\x01\x20\x01(\x0cR\x06ticket\x121\
+    \n\x15ticket_expire_unix_ms\x18\x02\x20\x01(\x03R\x12ticketExpireUnixMs\
+    \x12\x1d\n\nsession_id\x18\x03\x20\x01(\x04R\tsessionId\x12\x1d\n\npolic\
+    y_rev\x18\x04\x20\x01(\x04R\tpolicyRev\x121\n\x14gateway_capabilities\
+    \x18\x05\x20\x03(\tR\x13gatewayCapabilities\x12\x1d\n\nlease_secs\x18\
+    \x06\x20\x01(\rR\tleaseSecs\x12\x1d\n\ngrace_secs\x18\x07\x20\x01(\rR\tg\
+    raceSecs\x12(\n\x10gateway_group_id\x18\x08\x20\x01(\tR\x0egatewayGroupI\
+    d\x128\n\x0fgateway_channel\x18\t\x20\x01(\x0b2\x0f.GatewayChannelR\x0eg\
+    atewayChannel\x12\x1d\n\ngateway_id\x18\r\x20\x01(\tR\tgatewayId\x12:\n\
+    \x1asoft_refresh_after_unix_ms\x18\x0e\x20\x01(\x03R\x16softRefreshAfter\
+    UnixMs\x12-\n\x13hard_expire_unix_ms\x18\x0f\x20\x01(\x03R\x10hardExpire\
+    UnixMsJ\x04\x08\n\x10\x0bJ\x04\x08\x0b\x10\x0cJ\x04\x08\x0c\x10\rR\x10ga\
+    teway_channelsR\x1dselected_gateway_channel_kindR\x16gateway_udp_public_\
+    keyR\x12gateway_udp_key_id\"\xcd\x01\n\x1aRefreshGatewayGrantRequest\x12\
+    \x1d\n\nvirtual_ip\x18\x01\x20\x01(\x07R\tvirtualIp\x12\x1b\n\tdevice_id\
+    \x18\x02\x20\x01(\tR\x08deviceId\x12&\n\x0flast_session_id\x18\x03\x20\
+    \x01(\x04R\rlastSessionId\x12&\n\x0flast_policy_rev\x18\x04\x20\x01(\x04\
+    R\rlastPolicyRev\x12#\n\rforce_reissue\x18\x05\x20\x01(\x08R\x0cforceRei\
+    ssue\"\xc6\x02\n\x1bRefreshGatewayGrantResponse\x12\x1d\n\nhas_update\
+    \x18\x01\x20\x01(\x08R\thasUpdate\x12E\n\x14gateway_access_grant\x18\x02\
+    \x20\x01(\x0b2\x13.GatewayAccessGrantR\x12gatewayAccessGrant\x12\x16\n\
+    \x06reason\x18\x03\x20\x01(\tR\x06reason\x12G\n\x15gateway_access_grants\
+    \x18\x04\x20\x03(\x0b2\x13.GatewayAccessGrantR\x13gatewayAccessGrants\
+    \x12,\n\x12gateway_policy_rev\x18\x05\x20\x01(\x04R\x10gatewayPolicyRev\
+    \x122\n\x06result\x18\x06\x20\x01(\x0e2\x1a.RefreshGatewayGrantResultR\
+    \x06result\"\xcb\x03\n\x13GatewayTicketClaims\x12\x1b\n\tticket_id\x18\
+    \x01\x20\x01(\tR\x08ticketId\x12\x1b\n\tdevice_id\x18\x02\x20\x01(\tR\
+    \x08deviceId\x12\x1d\n\nvirtual_ip\x18\x03\x20\x01(\x07R\tvirtualIp\x12\
+    \x1d\n\nsession_id\x18\x04\x20\x01(\x04R\tsessionId\x12'\n\x0fpolicy_rev\
+    ision\x18\x05\x20\x01(\x04R\x0epolicyRevision\x12\x1f\n\x0bgateway_ids\
+    \x18\x06\x20\x03(\tR\ngatewayIds\x12(\n\x10gateway_group_id\x18\x07\x20\
+    \x01(\tR\x0egatewayGroupId\x12)\n\x11issued_at_unix_ms\x18\x08\x20\x01(\
+    \x03R\x0eissuedAtUnixMs\x12+\n\x12not_before_unix_ms\x18\t\x20\x01(\x03R\
+    \x0fnotBeforeUnixMs\x12$\n\x0eexpire_unix_ms\x18\n\x20\x01(\x03R\x0cexpi\
+    reUnixMs\x12$\n\x0elease_cap_secs\x18\x0b\x20\x01(\rR\x0cleaseCapSecs\
+    \x12$\n\x0egrace_cap_secs\x18\x0c\x20\x01(\rR\x0cgraceCapSecs\"t\n\x13Si\
+    gnedGatewayTicket\x12\x10\n\x03alg\x18\x01\x20\x01(\tR\x03alg\x12\x15\n\
+    \x06key_id\x18\x02\x20\x01(\tR\x05keyId\x12\x16\n\x06claims\x18\x03\x20\
+    \x01(\x0cR\x06claims\x12\x1c\n\tsignature\x18\x04\x20\x01(\x0cR\tsignatu\
+    re\"\xa1\x01\n\x14GatewayReportRequest\x12\x1d\n\ngateway_id\x18\x01\x20\
+    \x01(\tR\tgatewayId\x12\x1a\n\x08endpoint\x18\x02\x20\x01(\tR\x08endpoin\
+    t\x12\"\n\x0ccapabilities\x18\x04\x20\x03(\tR\x0ccapabilities\x12$\n\x0e\
+    report_unix_ms\x18\x05\x20\x01(\x03R\x0creportUnixMsJ\x04\x08\x03\x10\
+    \x04\"\x7f\n\x10GatewayReportAck\x12\x0e\n\x02ok\x18\x01\x20\x01(\x08R\
+    \x02ok\x12\x16\n\x06reason\x18\x02\x20\x01(\tR\x06reason\x12\x1d\n\ngate\
+    way_id\x18\x03\x20\x01(\tR\tgatewayId\x12$\n\x0eexpire_unix_ms\x18\x04\
+    \x20\x01(\x03R\x0cexpireUnixMs\"\xe5\x01\n\x13GatewayConnectHello\x12\
+    \x1b\n\tdevice_id\x18\x01\x20\x01(\tR\x08deviceId\x12\x1d\n\nvirtual_ip\
+    \x18\x02\x20\x01(\x07R\tvirtualIp\x12\x1d\n\nsession_id\x18\x03\x20\x01(\
+    \x04R\tsessionId\x12\x16\n\x06ticket\x18\x04\x20\x01(\x0cR\x06ticket\x12\
+    \x14\n\x05nonce\x18\x05\x20\x01(\x0cR\x05nonce\x12-\n\x13client_time_uni\
+    x_ms\x18\x06\x20\x01(\x03R\x10clientTimeUnixMs\x12\x16\n\x06reauth\x18\n\
+    \x20\x01(\x08R\x06reauth\"\xb3\x02\n\x11GatewayConnectAck\x12\x0e\n\x02o\
+    k\x18\x01\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\x02\x20\x01(\tR\
+    \x06reason\x12\x1d\n\nsession_id\x18\x03\x20\x01(\x04R\tsessionId\x12%\n\
+    \x0enegotiated_mtu\x18\x04\x20\x01(\rR\rnegotiatedMtu\x12%\n\x0ekeepaliv\
+    e_secs\x18\x05\x20\x01(\rR\rkeepaliveSecs\x12/\n\x14lease_expire_unix_ms\
+    \x18\x06\x20\x01(\x03R\x11leaseExpireUnixMs\x12/\n\x14grace_expire_unix_\
+    ms\x18\x07\x20\x01(\x03R\x11graceExpireUnixMs\x12'\n\x0freauth_required\
+    \x18\x08\x20\x01(\x08R\x0ereauthRequired\"\x9d\x01\n\x11DeviceAuthReques\
+    t\x12\x17\n\x07user_id\x18\x01\x20\x01(\tR\x06userId\x12\x14\n\x05group\
     \x18\x02\x20\x01(\tR\x05group\x12\x1b\n\tdevice_id\x18\x03\x20\x01(\tR\
     \x08deviceId\x12\x16\n\x06ticket\x18\x04\x20\x01(\tR\x06ticket\x12$\n\
     \x0edevice_pub_key\x18\x05\x20\x01(\x0cR\x0cdevicePubKey\"\xb5\x01\n\x13\

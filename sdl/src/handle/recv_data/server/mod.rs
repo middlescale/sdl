@@ -159,6 +159,9 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
             self.runtime
                 .control_session
                 .set_negotiated_capabilities(&response.capabilities);
+            self.runtime
+                .control_session
+                .set_registration_nonce(response.registration_nonce.clone());
             let handshake_info =
                 HandshakeInfo::new_no_secret(response.version, response.capabilities);
             if self.callback.handshake(handshake_info) {

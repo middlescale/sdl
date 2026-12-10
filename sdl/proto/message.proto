@@ -10,6 +10,7 @@ message HandshakeResponse {
     bytes public_key = 3;
     string key_finger = 4;
     repeated string capabilities = 5;
+    bytes registration_nonce = 6;
 }
 message RegistrationRequest {
     string token = 1;
@@ -21,6 +22,7 @@ message RegistrationRequest {
     bool allow_ip_change = 7;
     bytes device_pub_key = 10;
     bytes online_kx_pub = 11;
+    bytes registration_signature = 12;
 }
 
 message DnsProfile {
