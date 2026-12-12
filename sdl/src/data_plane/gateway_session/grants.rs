@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 
 use crate::handle::now_time;
 use crate::proto::message::{GatewayAccessGrant, GatewayChannelKind};
+use crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2;
 
 use super::endpoint::{resolve_gateway_channel, ResolvedGatewayChannel};
 use super::{GatewaySession, GatewaySessions};
@@ -53,6 +54,19 @@ impl GatewaySessions {
                         continue;
                     }
                 };
+                if kind == GatewayChannelKind::GATEWAY_CHANNEL_UDP
+                    && !grant
+                        .gateway_capabilities
+                        .iter()
+                        .any(|cap| cap == CAPABILITY_GATEWAY_UDP_V2)
+                {
+                    log::warn!(
+                        "ignore UDP gateway without v2 support gateway_id={} addr={}",
+                        grant.gateway_id,
+                        channel.addr
+                    );
+                    continue;
+                }
                 if kind == GatewayChannelKind::GATEWAY_CHANNEL_UDP
                     && (channel.udp_public_key.len() != 32 || channel.udp_key_id.is_empty())
                 {
@@ -482,6 +496,9 @@ mod tests {
                 ticket_expire_unix_ms: now_ms + 60_000,
                 lease_secs: 30,
                 grace_secs: 60,
+                gateway_capabilities: vec![
+                    crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.into(),
+                ],
                 gateway_channel: Some(GatewayChannel {
                     kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_UDP),
                     addr: format!("udp://{endpoint}"),
@@ -500,6 +517,10 @@ mod tests {
         let endpoint_2 = "127.0.0.1:29932".parse().unwrap();
         let grant_1 = udp_grant("gw-1", "127.0.0.1:29931", 1);
         let grant_2 = udp_grant("gw-2", "127.0.0.1:29932", 2);
+        let mut unmarked = grant_1.clone();
+        unmarked.gateway_capabilities.clear();
+        sessions.set_gateway_grant(&unmarked, Ipv4Addr::LOCALHOST, "test-device".into());
+        assert!(sessions.session_at(endpoint_1).is_none());
 
         sessions
             .start(stop_manager.clone(), |_, _| {})

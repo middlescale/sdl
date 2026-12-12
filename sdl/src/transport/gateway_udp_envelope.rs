@@ -1,14 +1,16 @@
 use anyhow::anyhow;
 use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use curve25519_dalek::montgomery::MontgomeryPoint;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 
-const GATEWAY_UDP_MAGIC: [u8; 4] = *b"MGW0";
-const GATEWAY_UDP_VERSION: u8 = 1;
+const GATEWAY_UDP_MAGIC: [u8; 4] = *b"MGW2";
+const GATEWAY_UDP_VERSION: u8 = 2;
+pub(crate) const CAPABILITY_GATEWAY_UDP_V2: &str = "gateway_udp_v2";
 const PAYLOAD_HASH_LEN: usize = 32;
 const HEADER_LEN: usize = 1 + 1 + 8 + 8 + 2 + PAYLOAD_HASH_LEN;
-const NONCE_LEN: usize = 12;
+const NONCE_LEN: usize = 24;
 pub const GATEWAY_UDP_PACKET_BOOTSTRAP: u8 = 1;
 pub const GATEWAY_UDP_PACKET_DATA: u8 = 2;
 const GATEWAY_UDP_CLIENT_PUBKEY_LEN: usize = 32;
@@ -48,13 +50,6 @@ impl GatewayUdpEnvelopeHeader {
             payload_len: u16::from_be_bytes(buf[18..20].try_into().unwrap()),
             payload_hash: buf[20..20 + PAYLOAD_HASH_LEN].try_into().unwrap(),
         })
-    }
-
-    pub fn nonce(&self) -> [u8; NONCE_LEN] {
-        let mut nonce = [0u8; NONCE_LEN];
-        nonce[..8].copy_from_slice(&self.session_id.to_be_bytes());
-        nonce[8..].copy_from_slice(&(self.sequence as u32).to_be_bytes());
-        nonce
     }
 }
 
@@ -157,39 +152,58 @@ pub fn derive_gateway_udp_shared_secret(
     Ok(shared)
 }
 
-pub fn derive_gateway_udp_header_key(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatewayUdpHeaderKeys {
+    pub client_to_gateway: [u8; 32],
+    pub gateway_to_client: [u8; 32],
+}
+
+pub fn derive_gateway_udp_header_keys(
     shared_secret: [u8; 32],
     session_id: u64,
     gateway_udp_key_id: &str,
     client_public_key: [u8; 32],
     gateway_public_key: [u8; 32],
-) -> [u8; 32] {
+) -> GatewayUdpHeaderKeys {
     let mut hasher = Sha256::new();
-    hasher.update(b"sdl-gateway-udp-v1");
+    hasher.update(b"sdl-gateway-udp-v2");
     hasher.update(session_id.to_be_bytes());
     hasher.update((gateway_udp_key_id.len() as u32).to_be_bytes());
     hasher.update(gateway_udp_key_id.as_bytes());
     hasher.update(shared_secret);
     hasher.update(client_public_key);
     hasher.update(gateway_public_key);
-    hasher.finalize().into()
+    GatewayUdpHeaderKeys {
+        client_to_gateway: hasher
+            .clone()
+            .chain_update(b"client-to-gateway")
+            .finalize()
+            .into(),
+        gateway_to_client: hasher.chain_update(b"gateway-to-client").finalize().into(),
+    }
 }
 
 pub fn seal_gateway_udp_header(
-    key_bytes: &[u8; 32],
+    header_key: &[u8; 32],
     header: &GatewayUdpEnvelopeHeader,
 ) -> anyhow::Result<Vec<u8>> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
-    let nonce = header.nonce();
-    cipher
+    // Random nonces remain independent even if a bootstrap recreates state.
+    let mut nonce = [0u8; NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(header_key));
+    let encrypted = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            XNonce::from_slice(&nonce),
             chacha20poly1305::aead::Payload {
                 msg: &header.encode(),
                 aad: &GATEWAY_UDP_MAGIC,
             },
         )
-        .map_err(|_| anyhow!("seal gateway udp header failed"))
+        .map_err(|_| anyhow!("seal gateway udp header failed"))?;
+    let mut sealed = Vec::with_capacity(NONCE_LEN + encrypted.len());
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&encrypted);
+    Ok(sealed)
 }
 
 pub fn open_gateway_udp_header(
@@ -198,15 +212,16 @@ pub fn open_gateway_udp_header(
     sequence: u64,
     ciphertext: &[u8],
 ) -> anyhow::Result<GatewayUdpEnvelopeHeader> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce[..8].copy_from_slice(&session_id.to_be_bytes());
-    nonce[8..].copy_from_slice(&(sequence as u32).to_be_bytes());
+    if ciphertext.len() != NONCE_LEN + HEADER_LEN + 16 {
+        return Err(anyhow!("invalid sealed gateway udp header length"));
+    }
+    let (nonce, encrypted) = ciphertext.split_at(NONCE_LEN);
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key_bytes));
     let plain = cipher
         .decrypt(
-            Nonce::from_slice(&nonce),
+            XNonce::from_slice(nonce),
             chacha20poly1305::aead::Payload {
-                msg: ciphertext,
+                msg: encrypted,
                 aad: &GATEWAY_UDP_MAGIC,
             },
         )
@@ -220,8 +235,62 @@ pub fn open_gateway_udp_header(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn udp_v2_separates_directions_and_keeps_full_sequence() {
+        let keys = derive_gateway_udp_header_keys([1; 32], 7, "key-id", [2; 32], [3; 32]);
+        // Shared wire fixture: the other implementation checks the same keys.
+        assert_eq!(
+            keys.client_to_gateway,
+            [
+                0xae, 0xa6, 0xa7, 0x83, 0xd3, 0x2d, 0x86, 0xe9, 0x96, 0x93, 0xcd, 0xe2, 0xfb, 0x41,
+                0xc5, 0x97, 0xff, 0x12, 0xb1, 0x1d, 0xcb, 0xab, 0x38, 0x78, 0x5c, 0xb0, 0x47, 0xd2,
+                0x98, 0xb6, 0x01, 0x21
+            ]
+        );
+        assert_eq!(
+            keys.gateway_to_client,
+            [
+                0x1d, 0xdc, 0xb7, 0xc1, 0x92, 0xa5, 0x01, 0xc9, 0x51, 0x0d, 0x68, 0x92, 0xe5, 0x4c,
+                0x16, 0xdb, 0x88, 0x4b, 0x74, 0x8e, 0xb6, 0xeb, 0xb4, 0x87, 0x8d, 0xb0, 0x13, 0x7a,
+                0xf0, 0x58, 0x99, 0x5f
+            ]
+        );
+        assert_ne!(keys.client_to_gateway, keys.gateway_to_client);
+
+        for sequence in [1, u64::from(u32::MAX) + 1, u64::MAX] {
+            let header = GatewayUdpEnvelopeHeader {
+                flags: 0,
+                session_id: 7,
+                sequence,
+                payload_len: 0,
+                payload_hash: gateway_udp_payload_hash(b""),
+            };
+            let sealed = seal_gateway_udp_header(&keys.client_to_gateway, &header).unwrap();
+            let retry = seal_gateway_udp_header(&keys.client_to_gateway, &header).unwrap();
+            assert_ne!(&sealed[..24], &retry[..24]);
+            assert_eq!(
+                open_gateway_udp_header(&keys.client_to_gateway, 7, sequence, &sealed).unwrap(),
+                header
+            );
+            assert!(
+                open_gateway_udp_header(&keys.gateway_to_client, 7, sequence, &sealed).is_err()
+            );
+            assert!(open_gateway_udp_header(
+                &keys.client_to_gateway,
+                7,
+                sequence.wrapping_add(1),
+                &sealed
+            )
+            .is_err());
+        }
+
+        let mut legacy = [0; 23];
+        legacy[..4].copy_from_slice(b"MGW0");
+        assert!(GatewayUdpPacket::decode(&legacy).is_err());
+    }
+
     use super::{
-        derive_gateway_udp_header_key, derive_gateway_udp_shared_secret,
+        derive_gateway_udp_header_keys, derive_gateway_udp_shared_secret,
         generate_gateway_udp_keypair, GatewayUdpPacket, GATEWAY_UDP_PACKET_BOOTSTRAP,
     };
     use super::{
@@ -280,10 +349,11 @@ mod tests {
         let gateway_shared = derive_gateway_udp_shared_secret([22u8; 32], client_pub).unwrap();
         assert_eq!(client_shared, gateway_shared);
         let client_key =
-            derive_gateway_udp_header_key(client_shared, 7, "gw-key", client_pub, gateway_pub);
+            derive_gateway_udp_header_keys(client_shared, 7, "gw-key", client_pub, gateway_pub);
         let gateway_key =
-            derive_gateway_udp_header_key(gateway_shared, 7, "gw-key", client_pub, gateway_pub);
+            derive_gateway_udp_header_keys(gateway_shared, 7, "gw-key", client_pub, gateway_pub);
         assert_eq!(client_key, gateway_key);
+        assert_ne!(client_key.client_to_gateway, client_key.gateway_to_client);
     }
 
     #[test]

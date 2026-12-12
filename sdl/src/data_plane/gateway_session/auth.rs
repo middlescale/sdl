@@ -359,7 +359,7 @@ impl GatewaySession {
         }
         if !state.authenticated {
             if let GatewayTransport::Udp(channel) = &self.channel {
-                channel.mark_bootstrap_pending();
+                channel.mark_bootstrap_pending(ticket_available)?;
             }
         }
         state.last_hello_unix_ms = now_ms;
@@ -587,6 +587,9 @@ mod tests {
                 ticket_expire_unix_ms: now_time() as i64 + 60_000,
                 lease_secs: 30,
                 grace_secs: 60,
+                gateway_capabilities: vec![
+                    crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.into(),
+                ],
                 gateway_channel: Some(GatewayChannel {
                     kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_UDP),
                     addr: "udp://127.0.0.1:29901".into(),
@@ -686,6 +689,9 @@ mod tests {
                 ticket_expire_unix_ms: now_ms + 60_000,
                 lease_secs: 30,
                 grace_secs: 60,
+                gateway_capabilities: vec![
+                    crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.into(),
+                ],
                 gateway_channel: Some(GatewayChannel {
                     kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_UDP),
                     addr: "udp://127.0.0.1:29901".into(),

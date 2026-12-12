@@ -9,9 +9,9 @@ use rand::RngCore;
 
 use crate::protocol::NetPacket;
 use crate::transport::gateway_udp_envelope::{
-    derive_gateway_udp_header_key, derive_gateway_udp_shared_secret, gateway_udp_payload_hash,
-    open_gateway_udp_header, seal_gateway_udp_header, GatewayUdpEnvelopeHeader, GatewayUdpPacket,
-    GATEWAY_UDP_PACKET_BOOTSTRAP, GATEWAY_UDP_PACKET_DATA,
+    derive_gateway_udp_header_keys, derive_gateway_udp_shared_secret, gateway_udp_payload_hash,
+    open_gateway_udp_header, seal_gateway_udp_header, GatewayUdpEnvelopeHeader,
+    GatewayUdpHeaderKeys, GatewayUdpPacket, GATEWAY_UDP_PACKET_BOOTSTRAP, GATEWAY_UDP_PACKET_DATA,
 };
 use crate::transport::quic_channel::PacketCallback;
 use crate::transport::udp_channel::UdpSocketDriver;
@@ -39,7 +39,7 @@ pub struct GatewayUdpChannel {
 struct GatewayUdpCrypto {
     session_id: u64,
     client_public_key: [u8; 32],
-    header_key: [u8; 32],
+    header_keys: GatewayUdpHeaderKeys,
     send_sequence: u64,
     last_recv_sequence: u64,
     duplicate_drop_count: u64,
@@ -121,7 +121,7 @@ impl GatewayUdpChannel {
                     return;
                 }
                 let header = match open_gateway_udp_header(
-                    &crypto_guard.header_key,
+                    &crypto_guard.header_keys.gateway_to_client,
                     crypto_guard.session_id,
                     packet.sequence,
                     &packet.sealed_header,
@@ -171,15 +171,19 @@ impl GatewayUdpChannel {
         )
     }
 
-    pub fn mark_bootstrap_pending(&self) {
+    pub fn mark_bootstrap_pending(&self, fresh_ticket: bool) -> anyhow::Result<()> {
+        let gateway_public_key = self.gateway_udp_public_key.lock();
+        let gateway_key_id = self.gateway_udp_key_id.lock();
         let mut crypto = self.crypto.lock();
-        crypto.bootstrap_pending = true;
-        // A fresh bootstrap makes the gateway create a new per-peer UDP state whose
-        // outbound sequence restarts from 1. Reset our receive-side sequence gate so
-        // the next connect ack is not dropped as a stale/reordered packet.
-        crypto.last_recv_sequence = 0;
-        crypto.duplicate_drop_count = 0;
-        crypto.reordered_drop_count = 0;
+        if fresh_ticket {
+            // Restarting the receive sequence is safe only with fresh traffic keys.
+            *crypto =
+                GatewayUdpCrypto::new(*gateway_public_key, &gateway_key_id, crypto.session_id)?;
+        } else {
+            // Grace recovery must reuse the authenticated keys and replay state.
+            crypto.bootstrap_pending = true;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -221,7 +225,9 @@ impl GatewayUdpChannel {
         } else {
             GATEWAY_UDP_PACKET_DATA
         };
-        crypto.send_sequence = crypto.send_sequence.saturating_add(1);
+        crypto.send_sequence = crypto.send_sequence.checked_add(1).ok_or_else(|| {
+            std::io::Error::other("gateway UDP sequence exhausted; reconnect required")
+        })?;
         let sequence = crypto.send_sequence;
         let payload = packet.buffer().as_ref().to_vec();
         let header = GatewayUdpEnvelopeHeader {
@@ -233,7 +239,7 @@ impl GatewayUdpChannel {
             })?,
             payload_hash: gateway_udp_payload_hash(&payload),
         };
-        let sealed_header = seal_gateway_udp_header(&crypto.header_key, &header)
+        let sealed_header = seal_gateway_udp_header(&crypto.header_keys.client_to_gateway, &header)
             .map_err(|e| io::Error::other(format!("seal gateway udp header failed: {e:#}")))?;
         let packet = GatewayUdpPacket {
             packet_type,
@@ -276,7 +282,7 @@ impl GatewayUdpCrypto {
         let client_public_key = MontgomeryPoint::mul_base_clamped(client_private_key).to_bytes();
         let shared_secret =
             derive_gateway_udp_shared_secret(client_private_key, gateway_udp_public_key)?;
-        let header_key = derive_gateway_udp_header_key(
+        let header_keys = derive_gateway_udp_header_keys(
             shared_secret,
             session_id,
             gateway_udp_key_id,
@@ -286,7 +292,7 @@ impl GatewayUdpCrypto {
         Ok(Self {
             session_id,
             client_public_key,
-            header_key,
+            header_keys,
             send_sequence: 0,
             last_recv_sequence: 0,
             duplicate_drop_count: 0,
@@ -317,7 +323,7 @@ fn should_log_recv_sequence_drop(drop_count: u64) -> bool {
 mod tests {
     use super::{
         classify_recv_sequence_drop, should_log_recv_sequence_drop, GatewayUdpChannel,
-        GatewayUdpCrypto, RecvSequenceDropKind,
+        GatewayUdpCrypto, GatewayUdpHeaderKeys, RecvSequenceDropKind,
     };
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::sync::atomic::Ordering;
@@ -344,7 +350,10 @@ mod tests {
         let mut crypto = GatewayUdpCrypto {
             session_id: 1,
             client_public_key: [0; 32],
-            header_key: [0; 32],
+            header_keys: GatewayUdpHeaderKeys {
+                client_to_gateway: [0; 32],
+                gateway_to_client: [0; 32],
+            },
             send_sequence: 0,
             last_recv_sequence: 10,
             duplicate_drop_count: 0,
@@ -436,13 +445,13 @@ mod tests {
             updated_crypto.client_public_key,
             initial_crypto.client_public_key
         );
-        assert_eq!(updated_crypto.header_key, initial_crypto.header_key);
+        assert_eq!(updated_crypto.header_keys, initial_crypto.header_keys);
         assert_eq!(updated_crypto.send_sequence, 9);
         assert!(!updated_crypto.bootstrap_pending);
     }
 
     #[test]
-    fn mark_bootstrap_pending_resets_recv_sequence_for_fresh_bootstrap() {
+    fn fresh_bootstrap_rotates_keys_before_resetting_replay_state() {
         let server_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4242));
         let channel = GatewayUdpChannel::new(server_addr, [7; 32], "key-1".to_string(), 11)
             .expect("create gateway udp channel");
@@ -457,15 +466,22 @@ mod tests {
             crypto.clone()
         };
 
-        channel.mark_bootstrap_pending();
+        channel.mark_bootstrap_pending(false).unwrap();
+        let grace = channel.crypto.lock().clone();
+        assert_eq!(grace.header_keys, initial_crypto.header_keys);
+        assert_eq!(grace.last_recv_sequence, 5);
+        assert_eq!(grace.send_sequence, 9);
+        assert!(grace.bootstrap_pending);
+
+        channel.mark_bootstrap_pending(true).unwrap();
 
         let updated_crypto = channel.crypto.lock().clone();
-        assert_eq!(
+        assert_ne!(
             updated_crypto.client_public_key,
             initial_crypto.client_public_key
         );
-        assert_eq!(updated_crypto.header_key, initial_crypto.header_key);
-        assert_eq!(updated_crypto.send_sequence, 9);
+        assert_ne!(updated_crypto.header_keys, initial_crypto.header_keys);
+        assert_eq!(updated_crypto.send_sequence, 0);
         assert_eq!(updated_crypto.last_recv_sequence, 0);
         assert_eq!(updated_crypto.duplicate_drop_count, 0);
         assert_eq!(updated_crypto.reordered_drop_count, 0);

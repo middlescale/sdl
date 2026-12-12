@@ -357,6 +357,9 @@ mod tests {
                 soft_refresh_after_unix_ms: now_ms + 9_000,
                 hard_expire_unix_ms: now_ms + 60_000,
                 ticket_expire_unix_ms: now_ms + 60_000,
+                gateway_capabilities: vec![
+                    crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.into(),
+                ],
                 gateway_channel: Some(GatewayChannel {
                     kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_UDP),
                     addr: "udp://127.0.0.1:29901".into(),
@@ -395,6 +398,9 @@ mod tests {
                 soft_refresh_after_unix_ms: now_ms + 9_000,
                 hard_expire_unix_ms: now_ms + 60_000,
                 ticket_expire_unix_ms: now_ms + 60_000,
+                gateway_capabilities: vec![
+                    crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.into(),
+                ],
                 gateway_channel: Some(GatewayChannel {
                     kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_UDP),
                     addr: "udp://127.0.0.1:29901".into(),
@@ -466,6 +472,9 @@ mod tests {
                 soft_refresh_after_unix_ms: now_ms + 9_000,
                 hard_expire_unix_ms: now_ms + 60_000,
                 ticket_expire_unix_ms: now_ms + 60_000,
+                gateway_capabilities: vec![
+                    crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.into(),
+                ],
                 gateway_channel: Some(GatewayChannel {
                     kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_UDP),
                     addr: "udp://127.0.0.1:29901".into(),

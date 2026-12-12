@@ -1001,6 +1001,9 @@ fn handshake_request_packet() -> io::Result<NetPacket<Vec<u8>>> {
     request
         .capabilities
         .push(CAPABILITY_GATEWAY_TICKET_V1.to_string());
+    request.capabilities.push(
+        crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.to_string(),
+    );
     let bytes = request
         .write_to_bytes()
         .map_err(|e| io::Error::other(format!("handshake_request_packet {:?}", e)))?;
