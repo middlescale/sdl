@@ -1,8 +1,10 @@
+use super::route_state::RouteKind;
 use crate::transport::TransportEndpoint;
 
 #[derive(Copy, Clone, Debug)]
 pub struct Route {
     pub endpoint: TransportEndpoint,
+    pub kind: RouteKind,
     pub metric: u8,
     pub rt: i64,
     pub loss_rate: Option<f32>,
@@ -12,8 +14,24 @@ pub(crate) const DEFAULT_RT: i64 = 9999;
 
 impl Route {
     pub fn new(endpoint: TransportEndpoint, metric: u8, rt: i64) -> Self {
+        let kind = if metric == 1 {
+            RouteKind::P2p
+        } else {
+            RouteKind::Relay
+        };
+        Self::with_kind(endpoint, kind, metric, rt)
+    }
+
+    pub fn with_kind(endpoint: TransportEndpoint, kind: RouteKind, metric: u8, rt: i64) -> Self {
+        // Gateway-forwarded control packets can retain their original TTL.
+        let metric = if kind == RouteKind::GatewayRelay {
+            metric.max(2)
+        } else {
+            metric
+        };
         Self {
             endpoint,
+            kind,
             metric,
             rt,
             loss_rate: None,
@@ -30,7 +48,7 @@ impl Route {
     }
 
     pub fn is_p2p(&self) -> bool {
-        self.metric == 1
+        self.kind == RouteKind::P2p
     }
 
     pub fn has_measured_rt(&self) -> bool {
@@ -65,6 +83,15 @@ mod tests {
         assert!(route.has_measured_rt());
         assert_eq!(route.loss_rate, None);
         assert_eq!(route.with_loss_rate(Some(0.2)).loss_rate, Some(0.2));
+    }
+
+    #[test]
+    fn explicit_route_kind_does_not_depend_on_metric() {
+        let endpoint = TransportEndpoint::new(ConnectProtocol::UDP, ([127, 0, 0, 1], 29873).into());
+        let relay = Route::with_kind(endpoint, RouteKind::GatewayRelay, 1, 42);
+        assert!(!relay.is_p2p());
+        assert_eq!(relay.metric, 2);
+        assert!(Route::with_kind(endpoint, RouteKind::P2p, 2, 42).is_p2p());
     }
 
     #[test]

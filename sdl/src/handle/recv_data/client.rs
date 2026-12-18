@@ -544,6 +544,19 @@ impl ClientPacketHandler {
     ) -> anyhow::Result<()> {
         let metric = net_packet.origin_ttl() - net_packet.ttl() + 1;
         let source = net_packet.source();
+        use crate::data_plane::route_state::RouteKind;
+        let kind = if self
+            .runtime
+            .data_plane
+            .gateway_sessions
+            .is_gateway_addr(endpoint.addr)
+        {
+            RouteKind::GatewayRelay
+        } else if net_packet.origin_ttl() == net_packet.ttl() {
+            RouteKind::P2p
+        } else {
+            RouteKind::Relay
+        };
         match ControlPacket::new(net_packet.transport_protocol(), net_packet.payload())? {
             ControlPacket::PingPacket(_) => {
                 net_packet.set_transport_protocol(control_packet::Protocol::Pong.into());
@@ -588,7 +601,7 @@ impl ClientPacketHandler {
                     .peers
                     .probe_tracker
                     .ping_loss_rate(source, endpoint);
-                let route = Route::new(endpoint, metric, rt).with_loss_rate(loss_rate);
+                let route = Route::with_kind(endpoint, kind, metric, rt).with_loss_rate(loss_rate);
                 self.runtime.routes().add_path(source, route);
             }
             ControlPacket::PunchRequest => {
@@ -637,7 +650,8 @@ impl ClientPacketHandler {
                 {
                     return Ok(());
                 }
-                let route = Route::with_default_rt(endpoint, metric);
+                let route =
+                    Route::with_kind(endpoint, kind, metric, crate::data_plane::route::DEFAULT_RT);
                 self.runtime.routes().add_path_if_absent(source, route);
                 if let Err(err) = self.runtime.routes().send_immediate_heartbeat(
                     *current_device,

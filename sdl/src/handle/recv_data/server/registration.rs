@@ -97,10 +97,6 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             peer_name_domain: profile.peer_name_domain.clone(),
         });
         if self.callback.register(register_info) {
-            let route = Route::with_default_rt(endpoint, 1);
-            self.runtime
-                .routes()
-                .add_path_if_absent(virtual_gateway, route);
             let public_ip = response.public_ip.into();
             let public_port = response.public_port as u16;
             let observed_udp_port =

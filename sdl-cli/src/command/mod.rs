@@ -124,8 +124,6 @@ fn data_plane_status(
     "limited"
 }
 
-const CONTROL_DESTINATION: &str = "CONTROL";
-const CONTROL_VIP_STR: &str = "0.0.0.1";
 const TRAFFIC_RATE_WINDOW_SECS: usize = 5;
 
 pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
@@ -141,6 +139,9 @@ pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
     let mut route_list = Vec::with_capacity(route_table.len());
     let mut has_gateway_route = false;
     for (destination, routes) in route_table {
+        if current_device.is_control_vip(&destination) {
+            continue;
+        }
         if destination == current_device.virtual_gateway {
             has_gateway_route = true;
         }
@@ -149,7 +150,9 @@ pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
                 .peer_for_endpoint(&route.endpoint)
                 .map_or(String::new(), |v| v.to_string());
             let metric = route.metric.to_string();
-            let rt = if route.rt < 0 {
+            let rt = if destination == current_device.virtual_gateway {
+                gateway_probe_rt(&gateway_summary)
+            } else if route.rt < 0 {
                 "".to_string()
             } else {
                 route.rt.to_string()
@@ -168,7 +171,7 @@ pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
 
             let item = RouteItem {
                 name: route_name(destination, current_device.virtual_gateway, &peer_names),
-                destination: display_destination(destination),
+                destination: destination.to_string(),
                 next_hop,
                 metric,
                 rt,
@@ -184,7 +187,6 @@ pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
         route_list.push(build_gateway_route_item(
             current_device.virtual_gateway,
             &gateway_summary,
-            &route_list,
             &peer_names,
             &server_addr,
         ));
@@ -192,22 +194,12 @@ pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
     route_list
 }
 
-fn display_destination(destination: Ipv4Addr) -> String {
-    if destination.to_string() == CONTROL_VIP_STR {
-        CONTROL_DESTINATION.to_string()
-    } else {
-        destination.to_string()
-    }
-}
-
 fn build_gateway_route_item(
     gateway_vip: Ipv4Addr,
     gateway_summary: &GatewaySessionSummary,
-    route_list: &[RouteItem],
     peer_names: &std::collections::HashMap<Ipv4Addr, String>,
     server_addr: &str,
 ) -> RouteItem {
-    let (metric, rt) = control_route_metric_rt(route_list);
     let fallback_addr = gateway_summary
         .endpoint
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -215,8 +207,8 @@ fn build_gateway_route_item(
         name: route_name(gateway_vip, gateway_vip, peer_names),
         destination: gateway_vip.to_string(),
         next_hop: String::new(),
-        metric,
-        rt,
+        metric: "2".to_string(),
+        rt: gateway_probe_rt(gateway_summary),
         interface: gateway_relay_interface(
             gateway_summary,
             ConnectProtocol::QUIC,
@@ -231,24 +223,16 @@ fn route_name(
     gateway_vip: Ipv4Addr,
     peer_names: &std::collections::HashMap<Ipv4Addr, String>,
 ) -> String {
-    if destination.to_string() == CONTROL_VIP_STR {
-        return "control".to_string();
-    }
     if destination == gateway_vip {
         return "gateway".to_string();
     }
     peer_names.get(&destination).cloned().unwrap_or_default()
 }
 
-fn control_route_metric_rt(route_list: &[RouteItem]) -> (String, String) {
-    if let Some(item) = route_list
-        .iter()
-        .find(|item| item.destination == CONTROL_DESTINATION)
-    {
-        (item.metric.clone(), item.rt.clone())
-    } else {
-        ("2".to_string(), String::new())
-    }
+fn gateway_probe_rt(summary: &GatewaySessionSummary) -> String {
+    summary
+        .last_probe_rtt_ms
+        .map_or_else(String::new, |rt| rt.to_string())
 }
 
 fn route_interface(
@@ -798,26 +782,14 @@ pub fn command_traffic(sdl: &Sdl) -> TrafficSummary {
 #[cfg(test)]
 mod tests {
     use super::{
-        control_route_metric_rt, data_plane_status, device_path_label, display_destination,
-        gateway_auth_rejection_summary, gateway_status_label, route_name, route_path_label,
-        GatewayErrorKind, GatewaySessionSummary, RouteItem, CONTROL_DESTINATION,
+        data_plane_status, device_path_label, gateway_auth_rejection_summary, gateway_probe_rt,
+        gateway_status_label, route_name, route_path_label, GatewayErrorKind,
+        GatewaySessionSummary,
     };
     use sdl::data_plane::route::Route;
     use sdl::transport::{ConnectProtocol, TransportEndpoint};
     use std::collections::HashMap;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-
-    #[test]
-    fn display_destination_relabels_control_vip() {
-        assert_eq!(
-            display_destination(Ipv4Addr::new(0, 0, 0, 1)),
-            CONTROL_DESTINATION
-        );
-        assert_eq!(
-            display_destination(Ipv4Addr::new(10, 26, 0, 1)),
-            "10.26.0.1"
-        );
-    }
 
     #[test]
     fn gateway_status_reports_auth_rejection_before_reconnect_state() {
@@ -887,37 +859,17 @@ mod tests {
     }
 
     #[test]
-    fn control_route_metric_rt_prefers_control_row() {
-        let route_list = vec![RouteItem {
-            name: "control".to_string(),
-            destination: CONTROL_DESTINATION.to_string(),
-            next_hop: String::new(),
-            metric: "2".to_string(),
-            rt: "85".to_string(),
-            interface: "quic@43.133.189.140:443".to_string(),
-        }];
-        assert_eq!(
-            control_route_metric_rt(&route_list),
-            ("2".to_string(), "85".to_string())
-        );
-        assert_eq!(
-            control_route_metric_rt(&[]),
-            ("2".to_string(), String::new())
-        );
+    fn gateway_route_uses_only_gateway_probe_rtt() {
+        let mut summary = GatewaySessionSummary::default();
+        assert_eq!(gateway_probe_rt(&summary), "");
+        summary.last_probe_rtt_ms = Some(85);
+        assert_eq!(gateway_probe_rt(&summary), "85");
     }
 
     #[test]
     fn route_name_prefers_peer_and_special_labels() {
         let mut peer_names = HashMap::new();
         peer_names.insert(Ipv4Addr::new(10, 26, 0, 3), "aliyun-hk".to_string());
-        assert_eq!(
-            route_name(
-                Ipv4Addr::new(0, 0, 0, 1),
-                Ipv4Addr::new(10, 26, 0, 1),
-                &peer_names
-            ),
-            "control"
-        );
         assert_eq!(
             route_name(
                 Ipv4Addr::new(10, 26, 0, 1),

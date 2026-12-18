@@ -489,21 +489,22 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     return Ok(());
                 }
                 let metric = net_packet.origin_ttl() - net_packet.ttl() + 1;
-                let from_control_or_gateway =
-                    self.runtime.control_session.is_control_addr(endpoint.addr)
-                        || self
-                            .runtime
-                            .data_plane
-                            .gateway_sessions
-                            .is_gateway_addr(endpoint.addr);
-                let learned_metric = if from_control_or_gateway {
-                    metric.max(2)
-                } else {
-                    metric
-                };
                 let rt = (current_time - pong_packet.time()) as i64;
-                let route = Route::new(endpoint, learned_metric, rt);
-                self.runtime.routes().add_path(net_packet.source(), route);
+                if net_packet.source() != crate::handle::CONTROL_VIP
+                    && self
+                        .runtime
+                        .data_plane
+                        .gateway_sessions
+                        .is_gateway_addr(endpoint.addr)
+                {
+                    let route = Route::with_kind(
+                        endpoint,
+                        crate::data_plane::route_state::RouteKind::GatewayRelay,
+                        metric,
+                        rt,
+                    );
+                    self.runtime.routes().add_path(net_packet.source(), route);
+                }
                 let epoch = self.runtime.state.peers.epoch();
                 if pong_packet.epoch() != epoch {
                     //纪元不一致，可能有新客户端连接，向服务端拉取客户端列表

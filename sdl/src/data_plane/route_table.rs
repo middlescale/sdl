@@ -163,6 +163,7 @@ impl RouteTable {
                 }
                 new_direct_deadline &= !x.is_p2p();
                 x.metric = route.metric;
+                x.kind = route.kind;
                 x.rt = route.rt;
                 x.loss_rate = route.loss_rate;
                 exist = true;
@@ -678,6 +679,28 @@ mod tests {
         let (route, has_direct) = table.payload_route_read(&vip, Duration::from_millis(1));
         assert!(route.is_none());
         assert!(!has_direct);
+    }
+
+    #[test]
+    fn gateway_relay_with_unchanged_ttl_does_not_displace_direct_route() {
+        let vip = Ipv4Addr::new(10, 0, 0, 23);
+        let direct = Route::new(endpoint(2023), 1, 50);
+        let relay = Route::with_kind(
+            endpoint(2024),
+            crate::data_plane::route_state::RouteKind::GatewayRelay,
+            1,
+            5,
+        );
+        let table = RouteTable::new(UseChannelType::Auto, false);
+        assert!(table.add_route(vip, direct));
+        assert!(!table.add_route(vip, relay));
+        assert_eq!(
+            table
+                .get_first_live_route(&vip, Duration::from_secs(30))
+                .unwrap()
+                .endpoint,
+            direct.endpoint
+        );
     }
 
     #[test]

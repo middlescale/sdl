@@ -21,12 +21,10 @@ pub struct RouteState {
 
 impl RouteState {
     pub fn from_route(peer_ip: Ipv4Addr, route: Route, virtual_gateway: Ipv4Addr) -> Self {
-        let kind = if route.is_p2p() {
-            RouteKind::P2p
-        } else if peer_ip == virtual_gateway {
+        let kind = if route.kind == RouteKind::Relay && peer_ip == virtual_gateway {
             RouteKind::GatewayRelay
         } else {
-            RouteKind::Relay
+            route.kind
         };
         Self {
             peer_ip,
@@ -38,7 +36,7 @@ impl RouteState {
     }
 
     pub fn route(&self) -> Route {
-        Route::new(self.endpoint, self.metric, self.rt)
+        Route::with_kind(self.endpoint, self.kind, self.metric, self.rt)
     }
 
     pub fn is_p2p(&self) -> bool {
