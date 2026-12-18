@@ -355,6 +355,7 @@ impl ControlSession {
         let mut public_addr_delay = Duration::from_secs(3);
         let mut last_relay_repunch_at = Instant::now();
         let mut last_periodic_repunch_target = None;
+        let mut last_mapping_report_at: Option<Instant> = None;
         loop {
             let current_device = self.current_device();
             if current_device.status.offline() {
@@ -418,6 +419,17 @@ impl ControlSession {
                 .route_manager
                 .use_channel_type()
                 .is_only_relay();
+            if direct_routes_enabled
+                && last_mapping_report_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+                && self.nat_test.has_mapping_change()
+            {
+                last_mapping_report_at = Some(Instant::now());
+                if let Err(err) =
+                    self.send_status_report_packet(PunchTriggerReason::StatusReportOnly)
+                {
+                    log::debug!("could not advertise updated UDP mapping: {err}");
+                }
+            }
             if direct_routes_enabled && last_public_addr_at.elapsed() >= public_addr_delay {
                 if let Err(e) = self.nat_test.request_public_addr() {
                     log::warn!("{:?}", e);
@@ -726,12 +738,19 @@ impl ControlSession {
     /// Unlike the normal status path, this deliberately discards and refreshes
     /// a previously known NAT mapping before control sees the report.
     pub fn refresh_nat_and_report_punch_status(&self, reason: PunchTriggerReason) {
+        self.nat_test.invalidate_public_mapping();
         let control_session = self.clone();
         thread::Builder::new()
             .name("underlayRecovery".into())
             .spawn(move || {
-                if let Err(err) = control_session.nat_test.refresh_after_underlay_change() {
+                if let Err(err) = control_session.nat_test.probe_after_underlay_change() {
                     log::warn!("underlay NAT refresh failed: {:?}", err);
+                }
+                if !control_session.nat_test.has_public_udp_endpoints() {
+                    let _ = control_session.nat_test.request_public_addr();
+                    control_session
+                        .nat_test
+                        .wait_for_public_udp_endpoint(Duration::from_secs(2));
                 }
                 if let Err(err) = control_session.send_status_report_packet(reason) {
                     log::warn!("underlay status report failed: {:?}", err);
@@ -757,7 +776,9 @@ impl ControlSession {
                     if let Err(e) = control_session.nat_test.request_public_addr() {
                         log::warn!("{:?}", e);
                     }
-                    thread::sleep(Duration::from_secs(2));
+                    control_session
+                        .nat_test
+                        .wait_for_public_udp_endpoint(Duration::from_secs(2));
                 }
                 if let Err(e) = control_session
                     .send_status_report_packet_for_target(reason, recovery_punch_target)
@@ -813,13 +834,13 @@ impl ControlSession {
         }
         message.up_stream = self.data_plane_stats.up_traffic_total();
         message.down_stream = self.data_plane_stats.down_traffic_total();
-        message.nat_type =
-            protobuf::EnumOrUnknown::new(if self.nat_test.nat_info().nat_type.is_cone() {
-                PunchNatType::Cone
-            } else {
-                PunchNatType::Symmetric
-            });
+        let mapping_changed = self.nat_test.take_mapping_change();
         let nat_info = self.nat_test.nat_info();
+        message.nat_type = protobuf::EnumOrUnknown::new(if nat_info.nat_type.is_cone() {
+            PunchNatType::Cone
+        } else {
+            PunchNatType::Symmetric
+        });
         message.public_udp_endpoints = nat_info
             .public_udp_endpoints
             .iter()
@@ -855,12 +876,17 @@ impl ControlSession {
             })
             .collect();
         message.punch_trigger_reason = protobuf::EnumOrUnknown::new(reason);
-        let buf = message.write_to_bytes().map_err(|e| {
-            io::Error::new(io::ErrorKind::Other, format!("up_status_packet {:?}", e))
-        })?;
-        self.send_service_payload(service_packet::Protocol::ClientStatusInfo, &buf)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        Ok(())
+        let result = message
+            .write_to_bytes()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("up_status_packet {:?}", e)))
+            .and_then(|buf| {
+                self.send_service_payload(service_packet::Protocol::ClientStatusInfo, &buf)
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+            });
+        if result.is_err() && mapping_changed {
+            self.nat_test.mark_mapping_changed();
+        }
+        result
     }
 
     pub fn server_addr(&self) -> SocketAddr {
@@ -958,13 +984,8 @@ fn build_registration_signature(
     online_kx_pub: &[u8],
     nonce: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
-    let payload = build_registration_signed_payload(
-        nonce,
-        group,
-        device_id,
-        device_pub_key,
-        online_kx_pub,
-    );
+    let payload =
+        build_registration_signed_payload(nonce, group, device_id, device_pub_key, online_kx_pub);
     sign_device_payload(device_id, &payload)
 }
 
@@ -1001,9 +1022,9 @@ fn handshake_request_packet() -> io::Result<NetPacket<Vec<u8>>> {
     request
         .capabilities
         .push(CAPABILITY_GATEWAY_TICKET_V1.to_string());
-    request.capabilities.push(
-        crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.to_string(),
-    );
+    request
+        .capabilities
+        .push(crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.to_string());
     let bytes = request
         .write_to_bytes()
         .map_err(|e| io::Error::other(format!("handshake_request_packet {:?}", e)))?;

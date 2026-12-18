@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_utils::atomic::AtomicCell;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rand::prelude::SliceRandom;
 use rand::Rng;
 
@@ -126,6 +126,8 @@ pub struct NatTest {
     default_interface: LocalInterface,
     udp_channel: UdpChannel,
     info: Arc<Mutex<NatInfo>>,
+    mapping_ready: Arc<Condvar>,
+    mapping_changed: Arc<std::sync::atomic::AtomicBool>,
     time: Arc<AtomicCell<Instant>>,
     pending_stun_requests: Arc<Mutex<Vec<PendingStunRequest>>>,
     local_udp_ports: Vec<u16>,
@@ -170,6 +172,8 @@ impl NatTest {
             default_interface,
             udp_channel,
             info,
+            mapping_ready: Arc::new(Condvar::new()),
+            mapping_changed: Default::default(),
             time: Arc::new(AtomicCell::new(
                 instant
                     .checked_sub(Duration::from_secs(100))
@@ -284,7 +288,36 @@ impl NatTest {
     }
     pub fn update_addr(&self, ip: Ipv4Addr, port: u16) -> bool {
         let mut guard = self.info.lock();
-        guard.update_addr(ip, port)
+        let updated = guard.update_addr(ip, port);
+        if updated && port != 0 && is_ipv4_global(&ip) {
+            self.mapping_changed
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.mapping_ready.notify_all();
+        }
+        updated
+    }
+
+    pub(crate) fn take_mapping_change(&self) -> bool {
+        self.mapping_changed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub(crate) fn has_mapping_change(&self) -> bool {
+        self.mapping_changed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_mapping_changed(&self) {
+        self.mapping_changed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn wait_for_public_udp_endpoint(&self, timeout: Duration) {
+        self.mapping_ready.wait_while_for(
+            &mut self.info.lock(),
+            |info| info.public_udp_endpoints.is_empty(),
+            timeout,
+        );
     }
     pub fn re_test(
         &self,
@@ -298,42 +331,61 @@ impl NatTest {
             stun_server.truncate(5);
             log::info!("stun_server truncate {:?}", stun_server);
         }
-        let (nat_type, public_udp_endpoints, port_range) =
-            stun::stun_test_nat(stun_server, default_interface)?;
-        if public_udp_endpoints.is_empty() {
-            Err(anyhow!("public_udp_endpoints.is_empty"))?
+        let probe = stun::stun_test_nat(stun_server, default_interface)?;
+        if probe.public_ips.is_empty() && probe.nat_type.is_none() {
+            Err(anyhow!("stun probe returned no reachable servers"))?
         }
-        let mut guard = self.info.lock();
-        guard.nat_type = nat_type;
-        guard.public_udp_endpoints = public_udp_endpoints.clone();
-        guard.public_ips = public_udp_endpoints
-            .iter()
-            .filter_map(|addr| match addr {
-                SocketAddr::V4(addr) => Some(*addr.ip()),
-                SocketAddr::V6(_) => None,
-            })
-            .collect();
-        guard.public_ports = public_udp_endpoints.iter().map(SocketAddr::port).collect();
-        guard.public_port_range = port_range;
-        if local_ipv4.is_some() {
-            guard.local_ipv4 = local_ipv4;
+        let nat_info = {
+            let mut guard = self.info.lock();
+            if let Some(nat_type) = probe.nat_type {
+                guard.nat_type = nat_type;
+                guard.public_port_range = if nat_type == NatType::Symmetric {
+                    probe.port_range
+                } else {
+                    0
+                };
+            } else if probe.port_range > 0 {
+                guard.public_port_range = probe.port_range;
+            }
+            for ip in probe.public_ips {
+                if is_ipv4_global(&ip) && !guard.public_ips.contains(&ip) {
+                    guard.public_ips.push(ip);
+                }
+            }
+            if local_ipv4.is_some() {
+                guard.local_ipv4 = local_ipv4;
+            }
+            guard.ipv6 = ipv6;
+            guard.clone()
+        };
+        // Trigger a STUN probe on the live P2P UDP listener socket so
+        // public_udp_endpoints / public_ports reflect the actual punchable port,
+        // never the closed ephemeral socket used for NAT mapping classification.
+        if let Err(err) = self.request_public_addr() {
+            log::debug!("request_public_addr after re_test failed: {:?}", err);
         }
-        guard.ipv6 = ipv6;
 
-        Ok(guard.clone())
+        Ok(nat_info)
     }
 
     /// Discards endpoints learned on the previous underlay and forces a fresh
     /// STUN probe. A suspend/resume can preserve this process while invalidating
     /// every NAT mapping it previously advertised.
-    pub fn refresh_after_underlay_change(&self) -> anyhow::Result<NatInfo> {
+    pub(crate) fn invalidate_public_mapping(&self) {
+        let mut pending = self.pending_stun_requests.lock();
+        pending.clear();
         {
             let mut info = self.info.lock();
             info.public_udp_endpoints.clear();
             info.public_ips.clear();
             info.public_ports.clear();
             info.public_port_range = 0;
+            self.take_mapping_change();
         }
+    }
+
+    /// Probes the new underlay after the caller has invalidated the old mapping.
+    pub(crate) fn probe_after_underlay_change(&self) -> anyhow::Result<NatInfo> {
         let local_ipv4 = if self.update_local_ipv4 {
             local_ipv4()
         } else {
@@ -371,12 +423,7 @@ impl NatTest {
     pub fn recv_data(&self, source_addr: SocketAddr, buf: &[u8]) -> anyhow::Result<bool> {
         if stun::looks_like_stun_response(buf) {
             if let Some((transaction_id, addr)) = stun::recv_stun_response(buf) {
-                if !self.take_pending_stun_request(transaction_id, source_addr) {
-                    return Ok(true);
-                }
-                if let Err(e) = self.recv_data_(source_addr, addr) {
-                    log::warn!("{:?}", e);
-                }
+                self.apply_stun_response(transaction_id, source_addr, addr);
             }
             Ok(true)
         } else {
@@ -403,7 +450,7 @@ impl NatTest {
             pending.drain(..drop_count);
         }
     }
-    fn take_pending_stun_request(&self, transaction_id: u128, source_addr: SocketAddr) -> bool {
+    fn apply_stun_response(&self, transaction_id: u128, source_addr: SocketAddr, addr: SocketAddr) {
         let now = Instant::now();
         let mut pending = self.pending_stun_requests.lock();
         pending.retain(|item| item.expires_at > now);
@@ -411,45 +458,12 @@ impl NatTest {
             item.transaction_id == transaction_id && item.server_addr == source_addr
         }) {
             pending.swap_remove(index);
-            true
-        } else {
-            false
-        }
-    }
-    fn recv_data_(&self, source_addr: SocketAddr, addr: SocketAddr) -> anyhow::Result<()> {
-        if let SocketAddr::V4(addr) = addr {
-            let mut check_fail = true;
-            let source_ip = match source_addr.ip() {
-                IpAddr::V4(ip) => ip,
-                IpAddr::V6(ip) => {
-                    if let Some(ip) = ip.to_ipv4() {
-                        ip
-                    } else {
-                        return Ok(());
-                    }
-                }
-            };
-            'a: for stun_server in &self.stun_server {
-                for x in stun_server.to_socket_addrs()? {
-                    if source_addr.port() == x.port() {
-                        if let IpAddr::V4(ip) = x.ip() {
-                            if ip == source_ip {
-                                check_fail = false;
-                                break 'a;
-                            }
-                        };
-                    }
-                }
-            }
-            if !check_fail {
-                if is_ipv4_global(addr.ip()) {
-                    if self.update_addr(*addr.ip(), addr.port()) {
-                        log::info!("回应地址{:?},来源stun {:?}", addr, source_addr)
-                    }
-                }
+            // Keep matching and publication atomic with underlay invalidation.
+            let SocketAddr::V4(addr) = addr else { return };
+            if is_ipv4_global(addr.ip()) && self.update_addr(*addr.ip(), addr.port()) {
+                log::info!("回应地址{:?},来源stun {:?}", addr, source_addr);
             }
         }
-        Ok(())
     }
 }
 

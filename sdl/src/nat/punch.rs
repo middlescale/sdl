@@ -200,6 +200,7 @@ impl NatInfo {
         }
     }
     pub fn update_addr(&mut self, ip: Ipv4Addr, port: u16) -> bool {
+        const MAX_RECENT_PUBLIC_UDP_ENDPOINTS: usize = 4;
         let mut updated = false;
         if port != 0 {
             if let Some(public_port) = self.public_ports.get_mut(0) {
@@ -208,16 +209,31 @@ impl NatInfo {
                     log::info!("端口变化={}:{}", ip, port)
                 }
                 *public_port = port;
-            }
-            let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
-            if !self.public_udp_endpoints.contains(&addr) {
-                self.public_udp_endpoints.push(addr);
+            } else {
+                self.public_ports.push(port);
                 updated = true;
+            }
+            if is_ipv4_global(&ip) {
+                let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
+                if self.public_udp_endpoints.first().copied() != Some(addr) {
+                    self.public_udp_endpoints
+                        .retain(|existing| existing != &addr);
+                    self.public_udp_endpoints.insert(0, addr);
+                    if self.nat_type.is_cone() {
+                        self.public_udp_endpoints.retain(|existing| {
+                            matches!(existing, SocketAddr::V6(_)) || existing == &addr
+                        });
+                    } else if self.public_udp_endpoints.len() > MAX_RECENT_PUBLIC_UDP_ENDPOINTS {
+                        self.public_udp_endpoints
+                            .truncate(MAX_RECENT_PUBLIC_UDP_ENDPOINTS);
+                    }
+                    updated = true;
+                }
             }
         }
         if is_ipv4_global(&ip) {
             if !self.public_ips.contains(&ip) {
-                self.public_ips.push(ip);
+                self.public_ips.insert(0, ip);
                 updated = true;
                 log::info!("ip变化={},{:?}", ip, self.public_ips)
             }
@@ -584,6 +600,60 @@ mod tests {
                 SocketAddr::V4(SocketAddrV4::new(public_ip, 53209)),
                 SocketAddr::V4(SocketAddrV4::new(public_ip, 53208)),
                 SocketAddr::V4(SocketAddrV4::new(public_ip, 29873)),
+            ]
+        );
+    }
+
+    #[test]
+    fn update_addr_prioritizes_latest_live_endpoint_and_bounds_history() {
+        let public_ip = Ipv4Addr::new(129, 204, 44, 203);
+        let shared_ipv6 = "2409:8a55:30dd:5124:4c71:69a7:f266:3444"
+            .parse::<Ipv6Addr>()
+            .unwrap();
+        let v6_ep = SocketAddr::V6(SocketAddrV6::new(shared_ipv6, 51425, 0, 0));
+
+        // Cone NAT keeps only the freshest IPv4 mapping + existing IPv6.
+        let mut cone = NatInfo::new(
+            vec![public_ip],
+            vec![40001],
+            vec![SocketAddr::V4(SocketAddrV4::new(public_ip, 40001)), v6_ep],
+            0,
+            None,
+            Some(shared_ipv6),
+            vec![51425],
+            NatType::Cone,
+            PunchModel::All,
+        );
+        assert!(cone.update_addr(public_ip, 40002));
+        assert_eq!(cone.public_ports, vec![40002]);
+        assert_eq!(
+            cone.public_udp_endpoints,
+            vec![SocketAddr::V4(SocketAddrV4::new(public_ip, 40002)), v6_ep,]
+        );
+
+        // Symmetric NAT keeps freshest at index 0 and bounds history to 4.
+        let mut sym = NatInfo::new(
+            vec![public_ip],
+            Vec::new(),
+            Vec::new(),
+            10,
+            None,
+            None,
+            vec![51425],
+            NatType::Symmetric,
+            PunchModel::IPv4Udp,
+        );
+        for port in [50001, 50002, 50003, 50004, 50005] {
+            assert!(sym.update_addr(public_ip, port));
+        }
+        assert_eq!(sym.public_ports, vec![50005]);
+        assert_eq!(
+            sym.public_udp_endpoints,
+            vec![
+                SocketAddr::V4(SocketAddrV4::new(public_ip, 50005)),
+                SocketAddr::V4(SocketAddrV4::new(public_ip, 50004)),
+                SocketAddr::V4(SocketAddrV4::new(public_ip, 50003)),
+                SocketAddr::V4(SocketAddrV4::new(public_ip, 50002)),
             ]
         );
     }
