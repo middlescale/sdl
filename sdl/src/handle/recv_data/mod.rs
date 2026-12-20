@@ -147,6 +147,10 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
         ) {
             return Ok(());
         }
+        self.runtime
+            .control_session
+            .traffic
+            .record_receive(ingress, &net_packet);
         let extend = NetPacket::unchecked(extend);
         if server_packet {
             self.server

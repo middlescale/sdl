@@ -474,6 +474,7 @@ pub(crate) fn command_info_from_state(
         .map(|port| format!("0.0.0.0:{}", port))
         .collect();
     Info {
+        control_traffic: Some(sdl.control_traffic_snapshot()),
         name,
         runtime_name,
         runtime_status: runtime_status_label(&service_state),

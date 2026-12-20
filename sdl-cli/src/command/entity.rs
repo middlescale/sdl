@@ -3,6 +3,8 @@ use std::net::SocketAddr;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Info {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_traffic: Option<serde_json::Value>,
     pub name: String,
     pub runtime_name: String,
     pub runtime_status: String,

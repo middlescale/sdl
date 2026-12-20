@@ -423,6 +423,10 @@ impl Sdl {
     pub fn peer_nat_info(&self, ip: &Ipv4Addr) -> Option<NatInfo> {
         self.runtime.state.peers.nat_info(ip)
     }
+    pub fn control_traffic_snapshot(&self) -> serde_json::Value {
+        self.runtime.control_session.traffic.snapshot()
+    }
+
     pub fn connection_status(&self) -> ConnectStatus {
         self.runtime.state.current_device.load().status
     }

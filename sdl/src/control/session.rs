@@ -78,6 +78,7 @@ impl SharedDataPlane {
 
 #[derive(Clone)]
 pub struct ControlSession {
+    pub(crate) traffic: Arc<super::traffic::ControlTraffic>,
     channel: Http3Channel,
     config: Arc<RuntimeConfig>,
     auth_request: Arc<RwLock<AuthRequestConfig>>,
@@ -107,6 +108,7 @@ impl ControlSession {
     ) -> Self {
         Self {
             channel,
+            traffic: Arc::default(),
             config,
             auth_request,
             exit_node_state,
@@ -132,7 +134,9 @@ impl ControlSession {
             self.channel
                 .update_server_name(control_addr.server_name().to_string());
         }
-        match self.channel.send_packet(packet) {
+        let result = self.channel.send_packet(packet);
+        self.traffic.record_send(packet, result.is_ok());
+        match result {
             Ok(()) => Ok(()),
             Err(e) => {
                 if e.kind() == io::ErrorKind::NotConnected {

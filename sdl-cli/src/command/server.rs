@@ -736,6 +736,19 @@ mod tests {
                     gateway_probe_failures: 0,
                     gateway_relay_send_failures: 0,
                     gateway_last_error: None,
+                    control_traffic: Some(serde_json::json!({
+                        "generation": "00000000000012e3",
+                        "sampled_at_unix_ms": 1700000000000u64,
+                        "counts": [
+                            {
+                                "outcome": "received",
+                                "protocol": "control",
+                                "subtype": null,
+                                "frames": 2,
+                                "bytes": 80
+                            }
+                        ]
+                    })),
                     gateway_last_error_kind: None,
                     gateway_last_error_at_unix_ms: 0,
                     gateway_error_count: 0,
@@ -812,6 +825,13 @@ mod tests {
         let out = command("status", &handler).unwrap();
         let parsed: Info = serde_yaml::from_str(&out).unwrap();
         assert_eq!(parsed.name, "status-ok");
+        let traffic = parsed
+            .control_traffic
+            .expect("control_traffic should round-trip through YAML IPC");
+        assert_eq!(traffic["generation"], "00000000000012e3");
+        assert_eq!(traffic["counts"][0]["subtype"], serde_json::Value::Null);
+        assert_eq!(traffic["counts"][0]["frames"], 2);
+        assert_eq!(traffic["counts"][0]["bytes"], 80);
     }
 
     struct FailingRenameHandler;
