@@ -70,7 +70,9 @@ fn unix_state_root() -> io::Result<PathBuf> {
 #[cfg(unix)]
 pub(crate) fn command_socket_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
-    return PathBuf::from("/var/run/sdl");
+    // /private/var/run can be group-writable on macOS. Keep the IPC
+    // trust checks strict and use SDL's own directory under /private/var/db.
+    return PathBuf::from("/private/var/db/sdl-ipc");
     #[cfg(not(target_os = "macos"))]
     PathBuf::from("/run/sdl")
 }

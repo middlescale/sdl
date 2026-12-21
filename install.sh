@@ -92,17 +92,20 @@ TARGET_GID="$(id -g "${TARGET_USER}")"
 umask 077
 
 prepare_trusted_install_dir() {
-  local dir="$1" owner mode
+  local dir="$1" action="${2:-create}" owner mode
   [[ "${dir}" == /* && "${dir}/" != *'/../'* && "${dir}/" != *'/./'* ]] || {
     echo "install directory must be an absolute path without traversal: ${dir}" >&2; exit 1;
   }
   if [[ "${dir}" != / ]]; then
-    prepare_trusted_install_dir "$(dirname "${dir}")"
+    prepare_trusted_install_dir "$(dirname "${dir}")" "${action}"
   fi
   if [[ -L "${dir}" ]]; then
     echo "refusing symlink in install directory: ${dir}" >&2; exit 1
   fi
   if [[ ! -e "${dir}" ]]; then
+    if [[ "${action}" == check ]]; then
+      return 0
+    fi
     install -d -m 755 "${dir}"
   fi
   if [[ "${OS_NAME}" == Darwin ]]; then
@@ -113,7 +116,7 @@ prepare_trusted_install_dir() {
     mode="$(stat -c '%a' "${dir}")"
   fi
   if [[ ! -d "${dir}" || "${owner}" != 0 ]] || (( (8#${mode} & 022) != 0 )); then
-    echo "SDL install directory and its parents must be root-owned and not writable by other users: ${dir}" >&2; exit 1
+    echo "SDL install directory and its parents must be root-owned directories without group/other write access: ${dir} (uid=${owner}, mode=${mode})" >&2; exit 1
   fi
 }
 
@@ -473,6 +476,11 @@ seal_service_state() {
   done
 }
 
+preflight_install_tree() {
+  log_step "Checking install directory permissions under ${INSTALL_DIR}"
+  prepare_trusted_install_dir "${INSTALL_DIR}/log" check
+}
+
 prepare_install_tree() {
   log_step "Preparing install directories under ${INSTALL_DIR}"
   prepare_trusted_install_dir "${INSTALL_DIR}"
@@ -512,6 +520,7 @@ install_systemd_service() {
     exit 1
   fi
 
+  preflight_install_tree
   log_step "Stopping existing service if present: ${SERVICE_NAME}"
   systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
 
@@ -560,10 +569,15 @@ install_launchd_service() {
     exit 1
   fi
 
+  preflight_install_tree
+  prepare_trusted_install_dir /private/var/db/sdl-ipc check
   log_step "Stopping existing launchd service if present: ${launchd_label}"
   launchctl bootout system "${plist_path}" >/dev/null 2>&1 || true
 
   prepare_install_tree
+  # The public CLI executable is behind a symlink into this directory.
+  # Do not change permissions on private state or configuration.
+  chmod a+x "${INSTALL_DIR}"
 
   log_step "Writing launchd plist: ${plist_path}"
   cat > "${plist_path}" <<EOF
@@ -607,6 +621,21 @@ EOF
   launchctl bootstrap system "${plist_path}"
   launchctl enable "system/${launchd_label}" >/dev/null 2>&1 || true
   launchctl kickstart -k "system/${launchd_label}"
+  log_step "Waiting for the local SDL command socket"
+  local attempt ready=0
+  for ((attempt = 0; attempt < 15; attempt++)); do
+    if sudo -u "${TARGET_USER}" -- "${INSTALL_DIR}/sdl" status --json >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "${ready}" != 1 ]]; then
+    echo "SDL launchd job did not become ready for ${TARGET_USER}." >&2
+    sudo -u "${TARGET_USER}" -- "${INSTALL_DIR}/sdl" status --json >/dev/null || true
+    echo "Check launchctl print system/${launchd_label} and logs under ${INSTALL_DIR}/log." >&2
+    exit 1
+  fi
 
   echo "Installed SDL to ${INSTALL_DIR}"
   echo "Symlinked CLI tools into ${LINK_DIR}"
