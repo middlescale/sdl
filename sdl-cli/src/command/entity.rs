@@ -5,6 +5,8 @@ use std::net::SocketAddr;
 pub struct Info {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_traffic: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_shadow: Option<serde_json::Value>,
     pub name: String,
     pub runtime_name: String,
     pub runtime_status: String,

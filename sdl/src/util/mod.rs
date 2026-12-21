@@ -1,4 +1,6 @@
 mod notify;
+#[doc(hidden)]
+pub mod private_files;
 pub use notify::{StopManager, Worker};
 
 // mod counter;

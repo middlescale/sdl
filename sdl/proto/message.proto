@@ -67,6 +67,7 @@ message RegistrationResponse {
     repeated GatewayAccessGrant gateway_access_grants = 13;
     uint64 gateway_policy_rev = 14;
     RegistrationErrorReason error_reason = 15;
+    ManifestShadowHint manifest_shadow_hint = 16;
 }
 enum GatewayChannelKind {
     GATEWAY_CHANNEL_UNKNOWN = 0;
@@ -290,11 +291,64 @@ message DeviceInfo {
     bool exit_node_usable = 13;
 }
 
+message SignedNetworkManifest {
+    string alg = 1;
+    string key_id = 2;
+    bytes payload = 3;
+    bytes signature = 4;
+}
+
+message NetworkManifest {
+    uint32 schema_version = 1;
+    string network_key = 2;
+    bytes network_instance_id = 3;
+    uint64 revision = 4;
+    uint64 issuance_seq = 5;
+    int64 issued_at_unix_ms = 6;
+    int64 expires_at_unix_ms = 7;
+    bytes config_payload = 8;
+    string issuer = 9;
+}
+
+// Static configuration only; no per-device tickets or session state.
+message ManifestNetworkConfig {
+    fixed32 virtual_gateway = 1;
+    fixed32 virtual_netmask = 2;
+    DnsProfile dns_profile = 3;
+    repeated ManifestMember members = 4;
+    repeated string required_capabilities = 5;
+    repeated ManifestGateway gateways = 6;
+}
+
+message ManifestMember {
+    string device_id = 1;
+    string name = 2;
+    fixed32 virtual_ip = 3;
+    bytes device_pub_key = 4;
+    int64 authorized_until_unix_ms = 5;
+    bool exit_node_approved = 6;
+}
+
+message ManifestGateway {
+    string gateway_id = 1;
+    string endpoint = 2;
+    repeated string capabilities = 3;
+}
+
+message ManifestShadowHint {
+    string issuer = 1;
+    string network_key = 2;
+    bytes network_instance_id = 3;
+    uint64 revision = 4;
+    uint64 issuance_seq = 5;
+}
+
 message DeviceList {
     uint32 epoch = 1;
     repeated DeviceInfo device_info_list = 2;
     repeated GatewayAccessGrant gateway_access_grants = 3;
     uint64 gateway_policy_rev = 4;
+    ManifestShadowHint manifest_shadow_hint = 5;
 }
 
 message PunchInfo {

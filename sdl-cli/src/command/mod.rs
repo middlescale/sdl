@@ -475,6 +475,7 @@ pub(crate) fn command_info_from_state(
         .collect();
     Info {
         control_traffic: Some(sdl.control_traffic_snapshot()),
+        manifest_shadow: sdl.manifest_shadow_snapshot(),
         name,
         runtime_name,
         runtime_status: runtime_status_label(&service_state),

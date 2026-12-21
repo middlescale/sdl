@@ -72,6 +72,23 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         let virtual_gateway = Ipv4Addr::from(response.virtual_gateway);
         let register_info = RegisterInfo::new(virtual_ip, virtual_netmask, virtual_gateway);
         log::info!("注册成功：{:?}", register_info);
+        let shadow_observation = self.runtime.control_session.shadow_enabled().then(|| {
+            let dns_profile = response.dns_profile.as_ref().map(|profile| DnsProfile {
+                servers: profile.servers.clone(),
+                match_domains: profile.match_domains.clone(),
+                peer_name_domain: profile.peer_name_domain.clone(),
+            });
+            crate::control::manifest_shadow::LegacyObservation {
+                self_device_id: self.runtime.config.device_id.clone(),
+                virtual_ip,
+                virtual_gateway,
+                virtual_netmask,
+                dns_profile,
+                check_network_fields: true,
+                peers: response.device_info_list.clone(),
+                hint: response.manifest_shadow_hint.as_ref().cloned(),
+            }
+        });
         let _device_list_update_guard = self.device_list_update_lock.lock();
         let recovering_from_auth_pending =
             self.runtime.reset_peer_epoch_for_auth_pending_recovery();
@@ -200,6 +217,10 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             }
             if old.status.offline() {
                 self.callback.success();
+            }
+            drop(_device_list_update_guard);
+            if let Some(obs) = shadow_observation {
+                self.runtime.control_session.observe_shadow_legacy(obs);
             }
         }
         Ok(())
