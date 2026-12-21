@@ -570,10 +570,14 @@ install_launchd_service() {
   fi
 
   preflight_install_tree
+  prepare_trusted_install_dir /private/var/db/sdl-ipc check
   log_step "Stopping existing launchd service if present: ${launchd_label}"
   launchctl bootout system "${plist_path}" >/dev/null 2>&1 || true
 
   prepare_install_tree
+  # The public CLI executable is behind a symlink into this directory.
+  # Do not change permissions on private state or configuration.
+  chmod a+x "${INSTALL_DIR}"
 
   log_step "Writing launchd plist: ${plist_path}"
   cat > "${plist_path}" <<EOF
@@ -617,6 +621,21 @@ EOF
   launchctl bootstrap system "${plist_path}"
   launchctl enable "system/${launchd_label}" >/dev/null 2>&1 || true
   launchctl kickstart -k "system/${launchd_label}"
+  log_step "Waiting for the local SDL command socket"
+  local attempt ready=0
+  for ((attempt = 0; attempt < 15; attempt++)); do
+    if sudo -u "${TARGET_USER}" -- "${INSTALL_DIR}/sdl" status --json >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "${ready}" != 1 ]]; then
+    echo "SDL launchd job did not become ready for ${TARGET_USER}." >&2
+    sudo -u "${TARGET_USER}" -- "${INSTALL_DIR}/sdl" status --json >/dev/null || true
+    echo "Check launchctl print system/${launchd_label} and logs under ${INSTALL_DIR}/log." >&2
+    exit 1
+  fi
 
   echo "Installed SDL to ${INSTALL_DIR}"
   echo "Symlinked CLI tools into ${LINK_DIR}"
