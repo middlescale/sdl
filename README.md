@@ -37,6 +37,38 @@ Install as a system service:
 sudo ./install.sh --source-dir ./target/release --user "$USER"
 ```
 
+### macOS installation and upgrade
+
+1. Download the macOS package from [Releases](https://github.com/middlescale/sdl/releases) and extract it into a **new directory**. The macOS release package targets Apple Silicon (ARM64). If replacing an earlier download of `0.9.2`, download it again: the corrected package has the same filename.
+2. From the extracted directory, run the installer as your normal login user with `sudo`. Do not run `sudo ./sdl-service` from your home or Downloads directory.
+
+   ```bash
+   sudo ./install.sh
+   sdl status
+   ```
+
+3. Use the same steps for an upgrade. Keep the existing installation directory; the installer replaces the binaries, restarts the launchd job, and preserves the existing device ID, key and configuration. Do not use `--overwrite-config` unless you intend to replace the configuration.
+
+**Migrating an older user-owned `/opt/sdl` directory:** If the installer reports `uid=501` (or any nonzero UID), inspect it with `ls -ldOe /opt /opt/sdl`. Continue only if `/opt/sdl` is a normal directory you recognize from your prior installation, not a symlink, and its parents pass the installer's checks. Do not adopt an unknown directory as root.
+
+First check `sudo launchctl print system/net.middlescale.sdl-service`. If it shows a loaded job, unload it with `sudo launchctl bootout system/net.middlescale.sdl-service` and confirm that `print` now reports the service is not found. Then, from the newly extracted package:
+
+```bash
+sudo chown root:wheel /opt/sdl &&
+stat -f 'uid=%u mode=%Lp inode=%i' /opt/sdl &&
+sudo ./install.sh &&
+sdl status
+```
+
+The directory should show `uid=0`. A root-owned `700` install root is accepted; the corrected installer adds traversal permission on that directory for the CLI. **Do not use recursive `chown` or `chmod`**, delete `/opt/sdl`, or change the permissions of `/private/var/run`. If the owner unexpectedly changes again, compare the owner and inode before and after installation instead of retrying blindly.
+
+If `sdl status` still fails after installation, inspect the current job and its logs:
+
+```bash
+sudo launchctl print system/net.middlescale.sdl-service
+sudo tail -n 40 /opt/sdl/log/sdl-service.out.log /opt/sdl/log/sdl-service.err.log
+```
+
 ### Windows installation and upgrade
 
 Download `sdl-x86_64-pc-windows-msvc-<version>.zip` from the
