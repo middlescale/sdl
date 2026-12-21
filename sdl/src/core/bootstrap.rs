@@ -426,6 +426,9 @@ impl Sdl {
     pub fn control_traffic_snapshot(&self) -> serde_json::Value {
         self.runtime.control_session.traffic.snapshot()
     }
+    pub fn manifest_shadow_snapshot(&self) -> Option<serde_json::Value> {
+        self.runtime.control_session.manifest_shadow_snapshot()
+    }
 
     pub fn connection_status(&self) -> ConnectStatus {
         self.runtime.state.current_device.load().status

@@ -367,6 +367,11 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             service_packet::Protocol::PushDeviceList => {
                 self.handle_push_device_list(current_device, net_packet)?
             }
+            service_packet::Protocol::ManifestShadowResponse => {
+                self.runtime
+                    .control_session
+                    .receive_shadow_manifest(net_packet.payload());
+            }
             service_packet::Protocol::DeviceAuthAck => {
                 self.handle_device_auth_ack(current_device, net_packet, endpoint)?
             }

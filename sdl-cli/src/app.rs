@@ -736,6 +736,7 @@ impl ServiceManager {
             gateway_relay_send_failures: 0,
             gateway_last_error: None,
             control_traffic: None,
+            manifest_shadow: None,
             gateway_last_error_kind: None,
             gateway_last_error_at_unix_ms: 0,
             gateway_error_count: 0,

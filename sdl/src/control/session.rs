@@ -78,6 +78,7 @@ impl SharedDataPlane {
 
 #[derive(Clone)]
 pub struct ControlSession {
+    shadow: super::manifest_shadow::ShadowCoordinator,
     pub(crate) traffic: Arc<super::traffic::ControlTraffic>,
     channel: Http3Channel,
     config: Arc<RuntimeConfig>,
@@ -106,9 +107,41 @@ impl ControlSession {
         nat_test: NatTest,
         negotiated_capabilities: Arc<RwLock<HashSet<String>>>,
     ) -> Self {
+        let traffic = Arc::new(super::traffic::ControlTraffic::default());
+        let account_scope = {
+            let auth = auth_request.read();
+            format!(
+                "{}|{}|{}",
+                auth.user_id.as_deref().unwrap_or(""),
+                config.token,
+                config.device_id
+            )
+        };
+        let pull_channel = channel.clone();
+        let pull_traffic = traffic.clone();
+        let pull_device = data_plane.current_device.clone();
+        let shadow = super::manifest_shadow::ShadowCoordinator::new(
+            config.server_addr.clone(),
+            account_scope,
+            Arc::new(move || {
+                let Ok(mut packet) = NetPacket::new(vec![0u8; HEAD_LEN]) else {
+                    return false;
+                };
+                packet.set_source(pull_device.load().virtual_ip);
+                packet.set_destination(CONTROL_VIP);
+                packet.set_default_version();
+                packet.set_initial_ttl(MAX_TTL);
+                packet.set_protocol(Protocol::Service);
+                packet.set_transport_protocol(service_packet::Protocol::ManifestShadowPull.into());
+                let ok = pull_channel.send_packet(&packet).is_ok();
+                pull_traffic.record_send(&packet, ok);
+                ok
+            }),
+        );
         Self {
             channel,
-            traffic: Arc::default(),
+            shadow,
+            traffic,
             config,
             auth_request,
             exit_node_state,
@@ -709,6 +742,9 @@ impl ControlSession {
         let mut negotiated = self.negotiated_capabilities.write();
         negotiated.clear();
         negotiated.extend(capabilities.iter().cloned());
+        let shadow_ok = negotiated.contains(super::manifest_shadow::MANIFEST_SHADOW_CAPABILITY);
+        drop(negotiated);
+        self.shadow.set_negotiated(shadow_ok);
     }
 
     pub fn set_registration_nonce(&self, nonce: Vec<u8>) {
@@ -716,12 +752,34 @@ impl ControlSession {
     }
 
     fn clear_negotiated_capabilities(&self) {
+        self.shadow.set_negotiated(false);
         self.negotiated_capabilities.write().clear();
         *self.registration_nonce.write() = None;
     }
 
     fn has_capability(&self, capability: &str) -> bool {
         self.negotiated_capabilities.read().contains(capability)
+    }
+
+    pub(crate) fn shadow_enabled(&self) -> bool {
+        super::manifest_shadow::pilot_enabled()
+            && self.has_capability(super::manifest_shadow::MANIFEST_SHADOW_CAPABILITY)
+    }
+
+    pub(crate) fn observe_shadow_legacy(&self, obs: super::manifest_shadow::LegacyObservation) {
+        if self.shadow_enabled() {
+            self.shadow.observe_legacy(obs);
+        }
+    }
+
+    pub(crate) fn receive_shadow_manifest(&self, wire: &[u8]) {
+        if self.shadow_enabled() {
+            self.shadow.receive_envelope(wire.to_vec());
+        }
+    }
+
+    pub fn manifest_shadow_snapshot(&self) -> Option<serde_json::Value> {
+        self.shadow.diagnostics_json()
     }
 
     pub fn request_punch_status_report_with_nat_ready(&self, reason: PunchTriggerReason) {
@@ -1017,6 +1075,11 @@ fn append_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
 fn handshake_request_packet() -> io::Result<NetPacket<Vec<u8>>> {
     let mut request = HandshakeRequest::new();
     request.version = crate::build_version_string();
+    if super::manifest_shadow::pilot_enabled() {
+        request
+            .capabilities
+            .push(super::manifest_shadow::MANIFEST_SHADOW_CAPABILITY.into());
+    }
     request
         .capabilities
         .push(CAPABILITY_UDP_ENDPOINT_REPORT_V1.to_string());

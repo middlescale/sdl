@@ -1150,6 +1150,8 @@ pub struct RegistrationResponse {
     pub gateway_policy_rev: u64,
     // @@protoc_insertion_point(field:RegistrationResponse.error_reason)
     pub error_reason: ::protobuf::EnumOrUnknown<RegistrationErrorReason>,
+    // @@protoc_insertion_point(field:RegistrationResponse.manifest_shadow_hint)
+    pub manifest_shadow_hint: ::protobuf::MessageField<ManifestShadowHint>,
     // special fields
     // @@protoc_insertion_point(special_field:RegistrationResponse.special_fields)
     pub special_fields: ::protobuf::SpecialFields,
@@ -1167,7 +1169,7 @@ impl RegistrationResponse {
     }
 
     fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
-        let mut fields = ::std::vec::Vec::with_capacity(15);
+        let mut fields = ::std::vec::Vec::with_capacity(16);
         let mut oneofs = ::std::vec::Vec::with_capacity(0);
         fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
             "virtual_ip",
@@ -1244,6 +1246,11 @@ impl RegistrationResponse {
             |m: &RegistrationResponse| { &m.error_reason },
             |m: &mut RegistrationResponse| { &mut m.error_reason },
         ));
+        fields.push(::protobuf::reflect::rt::v2::make_message_field_accessor::<_, ManifestShadowHint>(
+            "manifest_shadow_hint",
+            |m: &RegistrationResponse| { &m.manifest_shadow_hint },
+            |m: &mut RegistrationResponse| { &mut m.manifest_shadow_hint },
+        ));
         ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<RegistrationResponse>(
             "RegistrationResponse",
             fields,
@@ -1307,6 +1314,9 @@ impl ::protobuf::Message for RegistrationResponse {
                 120 => {
                     self.error_reason = is.read_enum_or_unknown()?;
                 },
+                130 => {
+                    ::protobuf::rt::read_singular_message_into_field(is, &mut self.manifest_shadow_hint)?;
+                },
                 tag => {
                     ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                 },
@@ -1368,6 +1378,10 @@ impl ::protobuf::Message for RegistrationResponse {
         if self.error_reason != ::protobuf::EnumOrUnknown::new(RegistrationErrorReason::REGISTRATION_ERROR_REASON_UNSPECIFIED) {
             my_size += ::protobuf::rt::int32_size(15, self.error_reason.value());
         }
+        if let Some(v) = self.manifest_shadow_hint.as_ref() {
+            let len = v.compute_size();
+            my_size += 2 + ::protobuf::rt::compute_raw_varint64_size(len) + len;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
         self.special_fields.cached_size().set(my_size as u32);
         my_size
@@ -1419,6 +1433,9 @@ impl ::protobuf::Message for RegistrationResponse {
         if self.error_reason != ::protobuf::EnumOrUnknown::new(RegistrationErrorReason::REGISTRATION_ERROR_REASON_UNSPECIFIED) {
             os.write_enum(15, ::protobuf::EnumOrUnknown::value(&self.error_reason))?;
         }
+        if let Some(v) = self.manifest_shadow_hint.as_ref() {
+            ::protobuf::rt::write_message_field_with_cached_size(16, v, os)?;
+        }
         os.write_unknown_fields(self.special_fields.unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -1451,6 +1468,7 @@ impl ::protobuf::Message for RegistrationResponse {
         self.gateway_access_grants.clear();
         self.gateway_policy_rev = 0;
         self.error_reason = ::protobuf::EnumOrUnknown::new(RegistrationErrorReason::REGISTRATION_ERROR_REASON_UNSPECIFIED);
+        self.manifest_shadow_hint.clear();
         self.special_fields.clear();
     }
 
@@ -1471,6 +1489,7 @@ impl ::protobuf::Message for RegistrationResponse {
             gateway_access_grants: ::std::vec::Vec::new(),
             gateway_policy_rev: 0,
             error_reason: ::protobuf::EnumOrUnknown::from_i32(0),
+            manifest_shadow_hint: ::protobuf::MessageField::none(),
             special_fields: ::protobuf::SpecialFields::new(),
         };
         &instance
@@ -6478,6 +6497,1227 @@ impl ::protobuf::reflect::ProtobufValue for DeviceInfo {
 }
 
 #[derive(PartialEq,Clone,Default,Debug)]
+// @@protoc_insertion_point(message:SignedNetworkManifest)
+pub struct SignedNetworkManifest {
+    // message fields
+    // @@protoc_insertion_point(field:SignedNetworkManifest.alg)
+    pub alg: ::std::string::String,
+    // @@protoc_insertion_point(field:SignedNetworkManifest.key_id)
+    pub key_id: ::std::string::String,
+    // @@protoc_insertion_point(field:SignedNetworkManifest.payload)
+    pub payload: ::std::vec::Vec<u8>,
+    // @@protoc_insertion_point(field:SignedNetworkManifest.signature)
+    pub signature: ::std::vec::Vec<u8>,
+    // special fields
+    // @@protoc_insertion_point(special_field:SignedNetworkManifest.special_fields)
+    pub special_fields: ::protobuf::SpecialFields,
+}
+
+impl<'a> ::std::default::Default for &'a SignedNetworkManifest {
+    fn default() -> &'a SignedNetworkManifest {
+        <SignedNetworkManifest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl SignedNetworkManifest {
+    pub fn new() -> SignedNetworkManifest {
+        ::std::default::Default::default()
+    }
+
+    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
+        let mut fields = ::std::vec::Vec::with_capacity(4);
+        let mut oneofs = ::std::vec::Vec::with_capacity(0);
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "alg",
+            |m: &SignedNetworkManifest| { &m.alg },
+            |m: &mut SignedNetworkManifest| { &mut m.alg },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "key_id",
+            |m: &SignedNetworkManifest| { &m.key_id },
+            |m: &mut SignedNetworkManifest| { &mut m.key_id },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "payload",
+            |m: &SignedNetworkManifest| { &m.payload },
+            |m: &mut SignedNetworkManifest| { &mut m.payload },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "signature",
+            |m: &SignedNetworkManifest| { &m.signature },
+            |m: &mut SignedNetworkManifest| { &mut m.signature },
+        ));
+        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<SignedNetworkManifest>(
+            "SignedNetworkManifest",
+            fields,
+            oneofs,
+        )
+    }
+}
+
+impl ::protobuf::Message for SignedNetworkManifest {
+    const NAME: &'static str = "SignedNetworkManifest";
+
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
+        while let Some(tag) = is.read_raw_tag_or_eof()? {
+            match tag {
+                10 => {
+                    self.alg = is.read_string()?;
+                },
+                18 => {
+                    self.key_id = is.read_string()?;
+                },
+                26 => {
+                    self.payload = is.read_bytes()?;
+                },
+                34 => {
+                    self.signature = is.read_bytes()?;
+                },
+                tag => {
+                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u64 {
+        let mut my_size = 0;
+        if !self.alg.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.alg);
+        }
+        if !self.key_id.is_empty() {
+            my_size += ::protobuf::rt::string_size(2, &self.key_id);
+        }
+        if !self.payload.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(3, &self.payload);
+        }
+        if !self.signature.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(4, &self.signature);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
+        self.special_fields.cached_size().set(my_size as u32);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
+        if !self.alg.is_empty() {
+            os.write_string(1, &self.alg)?;
+        }
+        if !self.key_id.is_empty() {
+            os.write_string(2, &self.key_id)?;
+        }
+        if !self.payload.is_empty() {
+            os.write_bytes(3, &self.payload)?;
+        }
+        if !self.signature.is_empty() {
+            os.write_bytes(4, &self.signature)?;
+        }
+        os.write_unknown_fields(self.special_fields.unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn special_fields(&self) -> &::protobuf::SpecialFields {
+        &self.special_fields
+    }
+
+    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
+        &mut self.special_fields
+    }
+
+    fn new() -> SignedNetworkManifest {
+        SignedNetworkManifest::new()
+    }
+
+    fn clear(&mut self) {
+        self.alg.clear();
+        self.key_id.clear();
+        self.payload.clear();
+        self.signature.clear();
+        self.special_fields.clear();
+    }
+
+    fn default_instance() -> &'static SignedNetworkManifest {
+        static instance: SignedNetworkManifest = SignedNetworkManifest {
+            alg: ::std::string::String::new(),
+            key_id: ::std::string::String::new(),
+            payload: ::std::vec::Vec::new(),
+            signature: ::std::vec::Vec::new(),
+            special_fields: ::protobuf::SpecialFields::new(),
+        };
+        &instance
+    }
+}
+
+impl ::protobuf::MessageFull for SignedNetworkManifest {
+    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
+        descriptor.get(|| file_descriptor().message_by_package_relative_name("SignedNetworkManifest").unwrap()).clone()
+    }
+}
+
+impl ::std::fmt::Display for SignedNetworkManifest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for SignedNetworkManifest {
+    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
+}
+
+#[derive(PartialEq,Clone,Default,Debug)]
+// @@protoc_insertion_point(message:NetworkManifest)
+pub struct NetworkManifest {
+    // message fields
+    // @@protoc_insertion_point(field:NetworkManifest.schema_version)
+    pub schema_version: u32,
+    // @@protoc_insertion_point(field:NetworkManifest.network_key)
+    pub network_key: ::std::string::String,
+    // @@protoc_insertion_point(field:NetworkManifest.network_instance_id)
+    pub network_instance_id: ::std::vec::Vec<u8>,
+    // @@protoc_insertion_point(field:NetworkManifest.revision)
+    pub revision: u64,
+    // @@protoc_insertion_point(field:NetworkManifest.issuance_seq)
+    pub issuance_seq: u64,
+    // @@protoc_insertion_point(field:NetworkManifest.issued_at_unix_ms)
+    pub issued_at_unix_ms: i64,
+    // @@protoc_insertion_point(field:NetworkManifest.expires_at_unix_ms)
+    pub expires_at_unix_ms: i64,
+    // @@protoc_insertion_point(field:NetworkManifest.config_payload)
+    pub config_payload: ::std::vec::Vec<u8>,
+    // @@protoc_insertion_point(field:NetworkManifest.issuer)
+    pub issuer: ::std::string::String,
+    // special fields
+    // @@protoc_insertion_point(special_field:NetworkManifest.special_fields)
+    pub special_fields: ::protobuf::SpecialFields,
+}
+
+impl<'a> ::std::default::Default for &'a NetworkManifest {
+    fn default() -> &'a NetworkManifest {
+        <NetworkManifest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl NetworkManifest {
+    pub fn new() -> NetworkManifest {
+        ::std::default::Default::default()
+    }
+
+    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
+        let mut fields = ::std::vec::Vec::with_capacity(9);
+        let mut oneofs = ::std::vec::Vec::with_capacity(0);
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "schema_version",
+            |m: &NetworkManifest| { &m.schema_version },
+            |m: &mut NetworkManifest| { &mut m.schema_version },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "network_key",
+            |m: &NetworkManifest| { &m.network_key },
+            |m: &mut NetworkManifest| { &mut m.network_key },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "network_instance_id",
+            |m: &NetworkManifest| { &m.network_instance_id },
+            |m: &mut NetworkManifest| { &mut m.network_instance_id },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "revision",
+            |m: &NetworkManifest| { &m.revision },
+            |m: &mut NetworkManifest| { &mut m.revision },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "issuance_seq",
+            |m: &NetworkManifest| { &m.issuance_seq },
+            |m: &mut NetworkManifest| { &mut m.issuance_seq },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "issued_at_unix_ms",
+            |m: &NetworkManifest| { &m.issued_at_unix_ms },
+            |m: &mut NetworkManifest| { &mut m.issued_at_unix_ms },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "expires_at_unix_ms",
+            |m: &NetworkManifest| { &m.expires_at_unix_ms },
+            |m: &mut NetworkManifest| { &mut m.expires_at_unix_ms },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "config_payload",
+            |m: &NetworkManifest| { &m.config_payload },
+            |m: &mut NetworkManifest| { &mut m.config_payload },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "issuer",
+            |m: &NetworkManifest| { &m.issuer },
+            |m: &mut NetworkManifest| { &mut m.issuer },
+        ));
+        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<NetworkManifest>(
+            "NetworkManifest",
+            fields,
+            oneofs,
+        )
+    }
+}
+
+impl ::protobuf::Message for NetworkManifest {
+    const NAME: &'static str = "NetworkManifest";
+
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
+        while let Some(tag) = is.read_raw_tag_or_eof()? {
+            match tag {
+                8 => {
+                    self.schema_version = is.read_uint32()?;
+                },
+                18 => {
+                    self.network_key = is.read_string()?;
+                },
+                26 => {
+                    self.network_instance_id = is.read_bytes()?;
+                },
+                32 => {
+                    self.revision = is.read_uint64()?;
+                },
+                40 => {
+                    self.issuance_seq = is.read_uint64()?;
+                },
+                48 => {
+                    self.issued_at_unix_ms = is.read_int64()?;
+                },
+                56 => {
+                    self.expires_at_unix_ms = is.read_int64()?;
+                },
+                66 => {
+                    self.config_payload = is.read_bytes()?;
+                },
+                74 => {
+                    self.issuer = is.read_string()?;
+                },
+                tag => {
+                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u64 {
+        let mut my_size = 0;
+        if self.schema_version != 0 {
+            my_size += ::protobuf::rt::uint32_size(1, self.schema_version);
+        }
+        if !self.network_key.is_empty() {
+            my_size += ::protobuf::rt::string_size(2, &self.network_key);
+        }
+        if !self.network_instance_id.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(3, &self.network_instance_id);
+        }
+        if self.revision != 0 {
+            my_size += ::protobuf::rt::uint64_size(4, self.revision);
+        }
+        if self.issuance_seq != 0 {
+            my_size += ::protobuf::rt::uint64_size(5, self.issuance_seq);
+        }
+        if self.issued_at_unix_ms != 0 {
+            my_size += ::protobuf::rt::int64_size(6, self.issued_at_unix_ms);
+        }
+        if self.expires_at_unix_ms != 0 {
+            my_size += ::protobuf::rt::int64_size(7, self.expires_at_unix_ms);
+        }
+        if !self.config_payload.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(8, &self.config_payload);
+        }
+        if !self.issuer.is_empty() {
+            my_size += ::protobuf::rt::string_size(9, &self.issuer);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
+        self.special_fields.cached_size().set(my_size as u32);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
+        if self.schema_version != 0 {
+            os.write_uint32(1, self.schema_version)?;
+        }
+        if !self.network_key.is_empty() {
+            os.write_string(2, &self.network_key)?;
+        }
+        if !self.network_instance_id.is_empty() {
+            os.write_bytes(3, &self.network_instance_id)?;
+        }
+        if self.revision != 0 {
+            os.write_uint64(4, self.revision)?;
+        }
+        if self.issuance_seq != 0 {
+            os.write_uint64(5, self.issuance_seq)?;
+        }
+        if self.issued_at_unix_ms != 0 {
+            os.write_int64(6, self.issued_at_unix_ms)?;
+        }
+        if self.expires_at_unix_ms != 0 {
+            os.write_int64(7, self.expires_at_unix_ms)?;
+        }
+        if !self.config_payload.is_empty() {
+            os.write_bytes(8, &self.config_payload)?;
+        }
+        if !self.issuer.is_empty() {
+            os.write_string(9, &self.issuer)?;
+        }
+        os.write_unknown_fields(self.special_fields.unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn special_fields(&self) -> &::protobuf::SpecialFields {
+        &self.special_fields
+    }
+
+    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
+        &mut self.special_fields
+    }
+
+    fn new() -> NetworkManifest {
+        NetworkManifest::new()
+    }
+
+    fn clear(&mut self) {
+        self.schema_version = 0;
+        self.network_key.clear();
+        self.network_instance_id.clear();
+        self.revision = 0;
+        self.issuance_seq = 0;
+        self.issued_at_unix_ms = 0;
+        self.expires_at_unix_ms = 0;
+        self.config_payload.clear();
+        self.issuer.clear();
+        self.special_fields.clear();
+    }
+
+    fn default_instance() -> &'static NetworkManifest {
+        static instance: NetworkManifest = NetworkManifest {
+            schema_version: 0,
+            network_key: ::std::string::String::new(),
+            network_instance_id: ::std::vec::Vec::new(),
+            revision: 0,
+            issuance_seq: 0,
+            issued_at_unix_ms: 0,
+            expires_at_unix_ms: 0,
+            config_payload: ::std::vec::Vec::new(),
+            issuer: ::std::string::String::new(),
+            special_fields: ::protobuf::SpecialFields::new(),
+        };
+        &instance
+    }
+}
+
+impl ::protobuf::MessageFull for NetworkManifest {
+    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
+        descriptor.get(|| file_descriptor().message_by_package_relative_name("NetworkManifest").unwrap()).clone()
+    }
+}
+
+impl ::std::fmt::Display for NetworkManifest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for NetworkManifest {
+    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
+}
+
+#[derive(PartialEq,Clone,Default,Debug)]
+// @@protoc_insertion_point(message:ManifestNetworkConfig)
+pub struct ManifestNetworkConfig {
+    // message fields
+    // @@protoc_insertion_point(field:ManifestNetworkConfig.virtual_gateway)
+    pub virtual_gateway: u32,
+    // @@protoc_insertion_point(field:ManifestNetworkConfig.virtual_netmask)
+    pub virtual_netmask: u32,
+    // @@protoc_insertion_point(field:ManifestNetworkConfig.dns_profile)
+    pub dns_profile: ::protobuf::MessageField<DnsProfile>,
+    // @@protoc_insertion_point(field:ManifestNetworkConfig.members)
+    pub members: ::std::vec::Vec<ManifestMember>,
+    // @@protoc_insertion_point(field:ManifestNetworkConfig.required_capabilities)
+    pub required_capabilities: ::std::vec::Vec<::std::string::String>,
+    // @@protoc_insertion_point(field:ManifestNetworkConfig.gateways)
+    pub gateways: ::std::vec::Vec<ManifestGateway>,
+    // special fields
+    // @@protoc_insertion_point(special_field:ManifestNetworkConfig.special_fields)
+    pub special_fields: ::protobuf::SpecialFields,
+}
+
+impl<'a> ::std::default::Default for &'a ManifestNetworkConfig {
+    fn default() -> &'a ManifestNetworkConfig {
+        <ManifestNetworkConfig as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl ManifestNetworkConfig {
+    pub fn new() -> ManifestNetworkConfig {
+        ::std::default::Default::default()
+    }
+
+    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
+        let mut fields = ::std::vec::Vec::with_capacity(6);
+        let mut oneofs = ::std::vec::Vec::with_capacity(0);
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "virtual_gateway",
+            |m: &ManifestNetworkConfig| { &m.virtual_gateway },
+            |m: &mut ManifestNetworkConfig| { &mut m.virtual_gateway },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "virtual_netmask",
+            |m: &ManifestNetworkConfig| { &m.virtual_netmask },
+            |m: &mut ManifestNetworkConfig| { &mut m.virtual_netmask },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_message_field_accessor::<_, DnsProfile>(
+            "dns_profile",
+            |m: &ManifestNetworkConfig| { &m.dns_profile },
+            |m: &mut ManifestNetworkConfig| { &mut m.dns_profile },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_vec_simpler_accessor::<_, _>(
+            "members",
+            |m: &ManifestNetworkConfig| { &m.members },
+            |m: &mut ManifestNetworkConfig| { &mut m.members },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_vec_simpler_accessor::<_, _>(
+            "required_capabilities",
+            |m: &ManifestNetworkConfig| { &m.required_capabilities },
+            |m: &mut ManifestNetworkConfig| { &mut m.required_capabilities },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_vec_simpler_accessor::<_, _>(
+            "gateways",
+            |m: &ManifestNetworkConfig| { &m.gateways },
+            |m: &mut ManifestNetworkConfig| { &mut m.gateways },
+        ));
+        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<ManifestNetworkConfig>(
+            "ManifestNetworkConfig",
+            fields,
+            oneofs,
+        )
+    }
+}
+
+impl ::protobuf::Message for ManifestNetworkConfig {
+    const NAME: &'static str = "ManifestNetworkConfig";
+
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
+        while let Some(tag) = is.read_raw_tag_or_eof()? {
+            match tag {
+                13 => {
+                    self.virtual_gateway = is.read_fixed32()?;
+                },
+                21 => {
+                    self.virtual_netmask = is.read_fixed32()?;
+                },
+                26 => {
+                    ::protobuf::rt::read_singular_message_into_field(is, &mut self.dns_profile)?;
+                },
+                34 => {
+                    self.members.push(is.read_message()?);
+                },
+                42 => {
+                    self.required_capabilities.push(is.read_string()?);
+                },
+                50 => {
+                    self.gateways.push(is.read_message()?);
+                },
+                tag => {
+                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u64 {
+        let mut my_size = 0;
+        if self.virtual_gateway != 0 {
+            my_size += 1 + 4;
+        }
+        if self.virtual_netmask != 0 {
+            my_size += 1 + 4;
+        }
+        if let Some(v) = self.dns_profile.as_ref() {
+            let len = v.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint64_size(len) + len;
+        }
+        for value in &self.members {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint64_size(len) + len;
+        };
+        for value in &self.required_capabilities {
+            my_size += ::protobuf::rt::string_size(5, &value);
+        };
+        for value in &self.gateways {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint64_size(len) + len;
+        };
+        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
+        self.special_fields.cached_size().set(my_size as u32);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
+        if self.virtual_gateway != 0 {
+            os.write_fixed32(1, self.virtual_gateway)?;
+        }
+        if self.virtual_netmask != 0 {
+            os.write_fixed32(2, self.virtual_netmask)?;
+        }
+        if let Some(v) = self.dns_profile.as_ref() {
+            ::protobuf::rt::write_message_field_with_cached_size(3, v, os)?;
+        }
+        for v in &self.members {
+            ::protobuf::rt::write_message_field_with_cached_size(4, v, os)?;
+        };
+        for v in &self.required_capabilities {
+            os.write_string(5, &v)?;
+        };
+        for v in &self.gateways {
+            ::protobuf::rt::write_message_field_with_cached_size(6, v, os)?;
+        };
+        os.write_unknown_fields(self.special_fields.unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn special_fields(&self) -> &::protobuf::SpecialFields {
+        &self.special_fields
+    }
+
+    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
+        &mut self.special_fields
+    }
+
+    fn new() -> ManifestNetworkConfig {
+        ManifestNetworkConfig::new()
+    }
+
+    fn clear(&mut self) {
+        self.virtual_gateway = 0;
+        self.virtual_netmask = 0;
+        self.dns_profile.clear();
+        self.members.clear();
+        self.required_capabilities.clear();
+        self.gateways.clear();
+        self.special_fields.clear();
+    }
+
+    fn default_instance() -> &'static ManifestNetworkConfig {
+        static instance: ManifestNetworkConfig = ManifestNetworkConfig {
+            virtual_gateway: 0,
+            virtual_netmask: 0,
+            dns_profile: ::protobuf::MessageField::none(),
+            members: ::std::vec::Vec::new(),
+            required_capabilities: ::std::vec::Vec::new(),
+            gateways: ::std::vec::Vec::new(),
+            special_fields: ::protobuf::SpecialFields::new(),
+        };
+        &instance
+    }
+}
+
+impl ::protobuf::MessageFull for ManifestNetworkConfig {
+    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
+        descriptor.get(|| file_descriptor().message_by_package_relative_name("ManifestNetworkConfig").unwrap()).clone()
+    }
+}
+
+impl ::std::fmt::Display for ManifestNetworkConfig {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for ManifestNetworkConfig {
+    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
+}
+
+#[derive(PartialEq,Clone,Default,Debug)]
+// @@protoc_insertion_point(message:ManifestMember)
+pub struct ManifestMember {
+    // message fields
+    // @@protoc_insertion_point(field:ManifestMember.device_id)
+    pub device_id: ::std::string::String,
+    // @@protoc_insertion_point(field:ManifestMember.name)
+    pub name: ::std::string::String,
+    // @@protoc_insertion_point(field:ManifestMember.virtual_ip)
+    pub virtual_ip: u32,
+    // @@protoc_insertion_point(field:ManifestMember.device_pub_key)
+    pub device_pub_key: ::std::vec::Vec<u8>,
+    // @@protoc_insertion_point(field:ManifestMember.authorized_until_unix_ms)
+    pub authorized_until_unix_ms: i64,
+    // @@protoc_insertion_point(field:ManifestMember.exit_node_approved)
+    pub exit_node_approved: bool,
+    // special fields
+    // @@protoc_insertion_point(special_field:ManifestMember.special_fields)
+    pub special_fields: ::protobuf::SpecialFields,
+}
+
+impl<'a> ::std::default::Default for &'a ManifestMember {
+    fn default() -> &'a ManifestMember {
+        <ManifestMember as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl ManifestMember {
+    pub fn new() -> ManifestMember {
+        ::std::default::Default::default()
+    }
+
+    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
+        let mut fields = ::std::vec::Vec::with_capacity(6);
+        let mut oneofs = ::std::vec::Vec::with_capacity(0);
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "device_id",
+            |m: &ManifestMember| { &m.device_id },
+            |m: &mut ManifestMember| { &mut m.device_id },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "name",
+            |m: &ManifestMember| { &m.name },
+            |m: &mut ManifestMember| { &mut m.name },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "virtual_ip",
+            |m: &ManifestMember| { &m.virtual_ip },
+            |m: &mut ManifestMember| { &mut m.virtual_ip },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "device_pub_key",
+            |m: &ManifestMember| { &m.device_pub_key },
+            |m: &mut ManifestMember| { &mut m.device_pub_key },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "authorized_until_unix_ms",
+            |m: &ManifestMember| { &m.authorized_until_unix_ms },
+            |m: &mut ManifestMember| { &mut m.authorized_until_unix_ms },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "exit_node_approved",
+            |m: &ManifestMember| { &m.exit_node_approved },
+            |m: &mut ManifestMember| { &mut m.exit_node_approved },
+        ));
+        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<ManifestMember>(
+            "ManifestMember",
+            fields,
+            oneofs,
+        )
+    }
+}
+
+impl ::protobuf::Message for ManifestMember {
+    const NAME: &'static str = "ManifestMember";
+
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
+        while let Some(tag) = is.read_raw_tag_or_eof()? {
+            match tag {
+                10 => {
+                    self.device_id = is.read_string()?;
+                },
+                18 => {
+                    self.name = is.read_string()?;
+                },
+                29 => {
+                    self.virtual_ip = is.read_fixed32()?;
+                },
+                34 => {
+                    self.device_pub_key = is.read_bytes()?;
+                },
+                40 => {
+                    self.authorized_until_unix_ms = is.read_int64()?;
+                },
+                48 => {
+                    self.exit_node_approved = is.read_bool()?;
+                },
+                tag => {
+                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u64 {
+        let mut my_size = 0;
+        if !self.device_id.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.device_id);
+        }
+        if !self.name.is_empty() {
+            my_size += ::protobuf::rt::string_size(2, &self.name);
+        }
+        if self.virtual_ip != 0 {
+            my_size += 1 + 4;
+        }
+        if !self.device_pub_key.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(4, &self.device_pub_key);
+        }
+        if self.authorized_until_unix_ms != 0 {
+            my_size += ::protobuf::rt::int64_size(5, self.authorized_until_unix_ms);
+        }
+        if self.exit_node_approved != false {
+            my_size += 1 + 1;
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
+        self.special_fields.cached_size().set(my_size as u32);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
+        if !self.device_id.is_empty() {
+            os.write_string(1, &self.device_id)?;
+        }
+        if !self.name.is_empty() {
+            os.write_string(2, &self.name)?;
+        }
+        if self.virtual_ip != 0 {
+            os.write_fixed32(3, self.virtual_ip)?;
+        }
+        if !self.device_pub_key.is_empty() {
+            os.write_bytes(4, &self.device_pub_key)?;
+        }
+        if self.authorized_until_unix_ms != 0 {
+            os.write_int64(5, self.authorized_until_unix_ms)?;
+        }
+        if self.exit_node_approved != false {
+            os.write_bool(6, self.exit_node_approved)?;
+        }
+        os.write_unknown_fields(self.special_fields.unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn special_fields(&self) -> &::protobuf::SpecialFields {
+        &self.special_fields
+    }
+
+    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
+        &mut self.special_fields
+    }
+
+    fn new() -> ManifestMember {
+        ManifestMember::new()
+    }
+
+    fn clear(&mut self) {
+        self.device_id.clear();
+        self.name.clear();
+        self.virtual_ip = 0;
+        self.device_pub_key.clear();
+        self.authorized_until_unix_ms = 0;
+        self.exit_node_approved = false;
+        self.special_fields.clear();
+    }
+
+    fn default_instance() -> &'static ManifestMember {
+        static instance: ManifestMember = ManifestMember {
+            device_id: ::std::string::String::new(),
+            name: ::std::string::String::new(),
+            virtual_ip: 0,
+            device_pub_key: ::std::vec::Vec::new(),
+            authorized_until_unix_ms: 0,
+            exit_node_approved: false,
+            special_fields: ::protobuf::SpecialFields::new(),
+        };
+        &instance
+    }
+}
+
+impl ::protobuf::MessageFull for ManifestMember {
+    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
+        descriptor.get(|| file_descriptor().message_by_package_relative_name("ManifestMember").unwrap()).clone()
+    }
+}
+
+impl ::std::fmt::Display for ManifestMember {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for ManifestMember {
+    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
+}
+
+#[derive(PartialEq,Clone,Default,Debug)]
+// @@protoc_insertion_point(message:ManifestGateway)
+pub struct ManifestGateway {
+    // message fields
+    // @@protoc_insertion_point(field:ManifestGateway.gateway_id)
+    pub gateway_id: ::std::string::String,
+    // @@protoc_insertion_point(field:ManifestGateway.endpoint)
+    pub endpoint: ::std::string::String,
+    // @@protoc_insertion_point(field:ManifestGateway.capabilities)
+    pub capabilities: ::std::vec::Vec<::std::string::String>,
+    // special fields
+    // @@protoc_insertion_point(special_field:ManifestGateway.special_fields)
+    pub special_fields: ::protobuf::SpecialFields,
+}
+
+impl<'a> ::std::default::Default for &'a ManifestGateway {
+    fn default() -> &'a ManifestGateway {
+        <ManifestGateway as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl ManifestGateway {
+    pub fn new() -> ManifestGateway {
+        ::std::default::Default::default()
+    }
+
+    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
+        let mut fields = ::std::vec::Vec::with_capacity(3);
+        let mut oneofs = ::std::vec::Vec::with_capacity(0);
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "gateway_id",
+            |m: &ManifestGateway| { &m.gateway_id },
+            |m: &mut ManifestGateway| { &mut m.gateway_id },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "endpoint",
+            |m: &ManifestGateway| { &m.endpoint },
+            |m: &mut ManifestGateway| { &mut m.endpoint },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_vec_simpler_accessor::<_, _>(
+            "capabilities",
+            |m: &ManifestGateway| { &m.capabilities },
+            |m: &mut ManifestGateway| { &mut m.capabilities },
+        ));
+        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<ManifestGateway>(
+            "ManifestGateway",
+            fields,
+            oneofs,
+        )
+    }
+}
+
+impl ::protobuf::Message for ManifestGateway {
+    const NAME: &'static str = "ManifestGateway";
+
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
+        while let Some(tag) = is.read_raw_tag_or_eof()? {
+            match tag {
+                10 => {
+                    self.gateway_id = is.read_string()?;
+                },
+                18 => {
+                    self.endpoint = is.read_string()?;
+                },
+                26 => {
+                    self.capabilities.push(is.read_string()?);
+                },
+                tag => {
+                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u64 {
+        let mut my_size = 0;
+        if !self.gateway_id.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.gateway_id);
+        }
+        if !self.endpoint.is_empty() {
+            my_size += ::protobuf::rt::string_size(2, &self.endpoint);
+        }
+        for value in &self.capabilities {
+            my_size += ::protobuf::rt::string_size(3, &value);
+        };
+        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
+        self.special_fields.cached_size().set(my_size as u32);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
+        if !self.gateway_id.is_empty() {
+            os.write_string(1, &self.gateway_id)?;
+        }
+        if !self.endpoint.is_empty() {
+            os.write_string(2, &self.endpoint)?;
+        }
+        for v in &self.capabilities {
+            os.write_string(3, &v)?;
+        };
+        os.write_unknown_fields(self.special_fields.unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn special_fields(&self) -> &::protobuf::SpecialFields {
+        &self.special_fields
+    }
+
+    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
+        &mut self.special_fields
+    }
+
+    fn new() -> ManifestGateway {
+        ManifestGateway::new()
+    }
+
+    fn clear(&mut self) {
+        self.gateway_id.clear();
+        self.endpoint.clear();
+        self.capabilities.clear();
+        self.special_fields.clear();
+    }
+
+    fn default_instance() -> &'static ManifestGateway {
+        static instance: ManifestGateway = ManifestGateway {
+            gateway_id: ::std::string::String::new(),
+            endpoint: ::std::string::String::new(),
+            capabilities: ::std::vec::Vec::new(),
+            special_fields: ::protobuf::SpecialFields::new(),
+        };
+        &instance
+    }
+}
+
+impl ::protobuf::MessageFull for ManifestGateway {
+    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
+        descriptor.get(|| file_descriptor().message_by_package_relative_name("ManifestGateway").unwrap()).clone()
+    }
+}
+
+impl ::std::fmt::Display for ManifestGateway {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for ManifestGateway {
+    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
+}
+
+#[derive(PartialEq,Clone,Default,Debug)]
+// @@protoc_insertion_point(message:ManifestShadowHint)
+pub struct ManifestShadowHint {
+    // message fields
+    // @@protoc_insertion_point(field:ManifestShadowHint.issuer)
+    pub issuer: ::std::string::String,
+    // @@protoc_insertion_point(field:ManifestShadowHint.network_key)
+    pub network_key: ::std::string::String,
+    // @@protoc_insertion_point(field:ManifestShadowHint.network_instance_id)
+    pub network_instance_id: ::std::vec::Vec<u8>,
+    // @@protoc_insertion_point(field:ManifestShadowHint.revision)
+    pub revision: u64,
+    // @@protoc_insertion_point(field:ManifestShadowHint.issuance_seq)
+    pub issuance_seq: u64,
+    // special fields
+    // @@protoc_insertion_point(special_field:ManifestShadowHint.special_fields)
+    pub special_fields: ::protobuf::SpecialFields,
+}
+
+impl<'a> ::std::default::Default for &'a ManifestShadowHint {
+    fn default() -> &'a ManifestShadowHint {
+        <ManifestShadowHint as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl ManifestShadowHint {
+    pub fn new() -> ManifestShadowHint {
+        ::std::default::Default::default()
+    }
+
+    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
+        let mut fields = ::std::vec::Vec::with_capacity(5);
+        let mut oneofs = ::std::vec::Vec::with_capacity(0);
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "issuer",
+            |m: &ManifestShadowHint| { &m.issuer },
+            |m: &mut ManifestShadowHint| { &mut m.issuer },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "network_key",
+            |m: &ManifestShadowHint| { &m.network_key },
+            |m: &mut ManifestShadowHint| { &mut m.network_key },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "network_instance_id",
+            |m: &ManifestShadowHint| { &m.network_instance_id },
+            |m: &mut ManifestShadowHint| { &mut m.network_instance_id },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "revision",
+            |m: &ManifestShadowHint| { &m.revision },
+            |m: &mut ManifestShadowHint| { &mut m.revision },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "issuance_seq",
+            |m: &ManifestShadowHint| { &m.issuance_seq },
+            |m: &mut ManifestShadowHint| { &mut m.issuance_seq },
+        ));
+        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<ManifestShadowHint>(
+            "ManifestShadowHint",
+            fields,
+            oneofs,
+        )
+    }
+}
+
+impl ::protobuf::Message for ManifestShadowHint {
+    const NAME: &'static str = "ManifestShadowHint";
+
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
+        while let Some(tag) = is.read_raw_tag_or_eof()? {
+            match tag {
+                10 => {
+                    self.issuer = is.read_string()?;
+                },
+                18 => {
+                    self.network_key = is.read_string()?;
+                },
+                26 => {
+                    self.network_instance_id = is.read_bytes()?;
+                },
+                32 => {
+                    self.revision = is.read_uint64()?;
+                },
+                40 => {
+                    self.issuance_seq = is.read_uint64()?;
+                },
+                tag => {
+                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u64 {
+        let mut my_size = 0;
+        if !self.issuer.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.issuer);
+        }
+        if !self.network_key.is_empty() {
+            my_size += ::protobuf::rt::string_size(2, &self.network_key);
+        }
+        if !self.network_instance_id.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(3, &self.network_instance_id);
+        }
+        if self.revision != 0 {
+            my_size += ::protobuf::rt::uint64_size(4, self.revision);
+        }
+        if self.issuance_seq != 0 {
+            my_size += ::protobuf::rt::uint64_size(5, self.issuance_seq);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
+        self.special_fields.cached_size().set(my_size as u32);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
+        if !self.issuer.is_empty() {
+            os.write_string(1, &self.issuer)?;
+        }
+        if !self.network_key.is_empty() {
+            os.write_string(2, &self.network_key)?;
+        }
+        if !self.network_instance_id.is_empty() {
+            os.write_bytes(3, &self.network_instance_id)?;
+        }
+        if self.revision != 0 {
+            os.write_uint64(4, self.revision)?;
+        }
+        if self.issuance_seq != 0 {
+            os.write_uint64(5, self.issuance_seq)?;
+        }
+        os.write_unknown_fields(self.special_fields.unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn special_fields(&self) -> &::protobuf::SpecialFields {
+        &self.special_fields
+    }
+
+    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
+        &mut self.special_fields
+    }
+
+    fn new() -> ManifestShadowHint {
+        ManifestShadowHint::new()
+    }
+
+    fn clear(&mut self) {
+        self.issuer.clear();
+        self.network_key.clear();
+        self.network_instance_id.clear();
+        self.revision = 0;
+        self.issuance_seq = 0;
+        self.special_fields.clear();
+    }
+
+    fn default_instance() -> &'static ManifestShadowHint {
+        static instance: ManifestShadowHint = ManifestShadowHint {
+            issuer: ::std::string::String::new(),
+            network_key: ::std::string::String::new(),
+            network_instance_id: ::std::vec::Vec::new(),
+            revision: 0,
+            issuance_seq: 0,
+            special_fields: ::protobuf::SpecialFields::new(),
+        };
+        &instance
+    }
+}
+
+impl ::protobuf::MessageFull for ManifestShadowHint {
+    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
+        descriptor.get(|| file_descriptor().message_by_package_relative_name("ManifestShadowHint").unwrap()).clone()
+    }
+}
+
+impl ::std::fmt::Display for ManifestShadowHint {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for ManifestShadowHint {
+    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
+}
+
+#[derive(PartialEq,Clone,Default,Debug)]
 // @@protoc_insertion_point(message:DeviceList)
 pub struct DeviceList {
     // message fields
@@ -6489,6 +7729,8 @@ pub struct DeviceList {
     pub gateway_access_grants: ::std::vec::Vec<GatewayAccessGrant>,
     // @@protoc_insertion_point(field:DeviceList.gateway_policy_rev)
     pub gateway_policy_rev: u64,
+    // @@protoc_insertion_point(field:DeviceList.manifest_shadow_hint)
+    pub manifest_shadow_hint: ::protobuf::MessageField<ManifestShadowHint>,
     // special fields
     // @@protoc_insertion_point(special_field:DeviceList.special_fields)
     pub special_fields: ::protobuf::SpecialFields,
@@ -6506,7 +7748,7 @@ impl DeviceList {
     }
 
     fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
-        let mut fields = ::std::vec::Vec::with_capacity(4);
+        let mut fields = ::std::vec::Vec::with_capacity(5);
         let mut oneofs = ::std::vec::Vec::with_capacity(0);
         fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
             "epoch",
@@ -6527,6 +7769,11 @@ impl DeviceList {
             "gateway_policy_rev",
             |m: &DeviceList| { &m.gateway_policy_rev },
             |m: &mut DeviceList| { &mut m.gateway_policy_rev },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_message_field_accessor::<_, ManifestShadowHint>(
+            "manifest_shadow_hint",
+            |m: &DeviceList| { &m.manifest_shadow_hint },
+            |m: &mut DeviceList| { &mut m.manifest_shadow_hint },
         ));
         ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<DeviceList>(
             "DeviceList",
@@ -6558,6 +7805,9 @@ impl ::protobuf::Message for DeviceList {
                 32 => {
                     self.gateway_policy_rev = is.read_uint64()?;
                 },
+                42 => {
+                    ::protobuf::rt::read_singular_message_into_field(is, &mut self.manifest_shadow_hint)?;
+                },
                 tag => {
                     ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                 },
@@ -6584,6 +7834,10 @@ impl ::protobuf::Message for DeviceList {
         if self.gateway_policy_rev != 0 {
             my_size += ::protobuf::rt::uint64_size(4, self.gateway_policy_rev);
         }
+        if let Some(v) = self.manifest_shadow_hint.as_ref() {
+            let len = v.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint64_size(len) + len;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
         self.special_fields.cached_size().set(my_size as u32);
         my_size
@@ -6601,6 +7855,9 @@ impl ::protobuf::Message for DeviceList {
         };
         if self.gateway_policy_rev != 0 {
             os.write_uint64(4, self.gateway_policy_rev)?;
+        }
+        if let Some(v) = self.manifest_shadow_hint.as_ref() {
+            ::protobuf::rt::write_message_field_with_cached_size(5, v, os)?;
         }
         os.write_unknown_fields(self.special_fields.unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -6623,6 +7880,7 @@ impl ::protobuf::Message for DeviceList {
         self.device_info_list.clear();
         self.gateway_access_grants.clear();
         self.gateway_policy_rev = 0;
+        self.manifest_shadow_hint.clear();
         self.special_fields.clear();
     }
 
@@ -6632,6 +7890,7 @@ impl ::protobuf::Message for DeviceList {
             device_info_list: ::std::vec::Vec::new(),
             gateway_access_grants: ::std::vec::Vec::new(),
             gateway_policy_rev: 0,
+            manifest_shadow_hint: ::protobuf::MessageField::none(),
             special_fields: ::protobuf::SpecialFields::new(),
         };
         &instance
@@ -9329,7 +10588,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     query\x18\x02\x20\x01(\x0cR\x05query\"c\n\x10DnsQueryResponse\x12\x1d\n\
     \nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\x1a\n\x08response\x18\
     \x02\x20\x01(\x0cR\x08response\x12\x14\n\x05error\x18\x03\x20\x01(\tR\
-    \x05error\"\xa0\x05\n\x14RegistrationResponse\x12\x1d\n\nvirtual_ip\x18\
+    \x05error\"\xe7\x05\n\x14RegistrationResponse\x12\x1d\n\nvirtual_ip\x18\
     \x01\x20\x01(\x07R\tvirtualIp\x12'\n\x0fvirtual_gateway\x18\x02\x20\x01(\
     \x07R\x0evirtualGateway\x12'\n\x0fvirtual_netmask\x18\x03\x20\x01(\x07R\
     \x0evirtualNetmask\x12\x14\n\x05epoch\x18\x04\x20\x01(\rR\x05epoch\x125\
@@ -9344,147 +10603,181 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x03(\x0b2\x13.GatewayAccessGrantR\x13gatewayAccessGrants\x12,\n\x12gate\
     way_policy_rev\x18\x0e\x20\x01(\x04R\x10gatewayPolicyRev\x12;\n\x0cerror\
     _reason\x18\x0f\x20\x01(\x0e2\x18.RegistrationErrorReasonR\x0berrorReaso\
-    n\"\xb8\x01\n\x0eGatewayChannel\x12'\n\x04kind\x18\x01\x20\x01(\x0e2\x13\
-    .GatewayChannelKindR\x04kind\x12\x12\n\x04addr\x18\x02\x20\x01(\tR\x04ad\
-    dr\x12\x1f\n\x0bserver_name\x18\x03\x20\x01(\tR\nserverName\x12$\n\x0eud\
-    p_public_key\x18\x05\x20\x01(\x0cR\x0cudpPublicKey\x12\x1c\n\nudp_key_id\
-    \x18\x06\x20\x01(\tR\x08udpKeyIdJ\x04\x08\x04\x10\x05\"\xeb\x04\n\x12Gat\
-    ewayAccessGrant\x12\x16\n\x06ticket\x18\x01\x20\x01(\x0cR\x06ticket\x121\
-    \n\x15ticket_expire_unix_ms\x18\x02\x20\x01(\x03R\x12ticketExpireUnixMs\
-    \x12\x1d\n\nsession_id\x18\x03\x20\x01(\x04R\tsessionId\x12\x1d\n\npolic\
-    y_rev\x18\x04\x20\x01(\x04R\tpolicyRev\x121\n\x14gateway_capabilities\
-    \x18\x05\x20\x03(\tR\x13gatewayCapabilities\x12\x1d\n\nlease_secs\x18\
-    \x06\x20\x01(\rR\tleaseSecs\x12\x1d\n\ngrace_secs\x18\x07\x20\x01(\rR\tg\
-    raceSecs\x12(\n\x10gateway_group_id\x18\x08\x20\x01(\tR\x0egatewayGroupI\
-    d\x128\n\x0fgateway_channel\x18\t\x20\x01(\x0b2\x0f.GatewayChannelR\x0eg\
-    atewayChannel\x12\x1d\n\ngateway_id\x18\r\x20\x01(\tR\tgatewayId\x12:\n\
-    \x1asoft_refresh_after_unix_ms\x18\x0e\x20\x01(\x03R\x16softRefreshAfter\
-    UnixMs\x12-\n\x13hard_expire_unix_ms\x18\x0f\x20\x01(\x03R\x10hardExpire\
-    UnixMsJ\x04\x08\n\x10\x0bJ\x04\x08\x0b\x10\x0cJ\x04\x08\x0c\x10\rR\x10ga\
-    teway_channelsR\x1dselected_gateway_channel_kindR\x16gateway_udp_public_\
-    keyR\x12gateway_udp_key_id\"\xcd\x01\n\x1aRefreshGatewayGrantRequest\x12\
-    \x1d\n\nvirtual_ip\x18\x01\x20\x01(\x07R\tvirtualIp\x12\x1b\n\tdevice_id\
-    \x18\x02\x20\x01(\tR\x08deviceId\x12&\n\x0flast_session_id\x18\x03\x20\
-    \x01(\x04R\rlastSessionId\x12&\n\x0flast_policy_rev\x18\x04\x20\x01(\x04\
-    R\rlastPolicyRev\x12#\n\rforce_reissue\x18\x05\x20\x01(\x08R\x0cforceRei\
-    ssue\"\xc6\x02\n\x1bRefreshGatewayGrantResponse\x12\x1d\n\nhas_update\
-    \x18\x01\x20\x01(\x08R\thasUpdate\x12E\n\x14gateway_access_grant\x18\x02\
-    \x20\x01(\x0b2\x13.GatewayAccessGrantR\x12gatewayAccessGrant\x12\x16\n\
-    \x06reason\x18\x03\x20\x01(\tR\x06reason\x12G\n\x15gateway_access_grants\
-    \x18\x04\x20\x03(\x0b2\x13.GatewayAccessGrantR\x13gatewayAccessGrants\
-    \x12,\n\x12gateway_policy_rev\x18\x05\x20\x01(\x04R\x10gatewayPolicyRev\
-    \x122\n\x06result\x18\x06\x20\x01(\x0e2\x1a.RefreshGatewayGrantResultR\
-    \x06result\"\xcb\x03\n\x13GatewayTicketClaims\x12\x1b\n\tticket_id\x18\
-    \x01\x20\x01(\tR\x08ticketId\x12\x1b\n\tdevice_id\x18\x02\x20\x01(\tR\
-    \x08deviceId\x12\x1d\n\nvirtual_ip\x18\x03\x20\x01(\x07R\tvirtualIp\x12\
-    \x1d\n\nsession_id\x18\x04\x20\x01(\x04R\tsessionId\x12'\n\x0fpolicy_rev\
-    ision\x18\x05\x20\x01(\x04R\x0epolicyRevision\x12\x1f\n\x0bgateway_ids\
-    \x18\x06\x20\x03(\tR\ngatewayIds\x12(\n\x10gateway_group_id\x18\x07\x20\
-    \x01(\tR\x0egatewayGroupId\x12)\n\x11issued_at_unix_ms\x18\x08\x20\x01(\
-    \x03R\x0eissuedAtUnixMs\x12+\n\x12not_before_unix_ms\x18\t\x20\x01(\x03R\
-    \x0fnotBeforeUnixMs\x12$\n\x0eexpire_unix_ms\x18\n\x20\x01(\x03R\x0cexpi\
-    reUnixMs\x12$\n\x0elease_cap_secs\x18\x0b\x20\x01(\rR\x0cleaseCapSecs\
-    \x12$\n\x0egrace_cap_secs\x18\x0c\x20\x01(\rR\x0cgraceCapSecs\"t\n\x13Si\
-    gnedGatewayTicket\x12\x10\n\x03alg\x18\x01\x20\x01(\tR\x03alg\x12\x15\n\
-    \x06key_id\x18\x02\x20\x01(\tR\x05keyId\x12\x16\n\x06claims\x18\x03\x20\
-    \x01(\x0cR\x06claims\x12\x1c\n\tsignature\x18\x04\x20\x01(\x0cR\tsignatu\
-    re\"\xa1\x01\n\x14GatewayReportRequest\x12\x1d\n\ngateway_id\x18\x01\x20\
-    \x01(\tR\tgatewayId\x12\x1a\n\x08endpoint\x18\x02\x20\x01(\tR\x08endpoin\
-    t\x12\"\n\x0ccapabilities\x18\x04\x20\x03(\tR\x0ccapabilities\x12$\n\x0e\
-    report_unix_ms\x18\x05\x20\x01(\x03R\x0creportUnixMsJ\x04\x08\x03\x10\
-    \x04\"\x7f\n\x10GatewayReportAck\x12\x0e\n\x02ok\x18\x01\x20\x01(\x08R\
-    \x02ok\x12\x16\n\x06reason\x18\x02\x20\x01(\tR\x06reason\x12\x1d\n\ngate\
-    way_id\x18\x03\x20\x01(\tR\tgatewayId\x12$\n\x0eexpire_unix_ms\x18\x04\
-    \x20\x01(\x03R\x0cexpireUnixMs\"\xe5\x01\n\x13GatewayConnectHello\x12\
-    \x1b\n\tdevice_id\x18\x01\x20\x01(\tR\x08deviceId\x12\x1d\n\nvirtual_ip\
-    \x18\x02\x20\x01(\x07R\tvirtualIp\x12\x1d\n\nsession_id\x18\x03\x20\x01(\
-    \x04R\tsessionId\x12\x16\n\x06ticket\x18\x04\x20\x01(\x0cR\x06ticket\x12\
-    \x14\n\x05nonce\x18\x05\x20\x01(\x0cR\x05nonce\x12-\n\x13client_time_uni\
-    x_ms\x18\x06\x20\x01(\x03R\x10clientTimeUnixMs\x12\x16\n\x06reauth\x18\n\
-    \x20\x01(\x08R\x06reauth\"\xb3\x02\n\x11GatewayConnectAck\x12\x0e\n\x02o\
-    k\x18\x01\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\x02\x20\x01(\tR\
-    \x06reason\x12\x1d\n\nsession_id\x18\x03\x20\x01(\x04R\tsessionId\x12%\n\
-    \x0enegotiated_mtu\x18\x04\x20\x01(\rR\rnegotiatedMtu\x12%\n\x0ekeepaliv\
-    e_secs\x18\x05\x20\x01(\rR\rkeepaliveSecs\x12/\n\x14lease_expire_unix_ms\
-    \x18\x06\x20\x01(\x03R\x11leaseExpireUnixMs\x12/\n\x14grace_expire_unix_\
-    ms\x18\x07\x20\x01(\x03R\x11graceExpireUnixMs\x12'\n\x0freauth_required\
-    \x18\x08\x20\x01(\x08R\x0ereauthRequired\"\x9d\x01\n\x11DeviceAuthReques\
-    t\x12\x17\n\x07user_id\x18\x01\x20\x01(\tR\x06userId\x12\x14\n\x05group\
-    \x18\x02\x20\x01(\tR\x05group\x12\x1b\n\tdevice_id\x18\x03\x20\x01(\tR\
-    \x08deviceId\x12\x16\n\x06ticket\x18\x04\x20\x01(\tR\x06ticket\x12$\n\
-    \x0edevice_pub_key\x18\x05\x20\x01(\x0cR\x0cdevicePubKey\"\xb5\x01\n\x13\
-    DeviceAuthChallenge\x12!\n\x0cchallenge_id\x18\x01\x20\x01(\tR\x0bchalle\
-    ngeId\x12\x14\n\x05nonce\x18\x02\x20\x01(\x0cR\x05nonce\x12$\n\x0eexpire\
-    _unix_ms\x18\x03\x20\x01(\x03R\x0cexpireUnixMs\x12'\n\x0freauth_required\
-    \x18\x04\x20\x01(\x08R\x0ereauthRequired\x12\x16\n\x06reason\x18\x05\x20\
-    \x01(\tR\x06reason\"\x95\x01\n\x0fDeviceAuthProof\x12!\n\x0cchallenge_id\
-    \x18\x01\x20\x01(\tR\x0bchallengeId\x12\x1b\n\tdevice_id\x18\x02\x20\x01\
-    (\tR\x08deviceId\x12$\n\x0edevice_pub_key\x18\x03\x20\x01(\x0cR\x0cdevic\
-    ePubKey\x12\x1c\n\tsignature\x18\x04\x20\x01(\x0cR\tsignature\"\x96\x02\
-    \n\rDeviceAuthAck\x12\x0e\n\x02ok\x18\x01\x20\x01(\x08R\x02ok\x12\x16\n\
-    \x06reason\x18\x02\x20\x01(\tR\x06reason\x12\x17\n\x07user_id\x18\x03\
-    \x20\x01(\tR\x06userId\x12\x14\n\x05group\x18\x04\x20\x01(\tR\x05group\
-    \x12\x1b\n\tdevice_id\x18\x05\x20\x01(\tR\x08deviceId\x12-\n\x13auth_exp\
-    ire_unix_ms\x18\x06\x20\x01(\x03R\x10authExpireUnixMs\x12'\n\x0freauth_r\
-    equired\x18\x07\x20\x01(\x08R\x0ereauthRequired\x129\n\x0cerror_reason\
-    \x18\x08\x20\x01(\x0e2\x16.DeviceAuthErrorReasonR\x0berrorReason\"l\n\
-    \x13DeviceRenameRequest\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\treq\
-    uestId\x12\x1b\n\tdevice_id\x18\x02\x20\x01(\tR\x08deviceId\x12\x19\n\
-    \x08new_name\x18\x03\x20\x01(\tR\x07newName\"\xab\x01\n\x14DeviceRenameR\
-    esponse\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\x0e\n\
-    \x02ok\x18\x02\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\x03\x20\x01(\
-    \tR\x06reason\x12!\n\x0capplied_name\x18\x04\x20\x01(\tR\x0bappliedName\
-    \x12)\n\x10pending_approval\x18\x05\x20\x01(\x08R\x0fpendingApproval\"h\
-    \n\x13DebugCollectRequest\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\tr\
-    equestId\x12\x1a\n\x08sections\x18\x02\x20\x03(\tR\x08sections\x12\x16\n\
-    \x06reason\x18\x03\x20\x01(\tR\x06reason\"\xb3\x01\n\x14DebugCollectResp\
-    onse\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\x0e\n\
-    \x02ok\x18\x02\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\x03\x20\x01(\
-    \tR\x06reason\x12/\n\x14collected_at_unix_ms\x18\x04\x20\x01(\x03R\x11co\
-    llectedAtUnixMs\x12#\n\rsnapshot_json\x18\x05\x20\x01(\tR\x0csnapshotJso\
-    n\"\x8e\x01\n\x16DebugWatchStartRequest\x12\x1d\n\nrequest_id\x18\x01\
-    \x20\x01(\x04R\trequestId\x12\x1a\n\x08sections\x18\x02\x20\x03(\tR\x08s\
-    ections\x12!\n\x0cduration_sec\x18\x03\x20\x01(\rR\x0bdurationSec\x12\
-    \x16\n\x06reason\x18\x04\x20\x01(\tR\x06reason\"\xd3\x01\n\x17DebugWatch\
-    StartResponse\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\
-    \x0e\n\x02ok\x18\x02\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\x03\x20\
-    \x01(\tR\x06reason\x12\x19\n\x08watch_id\x18\x04\x20\x01(\x04R\x07watchI\
-    d\x12+\n\x12started_at_unix_ms\x18\x05\x20\x01(\x03R\x0fstartedAtUnixMs\
-    \x12)\n\x11expire_at_unix_ms\x18\x06\x20\x01(\x03R\x0eexpireAtUnixMs\"i\
-    \n\x15DebugWatchStopRequest\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\
-    \trequestId\x12\x19\n\x08watch_id\x18\x02\x20\x01(\x04R\x07watchId\x12\
-    \x16\n\x06reason\x18\x03\x20\x01(\tR\x06reason\"\xa7\x01\n\x16DebugWatch\
-    StopResponse\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\
-    \x0e\n\x02ok\x18\x02\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\x03\x20\
-    \x01(\tR\x06reason\x12\x19\n\x08watch_id\x18\x04\x20\x01(\x04R\x07watchI\
-    d\x12+\n\x12stopped_at_unix_ms\x18\x05\x20\x01(\x03R\x0fstoppedAtUnixMs\
-    \"\xac\x01\n\x0fDebugWatchEvent\x12\x19\n\x08watch_id\x18\x01\x20\x01(\
-    \x04R\x07watchId\x12\x18\n\x07section\x18\x02\x20\x01(\tR\x07section\x12\
-    \x1d\n\nevent_type\x18\x03\x20\x01(\tR\teventType\x12\"\n\revent_unix_ms\
-    \x18\x04\x20\x01(\x03R\x0beventUnixMs\x12!\n\x0cpayload_json\x18\x05\x20\
-    \x01(\tR\x0bpayloadJson\"\x99\x03\n\nDeviceInfo\x12\x12\n\x04name\x18\
-    \x01\x20\x01(\tR\x04name\x12\x1d\n\nvirtual_ip\x18\x02\x20\x01(\x07R\tvi\
-    rtualIp\x12#\n\rdevice_status\x18\x03\x20\x01(\rR\x0cdeviceStatus\x12\
-    \x1b\n\tdevice_id\x18\x07\x20\x01(\tR\x08deviceId\x12$\n\x0edevice_pub_k\
-    ey\x18\x08\x20\x01(\x0cR\x0cdevicePubKey\x12\"\n\ronline_kx_pub\x18\t\
-    \x20\x01(\x0cR\x0bonlineKxPub\x12B\n\x16preferred_channel_mode\x18\n\x20\
-    \x01(\x0e2\x0c.ChannelModeR\x14preferredChannelMode\x120\n\x14exit_node_\
-    advertised\x18\x0b\x20\x01(\x08R\x12exitNodeAdvertised\x12,\n\x12exit_no\
-    de_approved\x18\x0c\x20\x01(\x08R\x10exitNodeApproved\x12(\n\x10exit_nod\
-    e_usable\x18\r\x20\x01(\x08R\x0eexitNodeUsable\"\xd0\x01\n\nDeviceList\
-    \x12\x14\n\x05epoch\x18\x01\x20\x01(\rR\x05epoch\x125\n\x10device_info_l\
-    ist\x18\x02\x20\x03(\x0b2\x0b.DeviceInfoR\x0edeviceInfoList\x12G\n\x15ga\
-    teway_access_grants\x18\x03\x20\x03(\x0b2\x13.GatewayAccessGrantR\x13gat\
-    ewayAccessGrants\x12,\n\x12gateway_policy_rev\x18\x04\x20\x01(\x04R\x10g\
-    atewayPolicyRev\"\xe6\x02\n\tPunchInfo\x12*\n\x11public_port_range\x18\
-    \x04\x20\x01(\rR\x0fpublicPortRange\x12(\n\x08nat_type\x18\x05\x20\x01(\
-    \x0e2\r.PunchNatTypeR\x07natType\x12\x14\n\x05reply\x18\x06\x20\x01(\x08\
-    R\x05reply\x12/\n\x0bpunch_model\x18\x0f\x20\x01(\x0e2\x0e.PunchNatModel\
-    R\npunchModel\x12@\n\x14public_udp_endpoints\x18\x10\x20\x03(\x0b2\x0e.P\
-    unchEndpointR\x12publicUdpEndpoints\x12>\n\x13local_udp_endpoints\x18\
-    \x11\x20\x03(\x0b2\x0e.PunchEndpointR\x11localUdpEndpointsJ\x04\x08\x02\
-    \x10\x03J\x04\x08\x03\x10\x04J\x04\x08\x07\x10\x08J\x04\x08\x08\x10\tJ\
-    \x04\x08\t\x10\nJ\x04\x08\n\x10\x0bJ\x04\x08\x0b\x10\x0cJ\x04\x08\x0c\
+    n\x12E\n\x14manifest_shadow_hint\x18\x10\x20\x01(\x0b2\x13.ManifestShado\
+    wHintR\x12manifestShadowHint\"\xb8\x01\n\x0eGatewayChannel\x12'\n\x04kin\
+    d\x18\x01\x20\x01(\x0e2\x13.GatewayChannelKindR\x04kind\x12\x12\n\x04add\
+    r\x18\x02\x20\x01(\tR\x04addr\x12\x1f\n\x0bserver_name\x18\x03\x20\x01(\
+    \tR\nserverName\x12$\n\x0eudp_public_key\x18\x05\x20\x01(\x0cR\x0cudpPub\
+    licKey\x12\x1c\n\nudp_key_id\x18\x06\x20\x01(\tR\x08udpKeyIdJ\x04\x08\
+    \x04\x10\x05\"\xeb\x04\n\x12GatewayAccessGrant\x12\x16\n\x06ticket\x18\
+    \x01\x20\x01(\x0cR\x06ticket\x121\n\x15ticket_expire_unix_ms\x18\x02\x20\
+    \x01(\x03R\x12ticketExpireUnixMs\x12\x1d\n\nsession_id\x18\x03\x20\x01(\
+    \x04R\tsessionId\x12\x1d\n\npolicy_rev\x18\x04\x20\x01(\x04R\tpolicyRev\
+    \x121\n\x14gateway_capabilities\x18\x05\x20\x03(\tR\x13gatewayCapabiliti\
+    es\x12\x1d\n\nlease_secs\x18\x06\x20\x01(\rR\tleaseSecs\x12\x1d\n\ngrace\
+    _secs\x18\x07\x20\x01(\rR\tgraceSecs\x12(\n\x10gateway_group_id\x18\x08\
+    \x20\x01(\tR\x0egatewayGroupId\x128\n\x0fgateway_channel\x18\t\x20\x01(\
+    \x0b2\x0f.GatewayChannelR\x0egatewayChannel\x12\x1d\n\ngateway_id\x18\r\
+    \x20\x01(\tR\tgatewayId\x12:\n\x1asoft_refresh_after_unix_ms\x18\x0e\x20\
+    \x01(\x03R\x16softRefreshAfterUnixMs\x12-\n\x13hard_expire_unix_ms\x18\
+    \x0f\x20\x01(\x03R\x10hardExpireUnixMsJ\x04\x08\n\x10\x0bJ\x04\x08\x0b\
+    \x10\x0cJ\x04\x08\x0c\x10\rR\x10gateway_channelsR\x1dselected_gateway_ch\
+    annel_kindR\x16gateway_udp_public_keyR\x12gateway_udp_key_id\"\xcd\x01\n\
+    \x1aRefreshGatewayGrantRequest\x12\x1d\n\nvirtual_ip\x18\x01\x20\x01(\
+    \x07R\tvirtualIp\x12\x1b\n\tdevice_id\x18\x02\x20\x01(\tR\x08deviceId\
+    \x12&\n\x0flast_session_id\x18\x03\x20\x01(\x04R\rlastSessionId\x12&\n\
+    \x0flast_policy_rev\x18\x04\x20\x01(\x04R\rlastPolicyRev\x12#\n\rforce_r\
+    eissue\x18\x05\x20\x01(\x08R\x0cforceReissue\"\xc6\x02\n\x1bRefreshGatew\
+    ayGrantResponse\x12\x1d\n\nhas_update\x18\x01\x20\x01(\x08R\thasUpdate\
+    \x12E\n\x14gateway_access_grant\x18\x02\x20\x01(\x0b2\x13.GatewayAccessG\
+    rantR\x12gatewayAccessGrant\x12\x16\n\x06reason\x18\x03\x20\x01(\tR\x06r\
+    eason\x12G\n\x15gateway_access_grants\x18\x04\x20\x03(\x0b2\x13.GatewayA\
+    ccessGrantR\x13gatewayAccessGrants\x12,\n\x12gateway_policy_rev\x18\x05\
+    \x20\x01(\x04R\x10gatewayPolicyRev\x122\n\x06result\x18\x06\x20\x01(\x0e\
+    2\x1a.RefreshGatewayGrantResultR\x06result\"\xcb\x03\n\x13GatewayTicketC\
+    laims\x12\x1b\n\tticket_id\x18\x01\x20\x01(\tR\x08ticketId\x12\x1b\n\tde\
+    vice_id\x18\x02\x20\x01(\tR\x08deviceId\x12\x1d\n\nvirtual_ip\x18\x03\
+    \x20\x01(\x07R\tvirtualIp\x12\x1d\n\nsession_id\x18\x04\x20\x01(\x04R\ts\
+    essionId\x12'\n\x0fpolicy_revision\x18\x05\x20\x01(\x04R\x0epolicyRevisi\
+    on\x12\x1f\n\x0bgateway_ids\x18\x06\x20\x03(\tR\ngatewayIds\x12(\n\x10ga\
+    teway_group_id\x18\x07\x20\x01(\tR\x0egatewayGroupId\x12)\n\x11issued_at\
+    _unix_ms\x18\x08\x20\x01(\x03R\x0eissuedAtUnixMs\x12+\n\x12not_before_un\
+    ix_ms\x18\t\x20\x01(\x03R\x0fnotBeforeUnixMs\x12$\n\x0eexpire_unix_ms\
+    \x18\n\x20\x01(\x03R\x0cexpireUnixMs\x12$\n\x0elease_cap_secs\x18\x0b\
+    \x20\x01(\rR\x0cleaseCapSecs\x12$\n\x0egrace_cap_secs\x18\x0c\x20\x01(\r\
+    R\x0cgraceCapSecs\"t\n\x13SignedGatewayTicket\x12\x10\n\x03alg\x18\x01\
+    \x20\x01(\tR\x03alg\x12\x15\n\x06key_id\x18\x02\x20\x01(\tR\x05keyId\x12\
+    \x16\n\x06claims\x18\x03\x20\x01(\x0cR\x06claims\x12\x1c\n\tsignature\
+    \x18\x04\x20\x01(\x0cR\tsignature\"\xa1\x01\n\x14GatewayReportRequest\
+    \x12\x1d\n\ngateway_id\x18\x01\x20\x01(\tR\tgatewayId\x12\x1a\n\x08endpo\
+    int\x18\x02\x20\x01(\tR\x08endpoint\x12\"\n\x0ccapabilities\x18\x04\x20\
+    \x03(\tR\x0ccapabilities\x12$\n\x0ereport_unix_ms\x18\x05\x20\x01(\x03R\
+    \x0creportUnixMsJ\x04\x08\x03\x10\x04\"\x7f\n\x10GatewayReportAck\x12\
+    \x0e\n\x02ok\x18\x01\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\x02\x20\
+    \x01(\tR\x06reason\x12\x1d\n\ngateway_id\x18\x03\x20\x01(\tR\tgatewayId\
+    \x12$\n\x0eexpire_unix_ms\x18\x04\x20\x01(\x03R\x0cexpireUnixMs\"\xe5\
+    \x01\n\x13GatewayConnectHello\x12\x1b\n\tdevice_id\x18\x01\x20\x01(\tR\
+    \x08deviceId\x12\x1d\n\nvirtual_ip\x18\x02\x20\x01(\x07R\tvirtualIp\x12\
+    \x1d\n\nsession_id\x18\x03\x20\x01(\x04R\tsessionId\x12\x16\n\x06ticket\
+    \x18\x04\x20\x01(\x0cR\x06ticket\x12\x14\n\x05nonce\x18\x05\x20\x01(\x0c\
+    R\x05nonce\x12-\n\x13client_time_unix_ms\x18\x06\x20\x01(\x03R\x10client\
+    TimeUnixMs\x12\x16\n\x06reauth\x18\n\x20\x01(\x08R\x06reauth\"\xb3\x02\n\
+    \x11GatewayConnectAck\x12\x0e\n\x02ok\x18\x01\x20\x01(\x08R\x02ok\x12\
+    \x16\n\x06reason\x18\x02\x20\x01(\tR\x06reason\x12\x1d\n\nsession_id\x18\
+    \x03\x20\x01(\x04R\tsessionId\x12%\n\x0enegotiated_mtu\x18\x04\x20\x01(\
+    \rR\rnegotiatedMtu\x12%\n\x0ekeepalive_secs\x18\x05\x20\x01(\rR\rkeepali\
+    veSecs\x12/\n\x14lease_expire_unix_ms\x18\x06\x20\x01(\x03R\x11leaseExpi\
+    reUnixMs\x12/\n\x14grace_expire_unix_ms\x18\x07\x20\x01(\x03R\x11graceEx\
+    pireUnixMs\x12'\n\x0freauth_required\x18\x08\x20\x01(\x08R\x0ereauthRequ\
+    ired\"\x9d\x01\n\x11DeviceAuthRequest\x12\x17\n\x07user_id\x18\x01\x20\
+    \x01(\tR\x06userId\x12\x14\n\x05group\x18\x02\x20\x01(\tR\x05group\x12\
+    \x1b\n\tdevice_id\x18\x03\x20\x01(\tR\x08deviceId\x12\x16\n\x06ticket\
+    \x18\x04\x20\x01(\tR\x06ticket\x12$\n\x0edevice_pub_key\x18\x05\x20\x01(\
+    \x0cR\x0cdevicePubKey\"\xb5\x01\n\x13DeviceAuthChallenge\x12!\n\x0cchall\
+    enge_id\x18\x01\x20\x01(\tR\x0bchallengeId\x12\x14\n\x05nonce\x18\x02\
+    \x20\x01(\x0cR\x05nonce\x12$\n\x0eexpire_unix_ms\x18\x03\x20\x01(\x03R\
+    \x0cexpireUnixMs\x12'\n\x0freauth_required\x18\x04\x20\x01(\x08R\x0ereau\
+    thRequired\x12\x16\n\x06reason\x18\x05\x20\x01(\tR\x06reason\"\x95\x01\n\
+    \x0fDeviceAuthProof\x12!\n\x0cchallenge_id\x18\x01\x20\x01(\tR\x0bchalle\
+    ngeId\x12\x1b\n\tdevice_id\x18\x02\x20\x01(\tR\x08deviceId\x12$\n\x0edev\
+    ice_pub_key\x18\x03\x20\x01(\x0cR\x0cdevicePubKey\x12\x1c\n\tsignature\
+    \x18\x04\x20\x01(\x0cR\tsignature\"\x96\x02\n\rDeviceAuthAck\x12\x0e\n\
+    \x02ok\x18\x01\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\x02\x20\x01(\
+    \tR\x06reason\x12\x17\n\x07user_id\x18\x03\x20\x01(\tR\x06userId\x12\x14\
+    \n\x05group\x18\x04\x20\x01(\tR\x05group\x12\x1b\n\tdevice_id\x18\x05\
+    \x20\x01(\tR\x08deviceId\x12-\n\x13auth_expire_unix_ms\x18\x06\x20\x01(\
+    \x03R\x10authExpireUnixMs\x12'\n\x0freauth_required\x18\x07\x20\x01(\x08\
+    R\x0ereauthRequired\x129\n\x0cerror_reason\x18\x08\x20\x01(\x0e2\x16.Dev\
+    iceAuthErrorReasonR\x0berrorReason\"l\n\x13DeviceRenameRequest\x12\x1d\n\
+    \nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\x1b\n\tdevice_id\x18\
+    \x02\x20\x01(\tR\x08deviceId\x12\x19\n\x08new_name\x18\x03\x20\x01(\tR\
+    \x07newName\"\xab\x01\n\x14DeviceRenameResponse\x12\x1d\n\nrequest_id\
+    \x18\x01\x20\x01(\x04R\trequestId\x12\x0e\n\x02ok\x18\x02\x20\x01(\x08R\
+    \x02ok\x12\x16\n\x06reason\x18\x03\x20\x01(\tR\x06reason\x12!\n\x0cappli\
+    ed_name\x18\x04\x20\x01(\tR\x0bappliedName\x12)\n\x10pending_approval\
+    \x18\x05\x20\x01(\x08R\x0fpendingApproval\"h\n\x13DebugCollectRequest\
+    \x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\x1a\n\x08sec\
+    tions\x18\x02\x20\x03(\tR\x08sections\x12\x16\n\x06reason\x18\x03\x20\
+    \x01(\tR\x06reason\"\xb3\x01\n\x14DebugCollectResponse\x12\x1d\n\nreques\
+    t_id\x18\x01\x20\x01(\x04R\trequestId\x12\x0e\n\x02ok\x18\x02\x20\x01(\
+    \x08R\x02ok\x12\x16\n\x06reason\x18\x03\x20\x01(\tR\x06reason\x12/\n\x14\
+    collected_at_unix_ms\x18\x04\x20\x01(\x03R\x11collectedAtUnixMs\x12#\n\r\
+    snapshot_json\x18\x05\x20\x01(\tR\x0csnapshotJson\"\x8e\x01\n\x16DebugWa\
+    tchStartRequest\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\trequestId\
+    \x12\x1a\n\x08sections\x18\x02\x20\x03(\tR\x08sections\x12!\n\x0cduratio\
+    n_sec\x18\x03\x20\x01(\rR\x0bdurationSec\x12\x16\n\x06reason\x18\x04\x20\
+    \x01(\tR\x06reason\"\xd3\x01\n\x17DebugWatchStartResponse\x12\x1d\n\nreq\
+    uest_id\x18\x01\x20\x01(\x04R\trequestId\x12\x0e\n\x02ok\x18\x02\x20\x01\
+    (\x08R\x02ok\x12\x16\n\x06reason\x18\x03\x20\x01(\tR\x06reason\x12\x19\n\
+    \x08watch_id\x18\x04\x20\x01(\x04R\x07watchId\x12+\n\x12started_at_unix_\
+    ms\x18\x05\x20\x01(\x03R\x0fstartedAtUnixMs\x12)\n\x11expire_at_unix_ms\
+    \x18\x06\x20\x01(\x03R\x0eexpireAtUnixMs\"i\n\x15DebugWatchStopRequest\
+    \x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\trequestId\x12\x19\n\x08wat\
+    ch_id\x18\x02\x20\x01(\x04R\x07watchId\x12\x16\n\x06reason\x18\x03\x20\
+    \x01(\tR\x06reason\"\xa7\x01\n\x16DebugWatchStopResponse\x12\x1d\n\nrequ\
+    est_id\x18\x01\x20\x01(\x04R\trequestId\x12\x0e\n\x02ok\x18\x02\x20\x01(\
+    \x08R\x02ok\x12\x16\n\x06reason\x18\x03\x20\x01(\tR\x06reason\x12\x19\n\
+    \x08watch_id\x18\x04\x20\x01(\x04R\x07watchId\x12+\n\x12stopped_at_unix_\
+    ms\x18\x05\x20\x01(\x03R\x0fstoppedAtUnixMs\"\xac\x01\n\x0fDebugWatchEve\
+    nt\x12\x19\n\x08watch_id\x18\x01\x20\x01(\x04R\x07watchId\x12\x18\n\x07s\
+    ection\x18\x02\x20\x01(\tR\x07section\x12\x1d\n\nevent_type\x18\x03\x20\
+    \x01(\tR\teventType\x12\"\n\revent_unix_ms\x18\x04\x20\x01(\x03R\x0beven\
+    tUnixMs\x12!\n\x0cpayload_json\x18\x05\x20\x01(\tR\x0bpayloadJson\"\x99\
+    \x03\n\nDeviceInfo\x12\x12\n\x04name\x18\x01\x20\x01(\tR\x04name\x12\x1d\
+    \n\nvirtual_ip\x18\x02\x20\x01(\x07R\tvirtualIp\x12#\n\rdevice_status\
+    \x18\x03\x20\x01(\rR\x0cdeviceStatus\x12\x1b\n\tdevice_id\x18\x07\x20\
+    \x01(\tR\x08deviceId\x12$\n\x0edevice_pub_key\x18\x08\x20\x01(\x0cR\x0cd\
+    evicePubKey\x12\"\n\ronline_kx_pub\x18\t\x20\x01(\x0cR\x0bonlineKxPub\
+    \x12B\n\x16preferred_channel_mode\x18\n\x20\x01(\x0e2\x0c.ChannelModeR\
+    \x14preferredChannelMode\x120\n\x14exit_node_advertised\x18\x0b\x20\x01(\
+    \x08R\x12exitNodeAdvertised\x12,\n\x12exit_node_approved\x18\x0c\x20\x01\
+    (\x08R\x10exitNodeApproved\x12(\n\x10exit_node_usable\x18\r\x20\x01(\x08\
+    R\x0eexitNodeUsable\"x\n\x15SignedNetworkManifest\x12\x10\n\x03alg\x18\
+    \x01\x20\x01(\tR\x03alg\x12\x15\n\x06key_id\x18\x02\x20\x01(\tR\x05keyId\
+    \x12\x18\n\x07payload\x18\x03\x20\x01(\x0cR\x07payload\x12\x1c\n\tsignat\
+    ure\x18\x04\x20\x01(\x0cR\tsignature\"\xdf\x02\n\x0fNetworkManifest\x12%\
+    \n\x0eschema_version\x18\x01\x20\x01(\rR\rschemaVersion\x12\x1f\n\x0bnet\
+    work_key\x18\x02\x20\x01(\tR\nnetworkKey\x12.\n\x13network_instance_id\
+    \x18\x03\x20\x01(\x0cR\x11networkInstanceId\x12\x1a\n\x08revision\x18\
+    \x04\x20\x01(\x04R\x08revision\x12!\n\x0cissuance_seq\x18\x05\x20\x01(\
+    \x04R\x0bissuanceSeq\x12)\n\x11issued_at_unix_ms\x18\x06\x20\x01(\x03R\
+    \x0eissuedAtUnixMs\x12+\n\x12expires_at_unix_ms\x18\x07\x20\x01(\x03R\
+    \x0fexpiresAtUnixMs\x12%\n\x0econfig_payload\x18\x08\x20\x01(\x0cR\rconf\
+    igPayload\x12\x16\n\x06issuer\x18\t\x20\x01(\tR\x06issuer\"\xa5\x02\n\
+    \x15ManifestNetworkConfig\x12'\n\x0fvirtual_gateway\x18\x01\x20\x01(\x07\
+    R\x0evirtualGateway\x12'\n\x0fvirtual_netmask\x18\x02\x20\x01(\x07R\x0ev\
+    irtualNetmask\x12,\n\x0bdns_profile\x18\x03\x20\x01(\x0b2\x0b.DnsProfile\
+    R\ndnsProfile\x12)\n\x07members\x18\x04\x20\x03(\x0b2\x0f.ManifestMember\
+    R\x07members\x123\n\x15required_capabilities\x18\x05\x20\x03(\tR\x14requ\
+    iredCapabilities\x12,\n\x08gateways\x18\x06\x20\x03(\x0b2\x10.ManifestGa\
+    tewayR\x08gateways\"\xed\x01\n\x0eManifestMember\x12\x1b\n\tdevice_id\
+    \x18\x01\x20\x01(\tR\x08deviceId\x12\x12\n\x04name\x18\x02\x20\x01(\tR\
+    \x04name\x12\x1d\n\nvirtual_ip\x18\x03\x20\x01(\x07R\tvirtualIp\x12$\n\
+    \x0edevice_pub_key\x18\x04\x20\x01(\x0cR\x0cdevicePubKey\x127\n\x18autho\
+    rized_until_unix_ms\x18\x05\x20\x01(\x03R\x15authorizedUntilUnixMs\x12,\
+    \n\x12exit_node_approved\x18\x06\x20\x01(\x08R\x10exitNodeApproved\"p\n\
+    \x0fManifestGateway\x12\x1d\n\ngateway_id\x18\x01\x20\x01(\tR\tgatewayId\
+    \x12\x1a\n\x08endpoint\x18\x02\x20\x01(\tR\x08endpoint\x12\"\n\x0ccapabi\
+    lities\x18\x03\x20\x03(\tR\x0ccapabilities\"\xbc\x01\n\x12ManifestShadow\
+    Hint\x12\x16\n\x06issuer\x18\x01\x20\x01(\tR\x06issuer\x12\x1f\n\x0bnetw\
+    ork_key\x18\x02\x20\x01(\tR\nnetworkKey\x12.\n\x13network_instance_id\
+    \x18\x03\x20\x01(\x0cR\x11networkInstanceId\x12\x1a\n\x08revision\x18\
+    \x04\x20\x01(\x04R\x08revision\x12!\n\x0cissuance_seq\x18\x05\x20\x01(\
+    \x04R\x0bissuanceSeq\"\x97\x02\n\nDeviceList\x12\x14\n\x05epoch\x18\x01\
+    \x20\x01(\rR\x05epoch\x125\n\x10device_info_list\x18\x02\x20\x03(\x0b2\
+    \x0b.DeviceInfoR\x0edeviceInfoList\x12G\n\x15gateway_access_grants\x18\
+    \x03\x20\x03(\x0b2\x13.GatewayAccessGrantR\x13gatewayAccessGrants\x12,\n\
+    \x12gateway_policy_rev\x18\x04\x20\x01(\x04R\x10gatewayPolicyRev\x12E\n\
+    \x14manifest_shadow_hint\x18\x05\x20\x01(\x0b2\x13.ManifestShadowHintR\
+    \x12manifestShadowHint\"\xe6\x02\n\tPunchInfo\x12*\n\x11public_port_rang\
+    e\x18\x04\x20\x01(\rR\x0fpublicPortRange\x12(\n\x08nat_type\x18\x05\x20\
+    \x01(\x0e2\r.PunchNatTypeR\x07natType\x12\x14\n\x05reply\x18\x06\x20\x01\
+    (\x08R\x05reply\x12/\n\x0bpunch_model\x18\x0f\x20\x01(\x0e2\x0e.PunchNat\
+    ModelR\npunchModel\x12@\n\x14public_udp_endpoints\x18\x10\x20\x03(\x0b2\
+    \x0e.PunchEndpointR\x12publicUdpEndpoints\x12>\n\x13local_udp_endpoints\
+    \x18\x11\x20\x03(\x0b2\x0e.PunchEndpointR\x11localUdpEndpointsJ\x04\x08\
+    \x02\x10\x03J\x04\x08\x03\x10\x04J\x04\x08\x07\x10\x08J\x04\x08\x08\x10\
+    \tJ\x04\x08\t\x10\nJ\x04\x08\n\x10\x0bJ\x04\x08\x0b\x10\x0cJ\x04\x08\x0c\
     \x10\rJ\x04\x08\r\x10\x0eJ\x04\x08\x0e\x10\x0f\"Y\n\rPunchEndpoint\x12\
     \x0e\n\x02ip\x18\x01\x20\x01(\x07R\x02ip\x12\x12\n\x04port\x18\x02\x20\
     \x01(\rR\x04port\x12\x12\n\x04ipv6\x18\x03\x20\x01(\x0cR\x04ipv6\x12\x10\
@@ -9595,7 +10888,7 @@ pub fn file_descriptor() -> &'static ::protobuf::reflect::FileDescriptor {
     file_descriptor.get(|| {
         let generated_file_descriptor = generated_file_descriptor_lazy.get(|| {
             let mut deps = ::std::vec::Vec::with_capacity(0);
-            let mut messages = ::std::vec::Vec::with_capacity(40);
+            let mut messages = ::std::vec::Vec::with_capacity(46);
             messages.push(HandshakeRequest::generated_message_descriptor_data());
             messages.push(HandshakeResponse::generated_message_descriptor_data());
             messages.push(RegistrationRequest::generated_message_descriptor_data());
@@ -9627,6 +10920,12 @@ pub fn file_descriptor() -> &'static ::protobuf::reflect::FileDescriptor {
             messages.push(DebugWatchStopResponse::generated_message_descriptor_data());
             messages.push(DebugWatchEvent::generated_message_descriptor_data());
             messages.push(DeviceInfo::generated_message_descriptor_data());
+            messages.push(SignedNetworkManifest::generated_message_descriptor_data());
+            messages.push(NetworkManifest::generated_message_descriptor_data());
+            messages.push(ManifestNetworkConfig::generated_message_descriptor_data());
+            messages.push(ManifestMember::generated_message_descriptor_data());
+            messages.push(ManifestGateway::generated_message_descriptor_data());
+            messages.push(ManifestShadowHint::generated_message_descriptor_data());
             messages.push(DeviceList::generated_message_descriptor_data());
             messages.push(PunchInfo::generated_message_descriptor_data());
             messages.push(PunchEndpoint::generated_message_descriptor_data());

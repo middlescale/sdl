@@ -749,6 +749,7 @@ mod tests {
                             }
                         ]
                     })),
+                    manifest_shadow: None,
                     gateway_last_error_kind: None,
                     gateway_last_error_at_unix_ms: 0,
                     gateway_error_count: 0,

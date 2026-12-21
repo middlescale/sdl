@@ -39,6 +39,8 @@ pub enum Protocol {
     RefreshGatewayGrantResponse,
     DnsQueryRequest,
     DnsQueryResponse,
+    ManifestShadowPull,
+    ManifestShadowResponse,
     Unknown(u8),
 }
 
@@ -78,6 +80,8 @@ impl From<u8> for Protocol {
             22 => Self::RefreshGatewayGrantResponse,
             25 => Self::DnsQueryRequest,
             26 => Self::DnsQueryResponse,
+            36 => Self::ManifestShadowPull,
+            37 => Self::ManifestShadowResponse,
             val => Self::Unknown(val),
         }
     }
@@ -119,6 +123,8 @@ impl Into<u8> for Protocol {
             Self::RefreshGatewayGrantResponse => 22,
             Self::DnsQueryRequest => 25,
             Self::DnsQueryResponse => 26,
+            Self::ManifestShadowPull => 36,
+            Self::ManifestShadowResponse => 37,
             Self::Unknown(val) => val,
         }
     }

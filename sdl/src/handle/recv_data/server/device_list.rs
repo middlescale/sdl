@@ -7,6 +7,18 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
     ) -> anyhow::Result<()> {
         let response = DeviceList::parse_from_bytes(net_packet.payload())
             .map_err(|e| io::Error::other(format!("PushDeviceList {:?}", e)))?;
+        let shadow_observation = self.runtime.control_session.shadow_enabled().then(|| {
+            crate::control::manifest_shadow::LegacyObservation {
+                self_device_id: self.runtime.config.device_id.clone(),
+                virtual_ip: current_device.virtual_ip,
+                virtual_gateway: current_device.virtual_gateway,
+                virtual_netmask: current_device.virtual_netmask,
+                dns_profile: None,
+                check_network_fields: false,
+                peers: response.device_info_list.clone(),
+                hint: response.manifest_shadow_hint.as_ref().cloned(),
+            }
+        });
         let _device_list_update_guard = self.device_list_update_lock.lock();
         // Keep a recovered push from being rejected by the epoch
         // accumulated while authorization was pending.  Do not clear
@@ -32,6 +44,10 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         };
         self.set_device_info_list(device_list_update);
         self.runtime.control_session.report_client_status();
+        drop(_device_list_update_guard);
+        if let Some(obs) = shadow_observation {
+            self.runtime.control_session.observe_shadow_legacy(obs);
+        }
         Ok(())
     }
 
