@@ -6,6 +6,12 @@ SDL stands for **Software Defined LAN**. It connects machines across WAN, Intern
 
 The product idea is inspired by Tailscale's simple private-network experience. SDL uses its own control plane and data-plane implementation, and started from the [vnt-dev/vnt](https://github.com/vnt-dev/vnt) codebase. It has since been substantially changed for the Middlescale control plane, service workflow, authentication model, gateway relay behavior, and the `sdl` / `sdl-service` client split.
 
+## Planned for SDL 1.0: fewer control-plane check-ins
+
+SDL 1.0 aims to let authorized devices communicate without a persistent connection to the control plane. During a control-plane outage, devices should be able to restart and reconnect while their authorization remains valid and they have a direct path or a reachable gateway in common.
+
+On a stable network, the target is **2–4 check-ins per device per day** for configuration updates and authorization renewal. Network changes, retries, and urgent renewals may require more. This target applies only to control-plane contacts, not peer or gateway traffic. It is a design goal, not a measured result for the current release.
+
 ## Components
 
 | Binary | Purpose |
