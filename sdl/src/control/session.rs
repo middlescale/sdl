@@ -766,6 +766,18 @@ impl ControlSession {
             && self.has_capability(super::manifest_shadow::MANIFEST_SHADOW_CAPABILITY)
     }
 
+    pub(crate) fn manifest_authority_negotiated(&self) -> bool {
+        self.shadow_enabled()
+            && self.has_capability(super::manifest_authority::MANIFEST_AUTHORITY_CAPABILITY)
+    }
+
+    pub(crate) fn set_on_verified_manifest(
+        &self,
+        cb: super::manifest_shadow::VerifiedManifestCallback,
+    ) {
+        self.shadow.set_on_verified_manifest(cb);
+    }
+
     pub(crate) fn observe_shadow_legacy(&self, obs: super::manifest_shadow::LegacyObservation) {
         if self.shadow_enabled() {
             self.shadow.observe_legacy(obs);
@@ -1079,6 +1091,9 @@ fn handshake_request_packet() -> io::Result<NetPacket<Vec<u8>>> {
         request
             .capabilities
             .push(super::manifest_shadow::MANIFEST_SHADOW_CAPABILITY.into());
+        request
+            .capabilities
+            .push(super::manifest_authority::MANIFEST_AUTHORITY_CAPABILITY.into());
     }
     request
         .capabilities
@@ -1089,6 +1104,9 @@ fn handshake_request_packet() -> io::Result<NetPacket<Vec<u8>>> {
     request
         .capabilities
         .push(CAPABILITY_GATEWAY_TICKET_V1.to_string());
+    request
+        .capabilities
+        .push(super::manifest_authority::GATEWAY_TICKET_V2_CAPABILITY.to_string());
     request
         .capabilities
         .push(crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.to_string());

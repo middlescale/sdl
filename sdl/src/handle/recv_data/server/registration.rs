@@ -90,6 +90,43 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             }
         });
         let _device_list_update_guard = self.device_list_update_lock.lock();
+        if self.runtime.control_session.manifest_authority_negotiated() {
+            let hint_auth = response
+                .manifest_shadow_hint
+                .as_ref()
+                .map(|h| h.authority_enabled)
+                .unwrap_or(false);
+            if response.manifest_authority_enabled || hint_auth {
+                let issuer = if !response.manifest_issuer.is_empty() {
+                    response.manifest_issuer.as_str()
+                } else {
+                    response
+                        .manifest_shadow_hint
+                        .as_ref()
+                        .map(|h| h.issuer.as_str())
+                        .unwrap_or("")
+                };
+                let inst_id = if !response.network_instance_id.is_empty() {
+                    response.network_instance_id.as_slice()
+                } else {
+                    response
+                        .manifest_shadow_hint
+                        .as_ref()
+                        .map(|h| h.network_instance_id.as_slice())
+                        .unwrap_or(&[])
+                };
+                if let Err(err) = self
+                    .runtime
+                    .state
+                    .manifest_authority
+                    .write()
+                    .activate_for_instance(issuer, inst_id)
+                {
+                    log::error!("manifest authority activation rejected: {err}");
+                    return Ok(());
+                }
+            }
+        }
         let recovering_from_auth_pending =
             self.runtime.reset_peer_epoch_for_auth_pending_recovery();
         let Some(device_list_update) =

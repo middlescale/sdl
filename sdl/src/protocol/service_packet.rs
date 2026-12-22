@@ -41,6 +41,15 @@ pub enum Protocol {
     DnsQueryResponse,
     ManifestShadowPull,
     ManifestShadowResponse,
+    GatewayMgmtHello,
+    GatewayMgmtChallenge,
+    GatewayMgmtAuth,
+    GatewayMgmtWelcome,
+    GatewayMgmtHeartbeat,
+    GatewayMgmtHeartbeatAck,
+    GatewayMgmtRevocationBatch,
+    GatewayMgmtRevocationAck,
+    GatewayMgmtManifestHint,
     Unknown(u8),
 }
 
@@ -82,6 +91,15 @@ impl From<u8> for Protocol {
             26 => Self::DnsQueryResponse,
             36 => Self::ManifestShadowPull,
             37 => Self::ManifestShadowResponse,
+            38 => Self::GatewayMgmtHello,
+            39 => Self::GatewayMgmtChallenge,
+            40 => Self::GatewayMgmtAuth,
+            41 => Self::GatewayMgmtWelcome,
+            42 => Self::GatewayMgmtHeartbeat,
+            43 => Self::GatewayMgmtHeartbeatAck,
+            44 => Self::GatewayMgmtRevocationBatch,
+            45 => Self::GatewayMgmtRevocationAck,
+            46 => Self::GatewayMgmtManifestHint,
             val => Self::Unknown(val),
         }
     }
@@ -125,6 +143,15 @@ impl Into<u8> for Protocol {
             Self::DnsQueryResponse => 26,
             Self::ManifestShadowPull => 36,
             Self::ManifestShadowResponse => 37,
+            Self::GatewayMgmtHello => 38,
+            Self::GatewayMgmtChallenge => 39,
+            Self::GatewayMgmtAuth => 40,
+            Self::GatewayMgmtWelcome => 41,
+            Self::GatewayMgmtHeartbeat => 42,
+            Self::GatewayMgmtHeartbeatAck => 43,
+            Self::GatewayMgmtRevocationBatch => 44,
+            Self::GatewayMgmtRevocationAck => 45,
+            Self::GatewayMgmtManifestHint => 46,
             Self::Unknown(val) => val,
         }
     }

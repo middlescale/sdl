@@ -365,6 +365,47 @@ impl GatewaySession {
         state.last_hello_unix_ms = now_ms;
         let mut nonce = vec![0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce);
+        let mut pop_alg = String::new();
+        let mut pop_signature = Vec::new();
+        if let Ok(signed_ticket) =
+            crate::proto::message::SignedGatewayTicket::parse_from_bytes(&state.ticket)
+        {
+            if signed_ticket.alg == "ed25519-gateway-ticket-v1" {
+                let claims = crate::proto::message::GatewayTicketClaims::parse_from_bytes(
+                    &signed_ticket.claims,
+                )?;
+                let signing_key = self
+                    .device_signing_key
+                    .lock()
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("device signing key unavailable for gateway v2 PoP"))?;
+                let udp_client_public_key = match &self.channel {
+                    GatewayTransport::Udp(ch) => ch.client_public_key().to_vec(),
+                    _ => Vec::new(),
+                };
+                let proof = crate::proto::message::GatewayConnectPopProof {
+                    issuer: claims.issuer,
+                    network_instance_id: claims.network_instance_id,
+                    gateway_id: state.gateway_id.clone(),
+                    device_id: state.device_id.clone(),
+                    virtual_ip: u32::from(current_device.virtual_ip),
+                    session_id: state.session_id,
+                    binding_revision: claims.binding_revision,
+                    ticket_id: claims.ticket_id,
+                    nonce: nonce.clone(),
+                    client_time_unix_ms: now_ms,
+                    udp_client_public_key,
+                    ..Default::default()
+                };
+                let proof_bytes = proof.write_to_bytes()?;
+                let mut msg = Vec::with_capacity(b"sdl-gateway-pop-v1\0".len() + proof_bytes.len());
+                msg.extend_from_slice(b"sdl-gateway-pop-v1\0");
+                msg.extend_from_slice(&proof_bytes);
+                use ed25519_dalek::Signer;
+                pop_alg = "ed25519-gateway-pop-v1".to_string();
+                pop_signature = signing_key.sign(&msg).to_bytes().to_vec();
+            }
+        }
         let hello = GatewayConnectHello {
             device_id: state.device_id.clone(),
             virtual_ip: u32::from(current_device.virtual_ip),
@@ -373,6 +414,8 @@ impl GatewaySession {
             nonce,
             client_time_unix_ms: now_ms,
             reauth: state.reauth_required || !ticket_available,
+            pop_alg,
+            pop_signature,
             ..Default::default()
         };
         let payload = hello.write_to_bytes()?;

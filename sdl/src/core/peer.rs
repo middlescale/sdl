@@ -75,6 +75,15 @@ impl PeerTable {
         previous
     }
 
+    pub fn replace_devices_preserving_epoch(
+        &mut self,
+        next_devices: HashMap<Ipv4Addr, PeerInfo>,
+    ) -> HashMap<Ipv4Addr, PeerInfo> {
+        let previous = std::mem::replace(&mut self.devices, next_devices);
+        self.rebuild_identity_index();
+        previous
+    }
+
     pub fn replace_devices_if_fresh(
         &mut self,
         epoch: u16,
@@ -155,6 +164,43 @@ impl PeerInfo {
 
     pub fn exit_node_usable(&self) -> bool {
         self.exit_node_usable
+    }
+
+    pub(crate) fn from_manifest_member(
+        member: &crate::proto::message::ManifestMember,
+        dynamic: Option<&crate::control::manifest_authority::DynamicPeerOverlay>,
+    ) -> Self {
+        let identity = PeerIdentity::from_device_public_key(&member.device_pub_key);
+        let (status, online_kx_pub, preferred_channel_mode, exit_node_advertised, exit_node_usable) =
+            match dynamic {
+                Some(d) => (
+                    d.status,
+                    d.online_kx_pub.clone(),
+                    d.preferred_channel_mode,
+                    d.exit_node_advertised,
+                    member.exit_node_approved && d.exit_node_usable,
+                ),
+                None => (
+                    PeerStatus::Offline,
+                    Vec::new(),
+                    crate::proto::message::ChannelMode::CHANNEL_MODE_AUTO,
+                    false,
+                    false,
+                ),
+            };
+        Self {
+            virtual_ip: Ipv4Addr::from(member.virtual_ip),
+            name: member.name.clone(),
+            status,
+            device_id: member.device_id.clone(),
+            device_pub_key: member.device_pub_key.clone(),
+            identity,
+            online_kx_pub,
+            preferred_channel_mode,
+            exit_node_advertised,
+            exit_node_approved: member.exit_node_approved,
+            exit_node_usable,
+        }
     }
 
     pub(crate) fn from_control_device(info: crate::proto::message::DeviceInfo) -> Self {

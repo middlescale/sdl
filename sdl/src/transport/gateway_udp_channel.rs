@@ -158,6 +158,10 @@ impl GatewayUdpChannel {
         *self.server_addr.lock() = server_addr;
     }
 
+    pub fn client_public_key(&self) -> [u8; 32] {
+        self.crypto.lock().client_public_key
+    }
+
     pub fn recreate(&self) -> anyhow::Result<Self> {
         let server_addr = *self.server_addr.lock();
         let gateway_udp_public_key = *self.gateway_udp_public_key.lock();

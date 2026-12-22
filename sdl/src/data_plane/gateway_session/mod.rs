@@ -189,6 +189,7 @@ struct GatewaySession {
     started: Arc<AtomicCell<bool>>,
     active: Arc<AtomicCell<bool>>,
     udp_stop_handle: Arc<Mutex<Option<UdpStopHandle>>>,
+    device_signing_key: Arc<Mutex<Option<Arc<ed25519_dalek::SigningKey>>>>,
     debug_watch: DebugWatch,
     stats: DataPlaneStats,
 }
@@ -278,6 +279,7 @@ pub struct GatewaySessions {
     worker_started: Arc<AtomicCell<bool>>,
     worker_waker: Arc<Mutex<Option<mpsc::Sender<GatewayWorkerSignal>>>>,
     maintenance_lock: Arc<Mutex<()>>,
+    device_signing_key: Arc<Mutex<Option<Arc<ed25519_dalek::SigningKey>>>>,
     debug_watch: DebugWatch,
     stats: DataPlaneStats,
 }
@@ -301,9 +303,14 @@ impl GatewaySessions {
             worker_started: Arc::new(AtomicCell::new(false)),
             worker_waker: Arc::new(Mutex::new(None)),
             maintenance_lock: Arc::new(Mutex::new(())),
+            device_signing_key: Arc::new(Mutex::new(None)),
             debug_watch,
             stats,
         }
+    }
+
+    pub fn set_device_signing_key(&self, key: Arc<ed25519_dalek::SigningKey>) {
+        *self.device_signing_key.lock() = Some(key);
     }
 }
 

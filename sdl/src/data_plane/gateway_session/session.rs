@@ -48,6 +48,14 @@ fn permits_gateway_packet(
 }
 
 impl GatewaySession {
+    pub(super) fn with_device_signing_key(
+        mut self,
+        device_signing_key: Arc<Mutex<Option<Arc<ed25519_dalek::SigningKey>>>>,
+    ) -> Self {
+        self.device_signing_key = device_signing_key;
+        self
+    }
+
     pub(super) fn new_quic(
         endpoint: SocketAddr,
         debug_watch: DebugWatch,
@@ -60,6 +68,7 @@ impl GatewaySession {
             started: Arc::new(AtomicCell::new(false)),
             active: Arc::new(AtomicCell::new(false)),
             udp_stop_handle: Arc::new(Mutex::new(None)),
+            device_signing_key: Arc::new(Mutex::new(None)),
             debug_watch,
             stats,
         }
@@ -89,6 +98,7 @@ impl GatewaySession {
             started: Arc::new(AtomicCell::new(false)),
             active: Arc::new(AtomicCell::new(false)),
             udp_stop_handle: Arc::new(Mutex::new(None)),
+            device_signing_key: Arc::new(Mutex::new(None)),
             debug_watch,
             stats,
         })
@@ -108,6 +118,7 @@ impl GatewaySession {
             started: Arc::new(AtomicCell::new(false)),
             active: Arc::new(AtomicCell::new(false)),
             udp_stop_handle: Arc::new(Mutex::new(None)),
+            device_signing_key: Arc::new(Mutex::new(None)),
             debug_watch,
             stats,
         }
@@ -310,6 +321,7 @@ impl GatewaySession {
             started: Arc::new(AtomicCell::new(false)),
             active: Arc::new(AtomicCell::new(false)),
             udp_stop_handle: Arc::new(Mutex::new(None)),
+            device_signing_key: self.device_signing_key.clone(),
             debug_watch: self.debug_watch.clone(),
             stats: self.stats.clone(),
         })

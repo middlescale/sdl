@@ -172,7 +172,7 @@ impl GatewaySessions {
                             self.debug_watch.clone(),
                             self.stats.clone(),
                         ) {
-                            Ok(session) => session,
+                            Ok(session) => session.with_device_signing_key(self.device_signing_key.clone()),
                             Err(e) => {
                                 log::warn!(
                                     "create udp gateway session failed {}: {:?}",
@@ -192,12 +192,14 @@ impl GatewaySessions {
                         resolved_channel.server_name.clone(),
                         self.debug_watch.clone(),
                         self.stats.clone(),
-                    ),
+                    )
+                    .with_device_signing_key(self.device_signing_key.clone()),
                     _ => GatewaySession::new_quic(
                         endpoint,
                         self.debug_watch.clone(),
                         self.stats.clone(),
-                    ),
+                    )
+                    .with_device_signing_key(self.device_signing_key.clone()),
                 };
                 registry.install_session(created.clone());
                 created

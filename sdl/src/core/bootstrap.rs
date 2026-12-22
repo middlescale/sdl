@@ -60,7 +60,7 @@ impl Sdl {
     fn init<Call: SdlCallback>(config: Config, callback: Call) -> anyhow::Result<Self> {
         ensure_rustls_crypto_provider();
         log::info!("config: {:?}", config);
-        let device_signing_key = load_or_create_device_signing_key(&config.device_id)?;
+        let device_signing_key = Arc::new(load_or_create_device_signing_key(&config.device_id)?);
         let device_pub_key = device_signing_key.verifying_key().to_bytes().to_vec();
         //当前设备信息
         let current_device = Arc::new(AtomicCell::new(CurrentDeviceInfo::new0()));
@@ -120,6 +120,7 @@ impl Sdl {
             debug_watch.clone(),
             data_plane_stats.clone(),
         );
+        gateway_sessions.set_device_signing_key(device_signing_key.clone());
         let peers = PeerSubsystem {
             table: Arc::new(RwLock::new(Default::default())),
             nat_info_map: Arc::new(RwLock::new(HashMap::with_capacity(16))),
@@ -240,6 +241,9 @@ impl Sdl {
                         PENDING_REQUEST_TTL_MS,
                     )),
                     current_device: current_device.clone(),
+                    manifest_authority: Arc::new(RwLock::new(
+                        crate::control::manifest_authority::ManifestAuthorityState::load_from_env(),
+                    )),
                     data_plane_stats: data_plane_stats.clone(),
                     debug_watch: debug_watch.clone(),
                     tun,

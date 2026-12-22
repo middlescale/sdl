@@ -20,6 +20,22 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             }
         });
         let _device_list_update_guard = self.device_list_update_lock.lock();
+        if self.runtime.control_session.manifest_authority_negotiated() {
+            if let Some(hint) = response.manifest_shadow_hint.as_ref() {
+                if hint.authority_enabled {
+                    if let Err(err) = self
+                        .runtime
+                        .state
+                        .manifest_authority
+                        .write()
+                        .activate_for_instance(&hint.issuer, &hint.network_instance_id)
+                    {
+                        log::error!("manifest authority activation on push rejected: {err}");
+                        return Ok(());
+                    }
+                }
+            }
+        }
         // Keep a recovered push from being rejected by the epoch
         // accumulated while authorization was pending.  Do not clear
         // the flag here: only RegistrationResponse clears CLI/runtime
@@ -56,15 +72,35 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         device_info_list: Vec<proto::message::DeviceInfo>,
         epoch: u16,
     ) -> Option<DeviceListUpdate> {
-        let ip_list: Vec<PeerInfo> = device_info_list
-            .into_iter()
-            .map(PeerInfo::from_control_device)
-            .collect();
-        let next_devices: HashMap<Ipv4Addr, PeerInfo> = ip_list
-            .iter()
-            .cloned()
-            .map(|peer| (peer.virtual_ip, peer))
-            .collect();
+        let now_ms = crate::handle::now_time() as i64;
+        let authority_override = self
+            .runtime
+            .state
+            .manifest_authority
+            .write()
+            .overlay_device_list_dynamic(
+                &device_info_list,
+                &self.runtime.config.device_id,
+                now_ms,
+            );
+        let (next_devices, ip_list) = match authority_override {
+            Some(authoritative_devices) => {
+                let ip_list: Vec<PeerInfo> = authoritative_devices.values().cloned().collect();
+                (authoritative_devices, ip_list)
+            }
+            None => {
+                let ip_list: Vec<PeerInfo> = device_info_list
+                    .into_iter()
+                    .map(PeerInfo::from_control_device)
+                    .collect();
+                let next_devices: HashMap<Ipv4Addr, PeerInfo> = ip_list
+                    .iter()
+                    .cloned()
+                    .map(|peer| (peer.virtual_ip, peer))
+                    .collect();
+                (next_devices, ip_list)
+            }
+        };
         let previous_peers = {
             let previous_peers = match self
                 .runtime
@@ -88,6 +124,200 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             previous_peers,
             ip_list,
         })
+    }
+
+    pub(super) fn apply_authoritative_manifest(
+        &self,
+        staged: &crate::control::manifest_shadow::StagedShadowManifest,
+    ) -> crate::control::manifest_shadow::VerifiedManifestApplyOutcome {
+        use crate::control::manifest_shadow::VerifiedManifestApplyOutcome;
+        let _guard = self.device_list_update_lock.lock();
+        let now_ms = crate::handle::now_time() as i64;
+        let plan = self
+            .runtime
+            .state
+            .manifest_authority
+            .write()
+            .apply_verified_manifest(
+                staged,
+                &self.runtime.config.device_id,
+                &self.runtime.config.device_pub_key,
+                now_ms,
+            );
+        match plan {
+            crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
+                VerifiedManifestApplyOutcome::RetryableFailure
+            }
+            crate::control::manifest_authority::AuthorityApplyPlan::PersistFailed {
+                error,
+                pruned_peers,
+            } => {
+                log::warn!("authoritative manifest floor persist failed (retryable): {error}");
+                if let Some(peers) = pruned_peers {
+                    let ip_list: Vec<PeerInfo> = peers.values().cloned().collect();
+                    let previous_peers = self
+                        .runtime
+                        .state
+                        .peers
+                        .replace_devices_authoritative(peers);
+                    self.set_device_info_list(DeviceListUpdate {
+                        previous_peers,
+                        ip_list,
+                    });
+                }
+                VerifiedManifestApplyOutcome::RetryableFailure
+            }
+            crate::control::manifest_authority::AuthorityApplyPlan::PureRenewal {
+                revision,
+                issuance_seq,
+            } => {
+                log::info!(
+                    "authoritative manifest pure renewal applied rev={} seq={} (TUN and peer sessions preserved)",
+                    revision,
+                    issuance_seq
+                );
+                VerifiedManifestApplyOutcome::Applied
+            }
+            crate::control::manifest_authority::AuthorityApplyPlan::SelfRevoked {
+                reason,
+                floor_persisted,
+            } => {
+                log::warn!("authoritative manifest revoked local device: {reason}");
+                // Phase 1B invariant: FIRST stop all old sessions, routes, ciphers,
+                // exit-node routes and gateway sessions BEFORE touching system config.
+                let previous_peers = self
+                    .runtime
+                    .state
+                    .peers
+                    .replace_devices_authoritative(HashMap::new());
+                self.set_device_info_list(DeviceListUpdate {
+                    previous_peers,
+                    ip_list: Vec::new(),
+                });
+                self.runtime
+                    .data_plane
+                    .gateway_sessions
+                    .clear_gateway_grant();
+                self.runtime.state.exit_node.reset_for_auth_pending();
+                crate::handle::change_status(
+                    &self.runtime.state.current_device,
+                    ConnectStatus::Connecting,
+                );
+                VerifiedManifestApplyOutcome::BlockedByRevocation { floor_persisted }
+            }
+            crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig {
+                peers,
+                self_vip,
+                virtual_gateway,
+                virtual_netmask,
+                dns_profile,
+                force_system_config_sync,
+            } => {
+                // Phase 1B invariant: FIRST stop/clear removed or rebound peer sessions
+                // and routes, THEN apply local system config (TUN / DNS).
+                let ip_list: Vec<PeerInfo> = peers.values().cloned().collect();
+                let previous_peers = self
+                    .runtime
+                    .state
+                    .peers
+                    .replace_devices_authoritative(peers);
+                self.set_device_info_list(DeviceListUpdate {
+                    previous_peers,
+                    ip_list,
+                });
+                self.sync_authoritative_system_config(
+                    self_vip,
+                    virtual_gateway,
+                    virtual_netmask,
+                    dns_profile,
+                    force_system_config_sync,
+                )
+            }
+            crate::control::manifest_authority::AuthorityApplyPlan::RetrySystemConfigSync {
+                self_vip,
+                virtual_gateway,
+                virtual_netmask,
+                dns_profile,
+            } => {
+                // Snapshot & revocations are already accepted; retry TUN / DNS sync
+                // independently without touching the authoritative peer table.
+                self.sync_authoritative_system_config(
+                    self_vip,
+                    virtual_gateway,
+                    virtual_netmask,
+                    dns_profile,
+                    true,
+                )
+            }
+        }
+    }
+
+    fn sync_authoritative_system_config(
+        &self,
+        self_vip: Ipv4Addr,
+        virtual_gateway: Ipv4Addr,
+        virtual_netmask: Ipv4Addr,
+        dns_profile: Option<DnsProfile>,
+        force_sync: bool,
+    ) -> crate::control::manifest_shadow::VerifiedManifestApplyOutcome {
+        use crate::control::manifest_shadow::VerifiedManifestApplyOutcome;
+        let cur = self.runtime.state.current_device.load();
+        let dns_changed = self.runtime.state.dns.replace_profile(dns_profile);
+        let vip_changed = cur.virtual_ip != self_vip
+            || cur.virtual_gateway != virtual_gateway
+            || cur.virtual_netmask != virtual_netmask;
+        if vip_changed {
+            let mut current = cur;
+            loop {
+                let mut next = current;
+                next.update(self_vip, virtual_netmask, virtual_gateway);
+                next.virtual_ip = self_vip;
+                next.virtual_netmask = virtual_netmask;
+                next.virtual_gateway = virtual_gateway;
+                match self
+                    .runtime
+                    .state
+                    .current_device
+                    .compare_exchange(current, next)
+                {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+        if vip_changed || dns_changed || force_sync {
+            match self.runtime.sync_tun_with_current_device(&self.callback) {
+                Ok(()) => {
+                    self.runtime
+                        .state
+                        .manifest_authority
+                        .write()
+                        .mark_system_config_sync_result(Ok(()));
+                    VerifiedManifestApplyOutcome::Applied
+                }
+                Err(err) => {
+                    // Keep accepted manifest version & revocations; mark system config
+                    // sync pending and return RetryableFailure so same-version hints retry.
+                    log::error!(
+                        "authoritative manifest system config apply failed (keeping accepted revocations, retryable): {:?}",
+                        err
+                    );
+                    self.runtime
+                        .state
+                        .manifest_authority
+                        .write()
+                        .mark_system_config_sync_result(Err(format!("{err:?}")));
+                    VerifiedManifestApplyOutcome::RetryableFailure
+                }
+            }
+        } else {
+            self.runtime
+                .state
+                .manifest_authority
+                .write()
+                .mark_system_config_sync_result(Ok(()));
+            VerifiedManifestApplyOutcome::Applied
+        }
     }
 
     pub(super) fn set_device_info_list(&self, device_list_update: DeviceListUpdate) {

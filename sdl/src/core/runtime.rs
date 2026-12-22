@@ -264,6 +264,15 @@ impl PeerSubsystem {
         self.table.write().reset_epoch();
     }
 
+    pub(crate) fn replace_devices_authoritative(
+        &self,
+        next_devices: HashMap<Ipv4Addr, PeerInfo>,
+    ) -> HashMap<Ipv4Addr, PeerInfo> {
+        self.table
+            .write()
+            .replace_devices_preserving_epoch(next_devices)
+    }
+
     pub(crate) fn replace_devices_if_fresh(
         &self,
         epoch: u16,
@@ -411,6 +420,7 @@ pub(crate) struct SdlNodeState {
     pub(crate) auth_pending_block_applied: Arc<AtomicBool>,
     pub(crate) pending_rename_requests: Arc<PendingRequestTable<PendingRenameRequest>>,
     pub(crate) current_device: Arc<AtomicCell<CurrentDeviceInfo>>,
+    pub(crate) manifest_authority: Arc<RwLock<crate::control::manifest_authority::ManifestAuthorityState>>,
     pub(crate) data_plane_stats: DataPlaneStats,
     pub(crate) debug_watch: DebugWatch,
     pub(crate) tun: TunSubsystem,

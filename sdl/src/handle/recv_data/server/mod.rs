@@ -96,16 +96,23 @@ struct PeerIdentityPlan {
     reset_identities: HashSet<crate::core::PeerIdentity>,
 }
 
-impl<Call> ServerPacketHandler<Call> {
+impl<Call: SdlCallback> ServerPacketHandler<Call> {
     pub(crate) fn new(runtime: Arc<SdlRuntime>, device: TunDeviceWriter, callback: Call) -> Self {
-        Self {
-            runtime,
+        let handler = Self {
+            runtime: runtime.clone(),
             device,
             callback,
             punch_sessions: PunchSessionTracker::default(),
             device_list_update_lock: Arc::new(Mutex::new(())),
             device_auth_ok: Arc::new(AtomicCell::new(false)),
-        }
+        };
+        let cb_handler = handler.clone();
+        runtime
+            .control_session
+            .set_on_verified_manifest(Arc::new(move |staged| {
+                cb_handler.apply_authoritative_manifest(staged)
+            }));
+        handler
     }
 }
 

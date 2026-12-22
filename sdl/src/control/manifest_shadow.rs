@@ -240,11 +240,11 @@ pub(super) struct ShadowScope<'a> {
 /// In-memory staging only. Persist the original envelope before treating a
 /// version as durable; startup must re-verify any restored envelope.
 #[derive(Debug, Clone)]
-pub(super) struct StagedShadowManifest {
+pub(crate) struct StagedShadowManifest {
     pub wire: Vec<u8>,
     pub manifest: NetworkManifest,
     pub config: ManifestNetworkConfig,
-    signed_payload: Vec<u8>,
+    pub(crate) signed_payload: Vec<u8>,
 }
 
 /// Computes a safe, collision-resistant cache file path partitioned by
@@ -781,10 +781,26 @@ enum ShadowCommand {
     EnvelopeReceived { wire: Vec<u8> },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifiedManifestApplyOutcome {
+    /// Snapshot was durably persisted and applied.
+    Applied,
+    /// Local device is revoked/expired and access is blocked.
+    /// If `floor_persisted` is false, subsequent hints will retry persisting the floor.
+    BlockedByRevocation { floor_persisted: bool },
+    /// Apply did not complete (e.g., shadow-only mode or transient floor persistence error);
+    /// worker must NOT record `authority_applied_ver` so same-version hints retry.
+    RetryableFailure,
+}
+
+pub(crate) type VerifiedManifestCallback =
+    Arc<dyn Fn(&StagedShadowManifest) -> VerifiedManifestApplyOutcome + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct ShadowCoordinator {
     tx: Option<SyncSender<ShadowCommand>>,
     diag: Arc<RwLock<ManifestShadowDiagnostics>>,
+    on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>>,
 }
 
 impl ShadowCoordinator {
@@ -798,21 +814,47 @@ impl ShadowCoordinator {
             enabled,
             ..Default::default()
         }));
+        let on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>> =
+            Arc::new(RwLock::new(None));
         if !enabled {
-            return Self { tx: None, diag };
+            return Self {
+                tx: None,
+                diag,
+                on_verified,
+            };
         }
         let (tx, rx) = mpsc::sync_channel::<ShadowCommand>(32);
         let worker_diag = diag.clone();
+        let worker_cb = on_verified.clone();
         if let Err(err) = thread::Builder::new()
             .name("manifestShadow".into())
             .spawn(move || {
-                run_shadow_worker(rx, control_origin, account_scope, request_pull, worker_diag);
+                run_shadow_worker(
+                    rx,
+                    control_origin,
+                    account_scope,
+                    request_pull,
+                    worker_diag,
+                    worker_cb,
+                );
             })
         {
             log::warn!("failed to start manifest shadow worker: {err}");
-            return Self { tx: None, diag };
+            return Self {
+                tx: None,
+                diag,
+                on_verified,
+            };
         }
-        Self { tx: Some(tx), diag }
+        Self {
+            tx: Some(tx),
+            diag,
+            on_verified,
+        }
+    }
+
+    pub(crate) fn set_on_verified_manifest(&self, cb: VerifiedManifestCallback) {
+        *self.on_verified.write() = Some(cb);
     }
 
     pub(crate) fn set_negotiated(&self, negotiated: bool) {
@@ -870,8 +912,26 @@ struct WorkerState {
     last_pull_at: Option<Instant>,
     pinned_scope: Option<(String, [u8; 16])>, // (network_key, instance_id)
     latest_staged: Option<StagedShadowManifest>,
+    authority_applied_ver: Option<(u64, u64)>,
     pending_obs: Option<LegacyObservation>,
     reread_attempted_for: Option<(u64, u64)>,
+}
+
+impl WorkerState {
+    fn new() -> Self {
+        Self {
+            negotiated: false,
+            in_flight_since: None,
+            pull_needed: false,
+            retry_attempts: 0,
+            last_pull_at: None,
+            pinned_scope: None,
+            latest_staged: None,
+            authority_applied_ver: None,
+            pending_obs: None,
+            reread_attempted_for: None,
+        }
+    }
 }
 
 fn next_worker_wait(state: &WorkerState, min_interval: Duration) -> Option<Duration> {
@@ -893,18 +953,9 @@ fn run_shadow_worker(
     account_scope: String,
     request_pull: Arc<dyn Fn() -> bool + Send + Sync>,
     diag: Arc<RwLock<ManifestShadowDiagnostics>>,
+    on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>>,
 ) {
-    let mut state = WorkerState {
-        negotiated: false,
-        in_flight_since: None,
-        pull_needed: false,
-        retry_attempts: 0,
-        last_pull_at: None,
-        pinned_scope: None,
-        latest_staged: None,
-        pending_obs: None,
-        reread_attempted_for: None,
-    };
+    let mut state = WorkerState::new();
 
     let try_send_pull = |state: &mut WorkerState| {
         if !state.negotiated || !state.pull_needed || state.in_flight_since.is_some() {
@@ -950,28 +1001,75 @@ fn run_shadow_worker(
                 Err(_) => break,
             },
         };
-        match cmd {
-            ShadowCommand::SessionCapabilities { negotiated } => {
-                process_shadow_command(
-                    ShadowCommand::SessionCapabilities { negotiated },
-                    &mut state,
-                    &control_origin,
-                    &account_scope,
-                    &diag,
-                    load_pilot_env_config,
-                    || i64::try_from(crate::handle::now_time()).ok(),
-                );
-            }
-            other => {
-                process_shadow_command(
-                    other,
-                    &mut state,
-                    &control_origin,
-                    &account_scope,
-                    &diag,
-                    load_pilot_env_config,
-                    || i64::try_from(crate::handle::now_time()).ok(),
-                );
+        dispatch_shadow_command(
+            cmd,
+            &mut state,
+            &control_origin,
+            &account_scope,
+            &diag,
+            &on_verified,
+            load_pilot_env_config,
+            || i64::try_from(crate::handle::now_time()).ok(),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_shadow_command<F, T>(
+    cmd: ShadowCommand,
+    state: &mut WorkerState,
+    control_origin: &str,
+    account_scope: &str,
+    diag: &Arc<RwLock<ManifestShadowDiagnostics>>,
+    on_verified: &Arc<RwLock<Option<VerifiedManifestCallback>>>,
+    load_cfg: F,
+    now_ms_fn: T,
+) where
+    F: Fn() -> Result<PilotEnvConfig, ShadowVerifyError>,
+    T: Fn() -> Option<i64>,
+{
+    let prev_ver = state
+        .latest_staged
+        .as_ref()
+        .map(|s| (s.manifest.revision, s.manifest.issuance_seq));
+    let authority_hint = match &cmd {
+        ShadowCommand::ObserveLegacy { obs } => obs
+            .hint
+            .as_ref()
+            .map(|h| h.authority_enabled)
+            .unwrap_or(false),
+        _ => false,
+    };
+    process_shadow_command(
+        cmd,
+        state,
+        control_origin,
+        account_scope,
+        diag,
+        load_cfg,
+        now_ms_fn,
+    );
+    let next_ver = state
+        .latest_staged
+        .as_ref()
+        .map(|s| (s.manifest.revision, s.manifest.issuance_seq));
+    let need_authority_notify =
+        authority_hint && next_ver.is_some() && state.authority_applied_ver != next_ver;
+    if next_ver.is_some() && (next_ver != prev_ver || need_authority_notify) {
+        if let (Some(staged), Some(cb)) =
+            (state.latest_staged.as_ref(), on_verified.read().clone())
+        {
+            match cb(staged) {
+                VerifiedManifestApplyOutcome::Applied
+                | VerifiedManifestApplyOutcome::BlockedByRevocation {
+                    floor_persisted: true,
+                } => {
+                    state.authority_applied_ver = next_ver;
+                }
+                VerifiedManifestApplyOutcome::BlockedByRevocation {
+                    floor_persisted: false,
+                }
+                | VerifiedManifestApplyOutcome::RetryableFailure => {}
             }
         }
     }
@@ -1713,17 +1811,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         }));
-        let mut state = WorkerState {
-            negotiated: false,
-            in_flight_since: None,
-            pull_needed: false,
-            retry_attempts: 0,
-            last_pull_at: None,
-            pinned_scope: None,
-            latest_staged: None,
-            pending_obs: None,
-            reread_attempted_for: None,
-        };
+        let mut state = WorkerState::new();
         let load = || Ok(cfg.clone());
         let now = || Some(1_000i64);
 
@@ -1851,6 +1939,1280 @@ mod tests {
         assert!(diag.read().aligned);
         assert_eq!(diag.read().reused_count, reused_before + 1);
         assert_eq!(diag.read().unaligned_count, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_version_switch_from_shadow_to_authority_applies_cached_manifest() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let root = std::env::temp_dir().join(format!(
+            "sdl-shadow-same-ver-auth-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let key = SigningKey::from_bytes(&[0x61; 32]);
+        let mut trusted = BTreeMap::new();
+        trusted.insert("k1".to_string(), key.verifying_key());
+        let inst = [0x44u8; 16];
+        let now_ms = 1_750_000_000_000i64;
+        let cfg = PilotEnvConfig {
+            issuer: "ctrl-a".into(),
+            trusted_keys: trusted,
+            cache_dir: Some(root.clone()),
+            fixed_cache_file: None,
+            pinned_network_key: Some("sales.ms.net".into()),
+            pinned_instance_id: Some(inst),
+        };
+        let load = || Ok(cfg.clone());
+        let now = || Some(now_ms);
+        let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
+            enabled: true,
+            ..Default::default()
+        }));
+        let authority = Arc::new(RwLock::new(
+            crate::control::manifest_authority::ManifestAuthorityState::load_from_path(
+                root.join("manifest-authority-state.json"),
+            ),
+        ));
+        let applied_peers = Arc::new(RwLock::new(Vec::<String>::new()));
+        let auth_cb = authority.clone();
+        let peers_cb = applied_peers.clone();
+        let on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>> = Arc::new(RwLock::new(
+            Some(Arc::new(move |staged| {
+                let plan = auth_cb.write().apply_verified_manifest(
+                    staged,
+                    "self-1",
+                    &[0x11; 32],
+                    now_ms,
+                );
+                match plan {
+                    crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig {
+                        peers,
+                        ..
+                    } => {
+                        *peers_cb.write() = peers.values().map(|p| p.name().to_string()).collect();
+                        VerifiedManifestApplyOutcome::Applied
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::PureRenewal { .. }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::RetrySystemConfigSync { .. } => {
+                        VerifiedManifestApplyOutcome::Applied
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::SelfRevoked {
+                        floor_persisted,
+                        ..
+                    } => VerifiedManifestApplyOutcome::BlockedByRevocation { floor_persisted },
+                    crate::control::manifest_authority::AuthorityApplyPlan::PersistFailed {
+                        ..
+                    }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
+                        VerifiedManifestApplyOutcome::RetryableFailure
+                    }
+                }
+            })),
+        ));
+
+        let make_wire = |rev: u64, seq: u64, members: Vec<crate::proto::message::ManifestMember>| {
+            let net_cfg = ManifestNetworkConfig {
+                virtual_gateway: u32::from(Ipv4Addr::new(10, 26, 0, 1)),
+                virtual_netmask: u32::from(Ipv4Addr::new(255, 255, 255, 0)),
+                members,
+                ..Default::default()
+            };
+            let manifest = NetworkManifest {
+                schema_version: 1,
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                issued_at_unix_ms: now_ms - 1_000,
+                expires_at_unix_ms: now_ms + 60_000,
+                config_payload: net_cfg.write_to_bytes().unwrap(),
+                ..Default::default()
+            };
+            let payload = manifest.write_to_bytes().unwrap();
+            let mut msg = Vec::with_capacity(DOMAIN.len() + payload.len());
+            msg.extend_from_slice(DOMAIN);
+            msg.extend_from_slice(&payload);
+            let env = SignedNetworkManifest {
+                alg: "ed25519-manifest-v1".into(),
+                key_id: "k1".into(),
+                payload,
+                signature: key.sign(&msg).to_bytes().to_vec(),
+                ..Default::default()
+            };
+            env.write_to_bytes().unwrap()
+        };
+        let member = |id: &str, name: &str, ip: Ipv4Addr, b: u8| {
+            crate::proto::message::ManifestMember {
+                device_id: id.into(),
+                name: name.into(),
+                virtual_ip: u32::from(ip),
+                device_pub_key: vec![b; 32],
+                authorized_until_unix_ms: now_ms + 60_000,
+                ..Default::default()
+            }
+        };
+        let self_m = member("self-1", "node-self", Ipv4Addr::new(10, 26, 0, 2), 0x11);
+        let peer_a = member("peer-a", "node-a", Ipv4Addr::new(10, 26, 0, 3), 0x22);
+        let rev1_wire = make_wire(1, 1, vec![self_m, peer_a]);
+
+        let mut state = WorkerState::new();
+        dispatch_shadow_command(
+            ShadowCommand::SessionCapabilities { negotiated: true },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &on_verified,
+            load,
+            now,
+        );
+        // Phase 1A: authority_enabled=false; rev=1, seq=1 is verified & cached.
+        let hint_1a = ManifestShadowHint {
+            issuer: "ctrl-a".into(),
+            network_key: "sales.ms.net".into(),
+            network_instance_id: inst.to_vec(),
+            revision: 1,
+            issuance_seq: 1,
+            authority_enabled: false,
+            ..Default::default()
+        };
+        let obs_1a = LegacyObservation {
+            self_device_id: "self-1".into(),
+            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
+            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
+            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
+            dns_profile: None,
+            check_network_fields: true,
+            peers: Vec::new(),
+            hint: Some(hint_1a),
+        };
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: obs_1a },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &on_verified,
+            load,
+            now,
+        );
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived { wire: rev1_wire },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &on_verified,
+            load,
+            now,
+        );
+        assert!(applied_peers.read().is_empty(), "shadow mode must not apply authoritative peers");
+
+        // Phase 1B: switch to authority mode WITHOUT restarting client and WITHOUT
+        // bumping manifest version (still rev=1, seq=1).
+        authority.write().activate_for_instance("ctrl-a", &inst).unwrap();
+        let hint_1b = ManifestShadowHint {
+            issuer: "ctrl-a".into(),
+            network_key: "sales.ms.net".into(),
+            network_instance_id: inst.to_vec(),
+            revision: 1,
+            issuance_seq: 1,
+            authority_enabled: true,
+            ..Default::default()
+        };
+        let obs_1b = LegacyObservation {
+            self_device_id: "self-1".into(),
+            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
+            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
+            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
+            dns_profile: None,
+            check_network_fields: true,
+            peers: Vec::new(),
+            hint: Some(hint_1b),
+        };
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: obs_1b },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &on_verified,
+            load,
+            now,
+        );
+        assert_eq!(
+            *applied_peers.read(),
+            vec!["node-a".to_string()],
+            "same-version 1A->1B switch must apply already-verified cached manifest"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revocation_floor_persist_failure_restart_with_real_signed_cache_blocks_old_envelope() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let root = std::env::temp_dir().join(format!(
+            "sdl-shadow-restart-rev-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let key = SigningKey::from_bytes(&[0x72; 32]);
+        let mut trusted = BTreeMap::new();
+        trusted.insert("k1".to_string(), key.verifying_key());
+        let inst = [0x55u8; 16];
+        let now_ms = 1_750_000_000_000i64;
+        let pin_path = root.join("manifest-authority-state.json");
+        let cfg = PilotEnvConfig {
+            issuer: "ctrl-a".into(),
+            trusted_keys: trusted,
+            cache_dir: Some(root.clone()),
+            fixed_cache_file: None,
+            pinned_network_key: Some("sales.ms.net".into()),
+            pinned_instance_id: Some(inst),
+        };
+        let load = || Ok(cfg.clone());
+        let now = || Some(now_ms);
+        let make_wire = |rev: u64, seq: u64, members: Vec<crate::proto::message::ManifestMember>| {
+            let net_cfg = ManifestNetworkConfig {
+                virtual_gateway: u32::from(Ipv4Addr::new(10, 26, 0, 1)),
+                virtual_netmask: u32::from(Ipv4Addr::new(255, 255, 255, 0)),
+                members,
+                ..Default::default()
+            };
+            let manifest = NetworkManifest {
+                schema_version: 1,
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                issued_at_unix_ms: now_ms - 1_000,
+                expires_at_unix_ms: now_ms + 60_000,
+                config_payload: net_cfg.write_to_bytes().unwrap(),
+                ..Default::default()
+            };
+            let payload = manifest.write_to_bytes().unwrap();
+            let mut msg = Vec::with_capacity(DOMAIN.len() + payload.len());
+            msg.extend_from_slice(DOMAIN);
+            msg.extend_from_slice(&payload);
+            let env = SignedNetworkManifest {
+                alg: "ed25519-manifest-v1".into(),
+                key_id: "k1".into(),
+                payload,
+                signature: key.sign(&msg).to_bytes().to_vec(),
+                ..Default::default()
+            };
+            env.write_to_bytes().unwrap()
+        };
+        let member = |id: &str, name: &str, ip: Ipv4Addr, b: u8| {
+            crate::proto::message::ManifestMember {
+                device_id: id.into(),
+                name: name.into(),
+                virtual_ip: u32::from(ip),
+                device_pub_key: vec![b; 32],
+                authorized_until_unix_ms: now_ms + 60_000,
+                ..Default::default()
+            }
+        };
+        let self_m = member("self-1", "node-self", Ipv4Addr::new(10, 26, 0, 2), 0x11);
+        let peer_a = member("peer-a", "node-a", Ipv4Addr::new(10, 26, 0, 3), 0x22);
+        let rev1_wire = make_wire(1, 1, vec![self_m, peer_a.clone()]);
+        let rev3_revoke_wire = make_wire(3, 4, vec![peer_a]);
+
+        let make_obs = |rev: u64, seq: u64| LegacyObservation {
+            self_device_id: "self-1".into(),
+            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
+            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
+            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
+            dns_profile: None,
+            check_network_fields: true,
+            peers: Vec::new(),
+            hint: Some(ManifestShadowHint {
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                authority_enabled: true,
+                ..Default::default()
+            }),
+        };
+
+        // --- Run 1: apply rev=1, seq=1 (persisted to both shadow cache and pin file) ---
+        let diag1 = Arc::new(RwLock::new(ManifestShadowDiagnostics {
+            enabled: true,
+            ..Default::default()
+        }));
+        let auth1 = Arc::new(RwLock::new(
+            crate::control::manifest_authority::ManifestAuthorityState::load_from_path(
+                pin_path.clone(),
+            ),
+        ));
+        auth1.write().activate_for_instance("ctrl-a", &inst).unwrap();
+        let auth1_cb = auth1.clone();
+        let cb1: Arc<RwLock<Option<VerifiedManifestCallback>>> =
+            Arc::new(RwLock::new(Some(Arc::new(move |staged| {
+                match auth1_cb
+                    .write()
+                    .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms)
+                {
+                    crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig { .. }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::PureRenewal { .. }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::RetrySystemConfigSync { .. } => {
+                        VerifiedManifestApplyOutcome::Applied
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::SelfRevoked {
+                        floor_persisted,
+                        ..
+                    } => VerifiedManifestApplyOutcome::BlockedByRevocation { floor_persisted },
+                    crate::control::manifest_authority::AuthorityApplyPlan::PersistFailed { .. }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
+                        VerifiedManifestApplyOutcome::RetryableFailure
+                    }
+                }
+            }))));
+        let mut state1 = WorkerState::new();
+        dispatch_shadow_command(
+            ShadowCommand::SessionCapabilities { negotiated: true },
+            &mut state1,
+            "https://ctrl:443",
+            "u1",
+            &diag1,
+            &cb1,
+            load,
+            now,
+        );
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            &mut state1,
+            "https://ctrl:443",
+            "u1",
+            &diag1,
+            &cb1,
+            load,
+            now,
+        );
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived {
+                wire: rev1_wire.clone(),
+            },
+            &mut state1,
+            "https://ctrl:443",
+            "u1",
+            &diag1,
+            &cb1,
+            load,
+            now,
+        );
+        assert!(!auth1.read().is_self_revoked());
+        let old_pin_bytes = std::fs::read(&pin_path).unwrap();
+
+        // Simulate authority pin write failure while signed shadow cache persists rev=3, seq=4.
+        std::fs::remove_file(&pin_path).unwrap();
+        std::fs::create_dir_all(&pin_path).unwrap();
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived {
+                wire: rev3_revoke_wire,
+            },
+            &mut state1,
+            "https://ctrl:443",
+            "u1",
+            &diag1,
+            &cb1,
+            load,
+            now,
+        );
+        assert!(auth1.read().is_self_revoked());
+
+        // --- Run 2 (simulated restart): old pin (rev=1, seq=1) on disk,
+        //     signed shadow cache holds rev=3, seq=4. Send OLD hint + OLD envelope. ---
+        std::fs::remove_dir_all(&pin_path).unwrap();
+        std::fs::write(&pin_path, old_pin_bytes).unwrap();
+        let diag2 = Arc::new(RwLock::new(ManifestShadowDiagnostics {
+            enabled: true,
+            ..Default::default()
+        }));
+        let auth2 = Arc::new(RwLock::new(
+            crate::control::manifest_authority::ManifestAuthorityState::load_from_path(pin_path),
+        ));
+        let auth2_cb = auth2.clone();
+        let cb2: Arc<RwLock<Option<VerifiedManifestCallback>>> =
+            Arc::new(RwLock::new(Some(Arc::new(move |staged| {
+                match auth2_cb
+                    .write()
+                    .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms)
+                {
+                    crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig { .. }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::PureRenewal { .. }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::RetrySystemConfigSync { .. } => {
+                        VerifiedManifestApplyOutcome::Applied
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::SelfRevoked {
+                        floor_persisted,
+                        ..
+                    } => VerifiedManifestApplyOutcome::BlockedByRevocation { floor_persisted },
+                    crate::control::manifest_authority::AuthorityApplyPlan::PersistFailed { .. }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
+                        VerifiedManifestApplyOutcome::RetryableFailure
+                    }
+                }
+            }))));
+        let mut state2 = WorkerState::new();
+        dispatch_shadow_command(
+            ShadowCommand::SessionCapabilities { negotiated: true },
+            &mut state2,
+            "https://ctrl:443",
+            "u1",
+            &diag2,
+            &cb2,
+            load,
+            now,
+        );
+        // Old hint (rev=1, seq=1) arrives first -> worker loads & verifies rev=3, seq=4
+        // from signed cache and invokes callback automatically.
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            &mut state2,
+            "https://ctrl:443",
+            "u1",
+            &diag2,
+            &cb2,
+            load,
+            now,
+        );
+        assert!(
+            auth2.read().is_self_revoked(),
+            "worker must restore rev=3 self-revocation from signed cache before accepting old hint"
+        );
+        // Old valid signed rev=1, seq=1 envelope arrives -> must NOT restore access.
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived { wire: rev1_wire },
+            &mut state2,
+            "https://ctrl:443",
+            "u1",
+            &diag2,
+            &cb2,
+            load,
+            now,
+        );
+        assert!(auth2.read().is_self_revoked());
+        assert_eq!(
+            auth2
+                .write()
+                .overlay_device_list_dynamic(&[], "self-1", now_ms),
+            Some(HashMap::new())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn floor_persist_failure_recovers_on_same_version_retry_after_disk_heals() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let root = std::env::temp_dir().join(format!(
+            "sdl-shadow-retry-heal-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let key = SigningKey::from_bytes(&[0x83; 32]);
+        let mut trusted = BTreeMap::new();
+        trusted.insert("k1".to_string(), key.verifying_key());
+        let inst = [0x66u8; 16];
+        let now_ms = 1_750_000_000_000i64;
+        let pin_path = root.join("manifest-authority-state.json");
+        let cfg = PilotEnvConfig {
+            issuer: "ctrl-a".into(),
+            trusted_keys: trusted,
+            cache_dir: Some(root.clone()),
+            fixed_cache_file: None,
+            pinned_network_key: Some("sales.ms.net".into()),
+            pinned_instance_id: Some(inst),
+        };
+        let load = || Ok(cfg.clone());
+        let now = || Some(now_ms);
+        let make_wire = |rev: u64, seq: u64, members: Vec<crate::proto::message::ManifestMember>| {
+            let net_cfg = ManifestNetworkConfig {
+                virtual_gateway: u32::from(Ipv4Addr::new(10, 26, 0, 1)),
+                virtual_netmask: u32::from(Ipv4Addr::new(255, 255, 255, 0)),
+                members,
+                ..Default::default()
+            };
+            let manifest = NetworkManifest {
+                schema_version: 1,
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                issued_at_unix_ms: now_ms - 1_000,
+                expires_at_unix_ms: now_ms + 60_000,
+                config_payload: net_cfg.write_to_bytes().unwrap(),
+                ..Default::default()
+            };
+            let payload = manifest.write_to_bytes().unwrap();
+            let mut msg = Vec::with_capacity(DOMAIN.len() + payload.len());
+            msg.extend_from_slice(DOMAIN);
+            msg.extend_from_slice(&payload);
+            let env = SignedNetworkManifest {
+                alg: "ed25519-manifest-v1".into(),
+                key_id: "k1".into(),
+                payload,
+                signature: key.sign(&msg).to_bytes().to_vec(),
+                ..Default::default()
+            };
+            env.write_to_bytes().unwrap()
+        };
+        let member = |id: &str, name: &str, ip: Ipv4Addr, b: u8| {
+            crate::proto::message::ManifestMember {
+                device_id: id.into(),
+                name: name.into(),
+                virtual_ip: u32::from(ip),
+                device_pub_key: vec![b; 32],
+                authorized_until_unix_ms: now_ms + 60_000,
+                ..Default::default()
+            }
+        };
+        let self_m = member("self-1", "node-self", Ipv4Addr::new(10, 26, 0, 2), 0x11);
+        let peer_a = member("peer-a", "node-a", Ipv4Addr::new(10, 26, 0, 3), 0x22);
+        let peer_b = member("peer-b", "node-b", Ipv4Addr::new(10, 26, 0, 4), 0x33);
+        let rev1_wire = make_wire(1, 1, vec![self_m.clone(), peer_a]);
+        let rev2_wire = make_wire(2, 2, vec![self_m, peer_b.clone()]);
+        let rev3_revoke_wire = make_wire(3, 3, vec![peer_b]);
+
+        let make_obs = |rev: u64, seq: u64| LegacyObservation {
+            self_device_id: "self-1".into(),
+            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
+            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
+            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
+            dns_profile: None,
+            check_network_fields: true,
+            peers: Vec::new(),
+            hint: Some(ManifestShadowHint {
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                authority_enabled: true,
+                ..Default::default()
+            }),
+        };
+
+        let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
+            enabled: true,
+            ..Default::default()
+        }));
+        let auth = Arc::new(RwLock::new(
+            crate::control::manifest_authority::ManifestAuthorityState::load_from_path(
+                pin_path.clone(),
+            ),
+        ));
+        auth.write().activate_for_instance("ctrl-a", &inst).unwrap();
+        let active_peers = Arc::new(RwLock::new(Vec::<String>::new()));
+        let auth_cb = auth.clone();
+        let peers_cb = active_peers.clone();
+        let cb: Arc<RwLock<Option<VerifiedManifestCallback>>> =
+            Arc::new(RwLock::new(Some(Arc::new(move |staged| {
+                match auth_cb
+                    .write()
+                    .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms)
+                {
+                    crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig {
+                        peers,
+                        ..
+                    } => {
+                        *peers_cb.write() = peers.values().map(|p| p.name().to_string()).collect();
+                        VerifiedManifestApplyOutcome::Applied
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::PureRenewal { .. }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::RetrySystemConfigSync { .. } => {
+                        VerifiedManifestApplyOutcome::Applied
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::PersistFailed {
+                        pruned_peers,
+                        ..
+                    } => {
+                        if let Some(peers) = pruned_peers {
+                            *peers_cb.write() =
+                                peers.values().map(|p| p.name().to_string()).collect();
+                        }
+                        VerifiedManifestApplyOutcome::RetryableFailure
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::SelfRevoked {
+                        floor_persisted,
+                        ..
+                    } => {
+                        peers_cb.write().clear();
+                        VerifiedManifestApplyOutcome::BlockedByRevocation { floor_persisted }
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
+                        VerifiedManifestApplyOutcome::RetryableFailure
+                    }
+                }
+            }))));
+
+        let mut state = WorkerState::new();
+        dispatch_shadow_command(
+            ShadowCommand::SessionCapabilities { negotiated: true },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        // 1. Apply rev=1, seq=1 cleanly -> peer-a active, authority_applied_ver = (1, 1).
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived { wire: rev1_wire },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert_eq!(*active_peers.read(), vec!["node-a".to_string()]);
+        assert_eq!(state.authority_applied_ver, Some((1, 1)));
+
+        // 2. Break pin persistence -> rev=2, seq=2 arrives (revokes peer-a, adds peer-b).
+        //    peer-a is pruned immediately, peer-b is NOT granted, and authority_applied_ver
+        //    stays at (1, 1) because callback returned RetryableFailure.
+        std::fs::remove_file(&pin_path).unwrap();
+        std::fs::create_dir_all(&pin_path).unwrap();
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived { wire: rev2_wire },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert!(active_peers.read().is_empty(), "peer-a must be pruned and peer-b held back");
+        assert_eq!(
+            state.authority_applied_ver,
+            Some((1, 1)),
+            "retryable persist failure must NOT advance authority_applied_ver"
+        );
+
+        // 3. Disk heals -> same-version hint (rev=2, seq=2) retries callback and succeeds!
+        std::fs::remove_dir_all(&pin_path).unwrap();
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(2, 2) },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert_eq!(
+            *active_peers.read(),
+            vec!["node-b".to_string()],
+            "same-version retry after disk heals must apply rev=2, seq=2"
+        );
+        assert_eq!(state.authority_applied_ver, Some((2, 2)));
+
+        // 4. Break pin persistence again -> rev=3, seq=3 self-revocation blocks immediately
+        //    with floor_persisted=false; once disk heals, same-version hint persists floor (3, 3).
+        std::fs::remove_file(&pin_path).unwrap();
+        std::fs::create_dir_all(&pin_path).unwrap();
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived {
+                wire: rev3_revoke_wire,
+            },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert!(auth.read().is_self_revoked());
+        assert_eq!(state.authority_applied_ver, Some((2, 2)));
+
+        std::fs::remove_dir_all(&pin_path).unwrap();
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(3, 3) },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert!(auth.read().is_self_revoked());
+        assert_eq!(state.authority_applied_ver, Some((3, 3)));
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pin_path).unwrap()).unwrap();
+        assert_eq!(persisted["revision_floor"], 3);
+        assert_eq!(persisted["issuance_seq_floor"], 3);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_config_sync_failure_retries_on_same_version_without_reviving_revoked_peers() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!(
+            "sdl-shadow-syscfg-retry-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let key = SigningKey::from_bytes(&[0x94; 32]);
+        let mut trusted = BTreeMap::new();
+        trusted.insert("k1".to_string(), key.verifying_key());
+        let inst = [0x77u8; 16];
+        let now_ms = 1_750_000_000_000i64;
+        let pin_path = root.join("manifest-authority-state.json");
+        let cfg = PilotEnvConfig {
+            issuer: "ctrl-a".into(),
+            trusted_keys: trusted,
+            cache_dir: Some(root.clone()),
+            fixed_cache_file: None,
+            pinned_network_key: Some("sales.ms.net".into()),
+            pinned_instance_id: Some(inst),
+        };
+        let load = || Ok(cfg.clone());
+        let now = || Some(now_ms);
+        let make_wire = |rev: u64,
+                         seq: u64,
+                         dns_ip: &str,
+                         members: Vec<crate::proto::message::ManifestMember>| {
+            let net_cfg = ManifestNetworkConfig {
+                virtual_gateway: u32::from(Ipv4Addr::new(10, 26, 0, 1)),
+                virtual_netmask: u32::from(Ipv4Addr::new(255, 255, 255, 0)),
+                dns_profile: protobuf::MessageField::some(ProtoDnsProfile {
+                    servers: vec![dns_ip.into()],
+                    match_domains: vec!["sales.ms.net".into()],
+                    peer_name_domain: "sales.ms.net".into(),
+                    ..Default::default()
+                }),
+                members,
+                ..Default::default()
+            };
+            let manifest = NetworkManifest {
+                schema_version: 1,
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                issued_at_unix_ms: now_ms - 1_000,
+                expires_at_unix_ms: now_ms + 60_000,
+                config_payload: net_cfg.write_to_bytes().unwrap(),
+                ..Default::default()
+            };
+            let payload = manifest.write_to_bytes().unwrap();
+            let mut msg = Vec::with_capacity(DOMAIN.len() + payload.len());
+            msg.extend_from_slice(DOMAIN);
+            msg.extend_from_slice(&payload);
+            let env = SignedNetworkManifest {
+                alg: "ed25519-manifest-v1".into(),
+                key_id: "k1".into(),
+                payload,
+                signature: key.sign(&msg).to_bytes().to_vec(),
+                ..Default::default()
+            };
+            env.write_to_bytes().unwrap()
+        };
+        let member = |id: &str, name: &str, ip: Ipv4Addr, b: u8| {
+            crate::proto::message::ManifestMember {
+                device_id: id.into(),
+                name: name.into(),
+                virtual_ip: u32::from(ip),
+                device_pub_key: vec![b; 32],
+                authorized_until_unix_ms: now_ms + 60_000,
+                ..Default::default()
+            }
+        };
+        let self_m = member("self-1", "node-self", Ipv4Addr::new(10, 26, 0, 2), 0x11);
+        let peer_a = member("peer-a", "node-a", Ipv4Addr::new(10, 26, 0, 3), 0x22);
+        let rev1_wire = make_wire(1, 1, "10.26.0.53", vec![self_m.clone(), peer_a]);
+        // rev=2 revokes peer-a AND updates DNS server to 10.26.0.54.
+        let rev2_wire = make_wire(2, 2, "10.26.0.54", vec![self_m]);
+
+        let make_obs = |rev: u64, seq: u64| LegacyObservation {
+            self_device_id: "self-1".into(),
+            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
+            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
+            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
+            dns_profile: None,
+            check_network_fields: true,
+            peers: Vec::new(),
+            hint: Some(ManifestShadowHint {
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                authority_enabled: true,
+                ..Default::default()
+            }),
+        };
+
+        let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
+            enabled: true,
+            ..Default::default()
+        }));
+        let auth = Arc::new(RwLock::new(
+            crate::control::manifest_authority::ManifestAuthorityState::load_from_path(
+                pin_path.clone(),
+            ),
+        ));
+        auth.write().activate_for_instance("ctrl-a", &inst).unwrap();
+        let active_peers = Arc::new(RwLock::new(Vec::<String>::new()));
+        let in_mem_dns = Arc::new(RwLock::new(String::new()));
+        let synced_dns = Arc::new(RwLock::new(String::new()));
+        let fail_syscfg = Arc::new(AtomicBool::new(false));
+        let syscfg_attempts = Arc::new(AtomicUsize::new(0));
+
+        let auth_cb = auth.clone();
+        let peers_cb = active_peers.clone();
+        let in_mem_dns_cb = in_mem_dns.clone();
+        let synced_dns_cb = synced_dns.clone();
+        let fail_cb = fail_syscfg.clone();
+        let attempts_cb = syscfg_attempts.clone();
+        let cb: Arc<RwLock<Option<VerifiedManifestCallback>>> =
+            Arc::new(RwLock::new(Some(Arc::new(move |staged| {
+                let plan = auth_cb
+                    .write()
+                    .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms);
+                let run_syscfg = |dns_profile: Option<DnsProfile>, force_sync: bool| {
+                    let next_dns = dns_profile
+                        .and_then(|p| p.servers.into_iter().next())
+                        .unwrap_or_default();
+                    let changed = *in_mem_dns_cb.read() != next_dns;
+                    *in_mem_dns_cb.write() = next_dns.clone();
+                    if changed || force_sync {
+                        attempts_cb.fetch_add(1, Ordering::SeqCst);
+                        if fail_cb.load(Ordering::SeqCst) {
+                            auth_cb
+                                .write()
+                                .mark_system_config_sync_result(Err("tun/dns sync failed".into()));
+                            return VerifiedManifestApplyOutcome::RetryableFailure;
+                        }
+                        *synced_dns_cb.write() = next_dns;
+                    }
+                    auth_cb.write().mark_system_config_sync_result(Ok(()));
+                    VerifiedManifestApplyOutcome::Applied
+                };
+                match plan {
+                    crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig {
+                        peers,
+                        dns_profile,
+                        force_system_config_sync,
+                        ..
+                    } => {
+                        *peers_cb.write() = peers.values().map(|p| p.name().to_string()).collect();
+                        run_syscfg(dns_profile, force_system_config_sync)
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::RetrySystemConfigSync {
+                        dns_profile,
+                        ..
+                    } => run_syscfg(dns_profile, true),
+                    crate::control::manifest_authority::AuthorityApplyPlan::PureRenewal { .. } => {
+                        VerifiedManifestApplyOutcome::Applied
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::SelfRevoked {
+                        floor_persisted,
+                        ..
+                    } => VerifiedManifestApplyOutcome::BlockedByRevocation { floor_persisted },
+                    crate::control::manifest_authority::AuthorityApplyPlan::PersistFailed {
+                        ..
+                    }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
+                        VerifiedManifestApplyOutcome::RetryableFailure
+                    }
+                }
+            }))));
+
+        let mut state = WorkerState::new();
+        dispatch_shadow_command(
+            ShadowCommand::SessionCapabilities { negotiated: true },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        // 1. Apply rev=1, seq=1 cleanly -> peer-a active, DNS=10.26.0.53 synced.
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived { wire: rev1_wire },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert_eq!(*active_peers.read(), vec!["node-a".to_string()]);
+        assert_eq!(*synced_dns.read(), "10.26.0.53");
+        assert_eq!(state.authority_applied_ver, Some((1, 1)));
+
+        // 2. Inject TUN/DNS sync failure while rev=2, seq=2 revokes peer-a and updates DNS.
+        //    Revocation and floor (2, 2) MUST commit, peer-a MUST be removed immediately,
+        //    in-memory DNS updated, while system_config_sync_pending=true and
+        //    authority_applied_ver stays at (1, 1) so same-version retry runs!
+        fail_syscfg.store(true, Ordering::SeqCst);
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived { wire: rev2_wire },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert!(active_peers.read().is_empty(), "peer-a must be removed immediately");
+        assert_eq!(*in_mem_dns.read(), "10.26.0.54");
+        assert_eq!(*synced_dns.read(), "10.26.0.53", "system DNS sync failed");
+        assert!(auth.read().is_system_config_sync_pending());
+        assert_eq!(
+            state.authority_applied_ver,
+            Some((1, 1)),
+            "failed system config sync must NOT mark version (2, 2) fully applied"
+        );
+        // Verify floor (2, 2) IS already persisted on disk despite system config failure.
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pin_path).unwrap()).unwrap();
+        assert_eq!(persisted["revision_floor"], 2);
+        assert_eq!(persisted["issuance_seq_floor"], 2);
+
+        // 3. TUN/DNS heals -> same-version hint (2, 2) triggers RetrySystemConfigSync
+        //    even though in-memory DNS already equals 10.26.0.54! Revoked peer-a stays gone.
+        fail_syscfg.store(false, Ordering::SeqCst);
+        let stale_dl_peer_a = DeviceInfo {
+            name: "node-a".into(),
+            virtual_ip: u32::from(Ipv4Addr::new(10, 26, 0, 3)),
+            device_status: 0,
+            device_id: "peer-a".into(),
+            device_pub_key: vec![0x22; 32],
+            ..Default::default()
+        };
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(2, 2) },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert_eq!(*synced_dns.read(), "10.26.0.54", "same-version retry must sync TUN/DNS");
+        assert!(!auth.read().is_system_config_sync_pending());
+        assert!(auth.read().system_config_degraded().is_none());
+        assert_eq!(state.authority_applied_ver, Some((2, 2)));
+        assert_eq!(syscfg_attempts.load(Ordering::SeqCst), 3);
+        assert!(
+            auth.write()
+                .overlay_device_list_dynamic(&[stale_dl_peer_a], "self-1", now_ms)
+                .unwrap()
+                .is_empty(),
+            "revoked peer-a must NOT be re-enabled during or after system config retry"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pure_renewal_retries_pending_system_config_sync() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = std::env::temp_dir().join(format!(
+            "sdl-shadow-renew-syscfg-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let key = SigningKey::from_bytes(&[0xa5; 32]);
+        let mut trusted = BTreeMap::new();
+        trusted.insert("k1".to_string(), key.verifying_key());
+        let inst = [0x88u8; 16];
+        let now_ms = 1_750_000_000_000i64;
+        let pin_path = root.join("manifest-authority-state.json");
+        let cfg = PilotEnvConfig {
+            issuer: "ctrl-a".into(),
+            trusted_keys: trusted,
+            cache_dir: Some(root.clone()),
+            fixed_cache_file: None,
+            pinned_network_key: Some("sales.ms.net".into()),
+            pinned_instance_id: Some(inst),
+        };
+        let load = || Ok(cfg.clone());
+        let now = || Some(now_ms);
+
+        let member = |id: &str, name: &str, ip: Ipv4Addr, b: u8| {
+            crate::proto::message::ManifestMember {
+                device_id: id.into(),
+                name: name.into(),
+                virtual_ip: u32::from(ip),
+                device_pub_key: vec![b; 32],
+                authorized_until_unix_ms: now_ms + 60_000,
+                ..Default::default()
+            }
+        };
+        let self_m = member("self-1", "node-self", Ipv4Addr::new(10, 26, 0, 2), 0x11);
+        let net_cfg_v1 = ManifestNetworkConfig {
+            virtual_gateway: u32::from(Ipv4Addr::new(10, 26, 0, 1)),
+            virtual_netmask: u32::from(Ipv4Addr::new(255, 255, 255, 0)),
+            dns_profile: protobuf::MessageField::some(ProtoDnsProfile {
+                servers: vec!["10.26.0.53".into()],
+                match_domains: vec!["sales.ms.net".into()],
+                peer_name_domain: "sales.ms.net".into(),
+                ..Default::default()
+            }),
+            members: vec![self_m],
+            ..Default::default()
+        };
+        let payload_v1 = net_cfg_v1.write_to_bytes().unwrap();
+        let make_wire = |rev: u64, seq: u64| {
+            let manifest = NetworkManifest {
+                schema_version: 1,
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                issued_at_unix_ms: now_ms - 1_000,
+                expires_at_unix_ms: now_ms + 60_000,
+                config_payload: payload_v1.clone(),
+                ..Default::default()
+            };
+            let payload = manifest.write_to_bytes().unwrap();
+            let mut msg = Vec::with_capacity(DOMAIN.len() + payload.len());
+            msg.extend_from_slice(DOMAIN);
+            msg.extend_from_slice(&payload);
+            SignedNetworkManifest {
+                alg: "ed25519-manifest-v1".into(),
+                key_id: "k1".into(),
+                payload,
+                signature: key.sign(&msg).to_bytes().to_vec(),
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap()
+        };
+        let rev1_seq1_wire = make_wire(1, 1);
+        let rev1_seq2_renew_wire = make_wire(1, 2);
+        let rev1_seq3_renew_wire = make_wire(1, 3);
+
+        let make_obs = |rev: u64, seq: u64| LegacyObservation {
+            self_device_id: "self-1".into(),
+            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
+            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
+            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
+            dns_profile: None,
+            check_network_fields: true,
+            peers: Vec::new(),
+            hint: Some(ManifestShadowHint {
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                authority_enabled: true,
+                ..Default::default()
+            }),
+        };
+
+        let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
+            enabled: true,
+            ..Default::default()
+        }));
+        let auth = Arc::new(RwLock::new(
+            crate::control::manifest_authority::ManifestAuthorityState::load_from_path(pin_path),
+        ));
+        auth.write().activate_for_instance("ctrl-a", &inst).unwrap();
+        let in_mem_dns = Arc::new(RwLock::new(String::new()));
+        let synced_dns = Arc::new(RwLock::new(String::new()));
+        let fail_syscfg = Arc::new(AtomicBool::new(true));
+
+        let auth_cb = auth.clone();
+        let in_mem_dns_cb = in_mem_dns.clone();
+        let synced_dns_cb = synced_dns.clone();
+        let fail_cb = fail_syscfg.clone();
+        let cb: Arc<RwLock<Option<VerifiedManifestCallback>>> =
+            Arc::new(RwLock::new(Some(Arc::new(move |staged| {
+                let plan = auth_cb
+                    .write()
+                    .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms);
+                let run_syscfg = |dns_profile: Option<DnsProfile>, force_sync: bool| {
+                    let next_dns = dns_profile
+                        .and_then(|p| p.servers.into_iter().next())
+                        .unwrap_or_default();
+                    let changed = *in_mem_dns_cb.read() != next_dns;
+                    *in_mem_dns_cb.write() = next_dns.clone();
+                    if changed || force_sync {
+                        if fail_cb.load(Ordering::SeqCst) {
+                            auth_cb
+                                .write()
+                                .mark_system_config_sync_result(Err("tun/dns busy".into()));
+                            return VerifiedManifestApplyOutcome::RetryableFailure;
+                        }
+                        *synced_dns_cb.write() = next_dns;
+                    }
+                    auth_cb.write().mark_system_config_sync_result(Ok(()));
+                    VerifiedManifestApplyOutcome::Applied
+                };
+                match plan {
+                    crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig {
+                        dns_profile,
+                        force_system_config_sync,
+                        ..
+                    } => run_syscfg(dns_profile, force_system_config_sync),
+                    crate::control::manifest_authority::AuthorityApplyPlan::RetrySystemConfigSync {
+                        dns_profile,
+                        ..
+                    } => run_syscfg(dns_profile, true),
+                    crate::control::manifest_authority::AuthorityApplyPlan::PureRenewal { .. } => {
+                        VerifiedManifestApplyOutcome::Applied
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::SelfRevoked {
+                        floor_persisted,
+                        ..
+                    } => VerifiedManifestApplyOutcome::BlockedByRevocation { floor_persisted },
+                    crate::control::manifest_authority::AuthorityApplyPlan::PersistFailed {
+                        ..
+                    }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
+                        VerifiedManifestApplyOutcome::RetryableFailure
+                    }
+                }
+            }))));
+
+        let mut state = WorkerState::new();
+        dispatch_shadow_command(
+            ShadowCommand::SessionCapabilities { negotiated: true },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+
+        // 1. Initial rev=1, seq=1 arrives while TUN/DNS sync fails.
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived {
+                wire: rev1_seq1_wire,
+            },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert!(auth.read().is_system_config_sync_pending());
+        assert!(auth.read().system_config_degraded().is_some());
+        assert_eq!(state.authority_applied_ver, None);
+
+        // 2. Pure renewal (rev=1, seq=2) arrives while TUN/DNS STILL fails:
+        //    renewal is accepted (floor advances to seq=2), but system config error
+        //    must NOT be cleared and authority_applied_ver must NOT mark (1, 2) done!
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived {
+                wire: rev1_seq2_renew_wire,
+            },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert!(auth.read().is_system_config_sync_pending());
+        assert!(auth.read().system_config_degraded().is_some());
+        assert_eq!(synced_dns.read().as_str(), "");
+        assert_eq!(state.authority_applied_ver, None);
+
+        // 3. TUN/DNS heals -> pure renewal (rev=1, seq=3) retries and completes sync!
+        fail_syscfg.store(false, Ordering::SeqCst);
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived {
+                wire: rev1_seq3_renew_wire,
+            },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert_eq!(synced_dns.read().as_str(), "10.26.0.53");
+        assert!(!auth.read().is_system_config_sync_pending());
+        assert!(auth.read().system_config_degraded().is_none());
+        assert_eq!(state.authority_applied_ver, Some((1, 3)));
 
         let _ = std::fs::remove_dir_all(&root);
     }
