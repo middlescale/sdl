@@ -167,6 +167,14 @@ impl GatewaySession {
                     "probe_unreachable".to_string(),
                     now_ms,
                 );
+                if self.is_udp() {
+                    // When a UDP Gateway restarts or evicts a session (e.g. during
+                    // clock-untrusted), subsequent DATA packets cannot re-bootstrap it.
+                    // Request a UDP rebuild so the client re-bootstraps and re-hellos.
+                    state.authenticated = false;
+                    state.udp_rebuild_requested = true;
+                    return Ok(None);
+                }
             }
         }
         state.last_probe_sent_unix_ms = now_ms;
@@ -332,5 +340,60 @@ mod tests {
 
         session.record_send_success();
         assert!(session.state.lock().last_gateway_error.is_none());
+    }
+
+    #[test]
+    fn udp_probe_unreachable_requests_udp_rebuild_and_clears_authenticated() {
+        let endpoint = "127.0.0.1:29901".parse().unwrap();
+        let mut grant = crate::proto::message::GatewayAccessGrant::new();
+        grant.session_id = 77;
+        let mut ch = crate::proto::message::GatewayChannel::new();
+        ch.udp_public_key = vec![0x11u8; 32];
+        ch.udp_key_id = "gw-1:udp-static".into();
+        let session = GatewaySession::new_udp(
+            endpoint,
+            &grant,
+            &ch,
+            DebugWatch::default(),
+            DataPlaneStats::new(true),
+        )
+        .unwrap();
+        let now_ms = now_time() as i64;
+        {
+            let mut state = session.state.lock();
+            state.authenticated = true;
+            state.ticket = vec![1];
+            state.ticket_expire_unix_ms = i64::MAX;
+            state.lease_expire_unix_ms = i64::MAX;
+            state.grace_expire_unix_ms = i64::MAX;
+            state.last_probe_sent_unix_ms = now_ms - GATEWAY_PROBE_INTERVAL_MS - 1000;
+            state.last_probe_reply_unix_ms = 0;
+            state.consecutive_probe_failures = GATEWAY_PROBE_UNREACHABLE_AFTER - 1;
+        }
+        let device = CurrentDeviceInfo::new(
+            Ipv4Addr::new(10, 26, 0, 2),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(10, 26, 0, 1),
+        );
+        assert!(session
+            .maybe_build_gateway_probe(&device, GATEWAY_PROBE_INTERVAL_MS)
+            .unwrap()
+            .is_none());
+        let state = session.state.lock();
+        assert!(!state.authenticated);
+        assert!(state.udp_rebuild_requested);
+        assert_eq!(
+            state.last_gateway_error_kind,
+            Some(GatewayErrorKind::ProbeUnreachable)
+        );
+        drop(state);
+
+        // Recreating the UDP session must reset stale probe counters so the
+        // newly authenticated session is not immediately torn down again.
+        let replacement = session.recreate_udp().unwrap();
+        let rep_state = replacement.state.lock();
+        assert_eq!(rep_state.consecutive_probe_failures, 0);
+        assert_eq!(rep_state.last_probe_sent_unix_ms, 0);
+        assert_eq!(rep_state.last_probe_reply_unix_ms, 0);
     }
 }

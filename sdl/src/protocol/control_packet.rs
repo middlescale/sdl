@@ -27,6 +27,12 @@ pub enum Protocol {
     ///获取对端看到的地址
     AddrRequest,
     AddrResponse,
+    /// Phase 2 SIGMA-I 受限对端认证握手与 §6.3 单向快照补齐分片
+    PeerHandshakeInit,
+    PeerHandshakeResp,
+    PeerHandshakeConfirm,
+    PeerManifestChunk,
+    PeerHandshakeAck,
     Unknown(u8),
 }
 
@@ -39,6 +45,11 @@ impl From<u8> for Protocol {
             4 => Protocol::PunchResponse,
             5 => Protocol::AddrRequest,
             6 => Protocol::AddrResponse,
+            7 => Protocol::PeerHandshakeInit,
+            8 => Protocol::PeerHandshakeResp,
+            9 => Protocol::PeerHandshakeConfirm,
+            10 => Protocol::PeerManifestChunk,
+            11 => Protocol::PeerHandshakeAck,
             val => Protocol::Unknown(val),
         }
     }
@@ -53,6 +64,11 @@ impl Into<u8> for Protocol {
             Protocol::PunchResponse => 4,
             Protocol::AddrRequest => 5,
             Protocol::AddrResponse => 6,
+            Protocol::PeerHandshakeInit => 7,
+            Protocol::PeerHandshakeResp => 8,
+            Protocol::PeerHandshakeConfirm => 9,
+            Protocol::PeerManifestChunk => 10,
+            Protocol::PeerHandshakeAck => 11,
             Protocol::Unknown(val) => val,
         }
     }
@@ -76,7 +92,12 @@ impl<B: AsRef<[u8]>> ControlPacket<B> {
             Protocol::PunchResponse => Ok(ControlPacket::PunchResponse),
             Protocol::AddrRequest => Ok(ControlPacket::AddrRequest),
             Protocol::AddrResponse => Ok(ControlPacket::AddrResponse(AddrPacket::new(buffer)?)),
-            Protocol::Unknown(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported")),
+            Protocol::PeerHandshakeInit
+            | Protocol::PeerHandshakeResp
+            | Protocol::PeerHandshakeConfirm
+            | Protocol::PeerManifestChunk
+            | Protocol::PeerHandshakeAck
+            | Protocol::Unknown(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported")),
         }
     }
 }

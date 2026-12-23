@@ -244,6 +244,14 @@ impl Sdl {
                     manifest_authority: Arc::new(RwLock::new(
                         crate::control::manifest_authority::ManifestAuthorityState::load_from_env(),
                     )),
+                    trusted_time: Arc::new(
+                        crate::control::trusted_time::TrustedTimeState::load_from_env(),
+                    ),
+                    peer_handshake: Arc::new(
+                        crate::data_plane::peer_handshake::PeerHandshakeManager::new(
+                            device_signing_key.clone(),
+                        ),
+                    ),
                     data_plane_stats: data_plane_stats.clone(),
                     debug_watch: debug_watch.clone(),
                     tun,
@@ -277,6 +285,31 @@ impl Sdl {
                 let mut extend = [0u8; crate::protocol::BUFFER_SIZE];
                 handler.handle(&mut packet, &mut extend, endpoint, PacketIngress::Gateway);
             })?;
+        }
+        handler.start_offline_cold_start_if_pinned(stop_manager.clone());
+        {
+            let runtime = runtime.clone();
+            let stop = stop_manager.clone();
+            if let Err(err) = std::thread::Builder::new()
+                .name("peerHandshakeRetrans".into())
+                .spawn(move || {
+                    while !stop.is_stopping() {
+                        std::thread::sleep(Duration::from_millis(150));
+                        if stop.is_stopping() {
+                            break;
+                        }
+                        for pkt in runtime
+                            .state
+                            .peer_handshake
+                            .poll_retransmits(std::time::Instant::now())
+                        {
+                            runtime.send_outbound_handshake_packet(pkt);
+                        }
+                    }
+                })
+            {
+                log::warn!("failed to start peer handshake retransmit worker: {err}");
+            }
         }
 
         //初始化网络数据通道

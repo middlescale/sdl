@@ -457,6 +457,9 @@ async fn connect(
     server_name: &str,
     request_uri: &str,
 ) -> anyhow::Result<Http3ClientConnection> {
+    if addr.ip().is_unspecified() || addr.port() == 0 {
+        anyhow::bail!("control server address unresolved ({addr})");
+    }
     let mut roots = RootCertStore::empty();
     let certs = rustls_native_certs::load_native_certs();
     for cert in certs.certs {

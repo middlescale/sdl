@@ -421,6 +421,8 @@ pub(crate) struct SdlNodeState {
     pub(crate) pending_rename_requests: Arc<PendingRequestTable<PendingRenameRequest>>,
     pub(crate) current_device: Arc<AtomicCell<CurrentDeviceInfo>>,
     pub(crate) manifest_authority: Arc<RwLock<crate::control::manifest_authority::ManifestAuthorityState>>,
+    pub(crate) trusted_time: Arc<crate::control::trusted_time::TrustedTimeState>,
+    pub(crate) peer_handshake: Arc<crate::data_plane::peer_handshake::PeerHandshakeManager>,
     pub(crate) data_plane_stats: DataPlaneStats,
     pub(crate) debug_watch: DebugWatch,
     pub(crate) tun: TunSubsystem,
@@ -453,6 +455,81 @@ impl SdlRuntime {
 
     pub(crate) fn control_session(&self) -> &ControlSession {
         &self.control_session
+    }
+
+    pub(crate) fn initiate_peer_handshake(&self, target_vip: Ipv4Addr, force: bool) {
+        if self.state.trusted_time.is_clock_untrusted() {
+            return;
+        }
+        let current = self.state.current_device.load();
+        if current.virtual_ip == Ipv4Addr::UNSPECIFIED || target_vip == current.virtual_ip {
+            return;
+        }
+        let ctx = {
+            self.state
+                .manifest_authority
+                .read()
+                .handshake_context(&self.config.device_id, current.virtual_ip)
+        };
+        let Some(ctx) = ctx else {
+            return;
+        };
+        if let Some(pkt) = self
+            .state
+            .peer_handshake
+            .initiate(&ctx, target_vip, force, std::time::Instant::now())
+        {
+            self.send_outbound_handshake_packet(pkt);
+        }
+    }
+
+    pub(crate) fn send_outbound_handshake_packet(
+        &self,
+        pkt: crate::data_plane::peer_handshake::OutboundHandshakePacket,
+    ) {
+        use crate::data_plane::peer_handshake::OutboundHandshakePacket;
+        use crate::protocol::{control_packet, NetPacket, Protocol, HEAD_LEN, MAX_TTL};
+        let current = self.state.current_device.load();
+        if current.virtual_ip == Ipv4Addr::UNSPECIFIED {
+            return;
+        }
+        let (dst_vip, sub_proto, payload) = match pkt {
+            OutboundHandshakePacket::Init { dst_vip, payload } => {
+                (dst_vip, control_packet::Protocol::PeerHandshakeInit, payload)
+            }
+            OutboundHandshakePacket::Resp { dst_vip, payload } => {
+                (dst_vip, control_packet::Protocol::PeerHandshakeResp, payload)
+            }
+            OutboundHandshakePacket::Confirm { dst_vip, payload } => {
+                (dst_vip, control_packet::Protocol::PeerHandshakeConfirm, payload)
+            }
+            OutboundHandshakePacket::Ack { dst_vip, payload } => {
+                (dst_vip, control_packet::Protocol::PeerHandshakeAck, payload)
+            }
+            OutboundHandshakePacket::ManifestChunk { dst_vip, payload } => {
+                (dst_vip, control_packet::Protocol::PeerManifestChunk, payload)
+            }
+        };
+        let Ok(mut net_packet) = NetPacket::new(vec![0u8; HEAD_LEN + payload.len()]) else {
+            return;
+        };
+        net_packet.set_default_version();
+        net_packet.set_protocol(Protocol::Control);
+        net_packet.set_transport_protocol(sub_proto.into());
+        net_packet.set_initial_ttl(MAX_TTL);
+        net_packet.set_source(current.virtual_ip);
+        net_packet.set_destination(dst_vip);
+        if net_packet.set_payload(&payload).is_err() {
+            return;
+        }
+        if let Err(err) = self.send_to_peer(&net_packet, &dst_vip) {
+            log::debug!(
+                "send peer handshake {:?} to {} failed: {:?}",
+                sub_proto,
+                dst_vip,
+                err
+            );
+        }
     }
 
     pub(crate) fn set_gateway_selection(&self, endpoint: Option<SocketAddr>) -> anyhow::Result<()> {

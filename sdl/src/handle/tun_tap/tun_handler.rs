@@ -153,6 +153,9 @@ pub(crate) fn handle(
     device_writer: &SyncDevice,
     compressor: &Compressor,
 ) -> anyhow::Result<()> {
+    if runtime.state.trusted_time.is_clock_untrusted() {
+        return Ok(());
+    }
     let current_device = runtime.state.current_device.load();
     let exit_node_route = &runtime.state.exit_node.route;
     let peer_table = &runtime.state.peers.table;
@@ -311,7 +314,16 @@ pub(crate) fn handle(
         .read()
         .identity_for_vip(&dest_ip)
         .ok_or_else(|| anyhow::anyhow!("missing peer identity for {}", dest_ip))?;
-    let cipher = peer_crypto.current_cipher(&peer_identity)?;
+    let cipher = match peer_crypto.current_cipher(&peer_identity) {
+        Ok(cipher) => cipher,
+        Err(_) => {
+            // In Phase 2 offline cold start (before peer session cipher exists),
+            // trigger an on-demand SIGMA-I handshake over Gateway/P2P without
+            // sending unencrypted business data.
+            runtime.initiate_peer_handshake(dest_ip, false);
+            return Ok(());
+        }
+    };
     cipher.encrypt_ipv4(&mut net_packet)?;
     match runtime.send_to_peer(&net_packet, &dest_ip) {
         Ok(RouteKind::P2p) => {

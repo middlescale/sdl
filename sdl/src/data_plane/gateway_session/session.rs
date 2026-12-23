@@ -313,6 +313,10 @@ impl GatewaySession {
         state.last_rtt_ms = None;
         state.consecutive_send_failures = 0;
         state.unanswered_hello_count = 0;
+        state.consecutive_probe_failures = 0;
+        state.last_probe_sent_unix_ms = 0;
+        state.last_probe_reply_unix_ms = 0;
+        state.last_probe_rtt_ms = None;
         state.udp_rebuild_requested = false;
         Ok(Self {
             endpoint: self.endpoint,

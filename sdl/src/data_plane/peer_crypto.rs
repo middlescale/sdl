@@ -11,11 +11,52 @@ use crate::util::OnlineSessionKeyMaterial;
 
 const PEER_SESSION_CIPHER_GRACE_WINDOW: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Debug)]
+struct SessionHardDeadline {
+    wall_unix_ms: i64,
+    monotonic: Instant,
+}
+
+impl SessionHardDeadline {
+    fn from_wall_deadline(wall_unix_ms: i64, now_ms: i64, now_instant: Instant) -> Self {
+        let remaining_ms = wall_unix_ms.saturating_sub(now_ms).max(0) as u64;
+        Self {
+            wall_unix_ms,
+            monotonic: now_instant + Duration::from_millis(remaining_ms),
+        }
+    }
+
+    fn is_expired(&self, now_ms: i64, now_instant: Instant) -> bool {
+        now_ms >= self.wall_unix_ms || now_instant >= self.monotonic
+    }
+}
+
+#[derive(Clone)]
+struct PreviousPeerCipher {
+    cipher: Cipher,
+    grace_until: Instant,
+    hard_deadline: Option<SessionHardDeadline>,
+}
+
+impl PreviousPeerCipher {
+    fn is_valid(&self, now_ms: i64, now_instant: Instant) -> bool {
+        if now_instant > self.grace_until {
+            return false;
+        }
+        if let Some(deadline) = self.hard_deadline {
+            if deadline.is_expired(now_ms, now_instant) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub struct PeerCryptoManager {
     online_session_key: RwLock<Option<OnlineSessionKeyMaterial>>,
     current_ciphers: RwLock<HashMap<PeerIdentity, Cipher>>,
-    previous_ciphers: RwLock<HashMap<PeerIdentity, Cipher>>,
-    grace_until: RwLock<Option<Instant>>,
+    current_hard_deadlines: RwLock<HashMap<PeerIdentity, SessionHardDeadline>>,
+    previous_ciphers: RwLock<HashMap<PeerIdentity, PreviousPeerCipher>>,
 }
 
 impl PeerCryptoManager {
@@ -23,8 +64,8 @@ impl PeerCryptoManager {
         Self {
             online_session_key: RwLock::new(None),
             current_ciphers: RwLock::new(HashMap::with_capacity(capacity)),
+            current_hard_deadlines: RwLock::new(HashMap::with_capacity(capacity)),
             previous_ciphers: RwLock::new(HashMap::with_capacity(capacity)),
-            grace_until: RwLock::new(None),
         }
     }
 
@@ -45,8 +86,8 @@ impl PeerCryptoManager {
 
     pub fn clear_peer_session_ciphers(&self) {
         self.current_ciphers.write().clear();
+        self.current_hard_deadlines.write().clear();
         self.previous_ciphers.write().clear();
-        *self.grace_until.write() = None;
     }
 
     pub fn clear_all(&self) {
@@ -55,6 +96,23 @@ impl PeerCryptoManager {
     }
 
     pub fn current_cipher(&self, peer_identity: &PeerIdentity) -> anyhow::Result<Cipher> {
+        self.current_cipher_at(peer_identity, crate::handle::now_time() as i64, Instant::now())
+    }
+
+    pub(crate) fn current_cipher_at(
+        &self,
+        peer_identity: &PeerIdentity,
+        now_ms: i64,
+        now_instant: Instant,
+    ) -> anyhow::Result<Cipher> {
+        if let Some(deadline) = self.current_hard_deadlines.read().get(peer_identity).copied() {
+            if deadline.is_expired(now_ms, now_instant) {
+                return Err(anyhow!(
+                    "peer session cipher reached hard deadline for {}",
+                    peer_identity.fingerprint_hex()
+                ));
+            }
+        }
         self.current_ciphers
             .read()
             .get(peer_identity)
@@ -68,16 +126,29 @@ impl PeerCryptoManager {
     }
 
     pub fn previous_cipher(&self, peer_identity: &PeerIdentity) -> anyhow::Result<Cipher> {
-        self.previous_ciphers
-            .read()
-            .get(peer_identity)
-            .cloned()
-            .ok_or_else(|| {
-                anyhow!(
-                    "missing previous peer session cipher for {}",
-                    peer_identity.fingerprint_hex()
-                )
-            })
+        self.previous_cipher_at(peer_identity, crate::handle::now_time() as i64, Instant::now())
+    }
+
+    pub(crate) fn previous_cipher_at(
+        &self,
+        peer_identity: &PeerIdentity,
+        now_ms: i64,
+        now_instant: Instant,
+    ) -> anyhow::Result<Cipher> {
+        let guard = self.previous_ciphers.read();
+        let entry = guard.get(peer_identity).ok_or_else(|| {
+            anyhow!(
+                "missing previous peer session cipher for {}",
+                peer_identity.fingerprint_hex()
+            )
+        })?;
+        if !entry.is_valid(now_ms, now_instant) {
+            return Err(anyhow!(
+                "previous peer session cipher grace or hard deadline expired for {}",
+                peer_identity.fingerprint_hex()
+            ));
+        }
+        Ok(entry.cipher.clone())
     }
 
     pub fn decrypt_ipv4<B: AsRef<[u8]> + AsMut<[u8]>>(
@@ -85,17 +156,30 @@ impl PeerCryptoManager {
         peer_identity: &PeerIdentity,
         net_packet: &mut NetPacket<B>,
     ) -> anyhow::Result<()> {
-        let current_cipher = self.current_cipher(peer_identity)?;
+        self.decrypt_ipv4_at(
+            peer_identity,
+            net_packet,
+            crate::handle::now_time() as i64,
+            Instant::now(),
+        )
+    }
+
+    pub(crate) fn decrypt_ipv4_at<B: AsRef<[u8]> + AsMut<[u8]>>(
+        &self,
+        peer_identity: &PeerIdentity,
+        net_packet: &mut NetPacket<B>,
+        now_ms: i64,
+        now_instant: Instant,
+    ) -> anyhow::Result<()> {
+        let current_cipher = self.current_cipher_at(peer_identity, now_ms, now_instant)?;
         let original = net_packet.buffer().to_vec();
         if current_cipher.decrypt_ipv4(net_packet).is_ok() {
             return Ok(());
         }
-        if self.is_grace_active() {
-            if let Ok(previous_cipher) = self.previous_cipher(peer_identity) {
-                net_packet.buffer_mut().copy_from_slice(&original);
-                previous_cipher.decrypt_ipv4(net_packet)?;
-                return Ok(());
-            }
+        if let Ok(previous_cipher) = self.previous_cipher_at(peer_identity, now_ms, now_instant) {
+            net_packet.buffer_mut().copy_from_slice(&original);
+            previous_cipher.decrypt_ipv4(net_packet)?;
+            return Ok(());
         }
         net_packet.buffer_mut().copy_from_slice(&original);
         current_cipher.decrypt_ipv4(net_packet)?;
@@ -103,15 +187,77 @@ impl PeerCryptoManager {
     }
 
     pub fn rotate_peer_session_ciphers(&self, next: HashMap<PeerIdentity, Cipher>) {
+        let now_instant = Instant::now();
+        let grace_until = now_instant + PEER_SESSION_CIPHER_GRACE_WINDOW;
         let mut current = self.current_ciphers.write();
+        let mut cur_dl = self.current_hard_deadlines.write();
         let mut previous = self.previous_ciphers.write();
-        *previous = std::mem::take(&mut *current);
+        let old_current = std::mem::take(&mut *current);
+        let mut old_deadlines = std::mem::take(&mut *cur_dl);
+        previous.clear();
+        for (peer_id, cipher) in old_current {
+            let hard_deadline = old_deadlines.remove(&peer_id);
+            previous.insert(
+                peer_id,
+                PreviousPeerCipher {
+                    cipher,
+                    grace_until,
+                    hard_deadline,
+                },
+            );
+        }
         *current = next;
-        *self.grace_until.write() = Some(Instant::now() + PEER_SESSION_CIPHER_GRACE_WINDOW);
+    }
+
+    pub fn install_peer_session_cipher_with_deadline(
+        &self,
+        peer_identity: PeerIdentity,
+        cipher: Cipher,
+        hard_deadline_unix_ms: Option<i64>,
+    ) {
+        self.install_peer_session_cipher_with_deadline_at(
+            peer_identity,
+            cipher,
+            hard_deadline_unix_ms,
+            crate::handle::now_time() as i64,
+            Instant::now(),
+        );
+    }
+
+    pub(crate) fn install_peer_session_cipher_with_deadline_at(
+        &self,
+        peer_identity: PeerIdentity,
+        cipher: Cipher,
+        hard_deadline_unix_ms: Option<i64>,
+        now_ms: i64,
+        now_instant: Instant,
+    ) {
+        let mut current = self.current_ciphers.write();
+        let mut cur_dl = self.current_hard_deadlines.write();
+        let old_dl = cur_dl.remove(&peer_identity);
+        if let Some(dl_ms) = hard_deadline_unix_ms {
+            cur_dl.insert(
+                peer_identity.clone(),
+                SessionHardDeadline::from_wall_deadline(dl_ms, now_ms, now_instant),
+            );
+        }
+        if let Some(old) = current.insert(peer_identity.clone(), cipher) {
+            self.previous_ciphers.write().insert(
+                peer_identity,
+                PreviousPeerCipher {
+                    cipher: old,
+                    grace_until: now_instant + PEER_SESSION_CIPHER_GRACE_WINDOW,
+                    hard_deadline: old_dl,
+                },
+            );
+        }
     }
 
     pub fn retain_peers(&self, valid_peers: &HashSet<PeerIdentity>) {
         self.current_ciphers
+            .write()
+            .retain(|peer_identity, _| valid_peers.contains(peer_identity));
+        self.current_hard_deadlines
             .write()
             .retain(|peer_identity, _| valid_peers.contains(peer_identity));
         self.previous_ciphers
@@ -129,11 +275,14 @@ impl PeerCryptoManager {
     }
 
     pub fn is_grace_active(&self) -> bool {
-        self.grace_until
+        self.is_grace_active_at(Instant::now())
+    }
+
+    fn is_grace_active_at(&self, now_instant: Instant) -> bool {
+        self.previous_ciphers
             .read()
-            .as_ref()
-            .map(|deadline| Instant::now() <= *deadline)
-            .unwrap_or(false)
+            .values()
+            .any(|entry| now_instant <= entry.grace_until)
     }
 
     pub fn debug_counts(&self) -> (usize, usize, bool) {
@@ -286,5 +435,147 @@ mod tests {
 
         assert!(manager.current_cipher(&old_identity).is_ok());
         assert!(manager.current_cipher(&new_identity).is_err());
+    }
+
+    #[test]
+    fn hard_deadline_rejects_expired_current_and_previous_grace_ciphers() {
+        let peer = peer_identity(11);
+        let manager = PeerCryptoManager::new(2);
+        let now_ms = crate::handle::now_time() as i64;
+
+        // Install an unexpired cipher with a future hard deadline.
+        manager.install_peer_session_cipher_with_deadline(
+            peer.clone(),
+            test_cipher(1),
+            Some(now_ms + 60_000),
+        );
+        assert!(manager.current_cipher(&peer).is_ok());
+
+        // Install a cipher whose hard deadline is already in the past:
+        // current_cipher must reject it, while previous_cipher (still unexpired)
+        // remains decryptable during the grace window.
+        manager.install_peer_session_cipher_with_deadline(
+            peer.clone(),
+            test_cipher(2),
+            Some(now_ms - 1_000),
+        );
+        assert!(manager.current_cipher(&peer).is_err());
+        assert!(manager.previous_cipher(&peer).is_ok());
+
+        // Rotate again with another valid cipher so the expired cipher moves to previous:
+        // previous_cipher must now reject the expired grace entry.
+        manager.install_peer_session_cipher_with_deadline(
+            peer.clone(),
+            test_cipher(3),
+            Some(now_ms + 60_000),
+        );
+        assert!(manager.current_cipher(&peer).is_ok());
+        assert!(manager.previous_cipher(&peer).is_err());
+    }
+
+    #[test]
+    fn monotonic_hard_deadline_enforces_expiry_despite_wall_clock_rollback() {
+        let peer = peer_identity(12);
+        let manager = PeerCryptoManager::new(2);
+        let t0_wall = 1_750_000_000_000i64;
+        let t0_mono = Instant::now();
+        let original_deadline = t0_wall + 60_000; // 60s remaining when established.
+
+        let cipher = test_cipher(7);
+        manager.install_peer_session_cipher_with_deadline_at(
+            peer.clone(),
+            cipher.clone(),
+            Some(original_deadline),
+            t0_wall,
+            t0_mono,
+        );
+
+        // Before the 60s monotonic deadline: valid even if wall clock rolled back.
+        let rolled_back_wall = t0_wall - 3_600_000; // wall clock rolled back 1 hour!
+        assert!(manager
+            .current_cipher_at(&peer, rolled_back_wall, t0_mono + Duration::from_secs(30))
+            .is_ok());
+
+        // Once 60s of monotonic time has elapsed (reaching original hard deadline),
+        // BOTH encrypt lookup and decrypt MUST fail even though wall clock is still
+        // far behind original_deadline!
+        let past_original_mono = t0_mono + Duration::from_secs(60);
+        assert!(manager
+            .current_cipher_at(&peer, rolled_back_wall, past_original_mono)
+            .is_err());
+        let mut pkt = encrypted_packet(&cipher, b"stale-after-rollback");
+        assert!(manager
+            .decrypt_ipv4_at(&peer, &mut pkt, rolled_back_wall, past_original_mono)
+            .is_err());
+    }
+
+    #[test]
+    fn per_peer_previous_cipher_grace_is_isolated_across_staggered_rekeys() {
+        let peer_a = peer_identity(21);
+        let peer_b = peer_identity(22);
+        let manager = PeerCryptoManager::new(4);
+        let t0_wall = 1_750_000_000_000i64;
+        let t0_mono = Instant::now();
+        let far_deadline = t0_wall + 3_600_000;
+
+        let a1 = test_cipher(1);
+        let a2 = test_cipher(2);
+        let b1 = test_cipher(3);
+        let b2 = test_cipher(4);
+
+        // Initial sessions for both peers at t0.
+        manager.install_peer_session_cipher_with_deadline_at(
+            peer_a.clone(),
+            a1.clone(),
+            Some(far_deadline),
+            t0_wall,
+            t0_mono,
+        );
+        manager.install_peer_session_cipher_with_deadline_at(
+            peer_b.clone(),
+            b1.clone(),
+            Some(far_deadline),
+            t0_wall,
+            t0_mono,
+        );
+
+        // Peer A rekeys at t0 -> A's previous cipher a1 grace ends at t0 + 30s.
+        manager.install_peer_session_cipher_with_deadline_at(
+            peer_a.clone(),
+            a2,
+            Some(far_deadline),
+            t0_wall,
+            t0_mono,
+        );
+
+        // Peer B rekeys 20s later -> B's previous cipher b1 grace ends at t0 + 50s.
+        // This MUST NOT extend Peer A's grace deadline past t0 + 30s!
+        let t20_mono = t0_mono + Duration::from_secs(20);
+        manager.install_peer_session_cipher_with_deadline_at(
+            peer_b.clone(),
+            b2,
+            Some(far_deadline),
+            t0_wall + 20_000,
+            t20_mono,
+        );
+
+        // At t0 + 35s: A's grace has expired (35s > 30s), while B's grace is still active (15s <= 30s).
+        let t35_mono = t0_mono + Duration::from_secs(35);
+        let t35_wall = t0_wall + 35_000;
+        assert!(
+            manager.previous_cipher_at(&peer_a, t35_wall, t35_mono).is_err(),
+            "peer B rekey must not extend peer A's 30s previous-cipher grace"
+        );
+        let mut pkt_a = encrypted_packet(&a1, b"late-from-a1");
+        assert!(manager
+            .decrypt_ipv4_at(&peer_a, &mut pkt_a, t35_wall, t35_mono)
+            .is_err());
+
+        assert!(manager.previous_cipher_at(&peer_b, t35_wall, t35_mono).is_ok());
+        let mut pkt_b = encrypted_packet(&b1, b"in-flight-from-b1");
+        manager
+            .decrypt_ipv4_at(&peer_b, &mut pkt_b, t35_wall, t35_mono)
+            .unwrap();
+        assert_eq!(pkt_b.payload(), b"in-flight-from-b1");
     }
 }

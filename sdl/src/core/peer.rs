@@ -44,6 +44,12 @@ impl PeerTable {
         self.devices.get(vip)
     }
 
+    pub fn mark_peer_online(&mut self, vip: &Ipv4Addr) {
+        if let Some(peer) = self.devices.get_mut(vip) {
+            peer.status = PeerStatus::Online;
+        }
+    }
+
     pub fn values(&self) -> impl Iterator<Item = &PeerInfo> {
         self.devices.values()
     }

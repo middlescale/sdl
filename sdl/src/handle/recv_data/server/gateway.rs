@@ -127,6 +127,19 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             virtual_ip,
             self.runtime.config.device_id.clone(),
         );
+        let now_ms = crate::handle::now_time() as i64;
+        self.runtime.state.trusted_time.advance(now_ms, false);
+        self.runtime
+            .state
+            .manifest_authority
+            .read()
+            .persist_v2_gateway_grants(
+                &self.runtime.config.device_id,
+                virtual_ip,
+                &effective_grants,
+                incoming_policy_rev,
+                now_ms,
+            );
         self.runtime
             .state
             .gateway_grant_policy_rev

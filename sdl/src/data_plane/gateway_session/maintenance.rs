@@ -61,6 +61,8 @@ impl GatewaySession {
                 return Err(err.into());
             }
             self.record_send_success();
+        } else if self.take_udp_rebuild_request() {
+            return Ok(GatewayTickOutcome::RebuildUdp);
         }
         Ok(GatewayTickOutcome::Idle)
     }
@@ -275,6 +277,8 @@ impl GatewaySessions {
             return;
         }
         registry.install_session(replacement);
+        drop(registry);
+        self.wake_maintenance();
     }
 
     pub(super) fn try_begin_udp_rebuild(&self, endpoint: SocketAddr) -> bool {

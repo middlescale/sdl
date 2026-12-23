@@ -225,7 +225,7 @@ fn dns_profiles_equal(
     }
 }
 
-pub(super) fn pilot_enabled() -> bool {
+pub(crate) fn pilot_enabled() -> bool {
     std::env::var("SDL_MANIFEST_SHADOW_CLIENT").as_deref() == Ok("1")
 }
 
@@ -775,10 +775,33 @@ fn load_pilot_env_config() -> Result<PilotEnvConfig, ShadowVerifyError> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManifestEnvelopeSource {
+    /// Received directly from the authenticated online Control channel
+    /// (`ManifestShadowResponse`) or explicitly attested at the exact
+    /// `(revision, issuance_seq)` by an online Control hint.
+    OnlineControl,
+    /// Received from a peer via §6.3 catch-up over the data plane.
+    /// Must NEVER clear corrupted trusted-time state, even if Control
+    /// happens to be online concurrently.
+    PeerCatchup,
+    /// Restored from local disk cache (e.g. offline cold start or unattested
+    /// cached revision).
+    LocalCache,
+}
+
+pub(crate) type EnvelopeCompleteCallback =
+    Box<dyn FnOnce(VerifiedManifestApplyOutcome) + Send>;
+
 enum ShadowCommand {
     SessionCapabilities { negotiated: bool },
+    SeedOfflineScope { network_key: String, instance_id: [u8; 16] },
     ObserveLegacy { obs: LegacyObservation },
-    EnvelopeReceived { wire: Vec<u8> },
+    EnvelopeReceived {
+        wire: Vec<u8>,
+        source: ManifestEnvelopeSource,
+        on_complete: Option<EnvelopeCompleteCallback>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -793,14 +816,49 @@ pub(crate) enum VerifiedManifestApplyOutcome {
     RetryableFailure,
 }
 
-pub(crate) type VerifiedManifestCallback =
-    Arc<dyn Fn(&StagedShadowManifest) -> VerifiedManifestApplyOutcome + Send + Sync>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedManifestApplyResult {
+    pub outcome: VerifiedManifestApplyOutcome,
+    /// True ONLY when an `OnlineControl`-sourced manifest reconciled trusted-time
+    /// AND durably persisted `trusted-time.json` (or in-memory mode). Stays `false`
+    /// for non-Control sources, if Control disconnected before apply ran, or if
+    /// writing `trusted-time.json` failed so same-version retries remain eligible.
+    pub trusted_time_reconciled: bool,
+}
+
+impl VerifiedManifestApplyResult {
+    pub(crate) fn new(
+        outcome: VerifiedManifestApplyOutcome,
+        trusted_time_reconciled: bool,
+    ) -> Self {
+        Self {
+            outcome,
+            trusted_time_reconciled,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_outcome(outcome: VerifiedManifestApplyOutcome) -> Self {
+        Self {
+            outcome,
+            trusted_time_reconciled: false,
+        }
+    }
+}
+
+pub(crate) type VerifiedManifestCallback = Arc<
+    dyn Fn(&StagedShadowManifest, ManifestEnvelopeSource) -> VerifiedManifestApplyResult
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 pub(crate) struct ShadowCoordinator {
     tx: Option<SyncSender<ShadowCommand>>,
     diag: Arc<RwLock<ManifestShadowDiagnostics>>,
     on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>>,
+    control_origin: String,
+    account_scope: String,
 }
 
 impl ShadowCoordinator {
@@ -821,18 +879,22 @@ impl ShadowCoordinator {
                 tx: None,
                 diag,
                 on_verified,
+                control_origin,
+                account_scope,
             };
         }
         let (tx, rx) = mpsc::sync_channel::<ShadowCommand>(32);
         let worker_diag = diag.clone();
         let worker_cb = on_verified.clone();
+        let worker_origin = control_origin.clone();
+        let worker_scope = account_scope.clone();
         if let Err(err) = thread::Builder::new()
             .name("manifestShadow".into())
             .spawn(move || {
                 run_shadow_worker(
                     rx,
-                    control_origin,
-                    account_scope,
+                    worker_origin,
+                    worker_scope,
                     request_pull,
                     worker_diag,
                     worker_cb,
@@ -844,13 +906,83 @@ impl ShadowCoordinator {
                 tx: None,
                 diag,
                 on_verified,
+                control_origin,
+                account_scope,
             };
         }
         Self {
             tx: Some(tx),
             diag,
             on_verified,
+            control_origin,
+            account_scope,
         }
+    }
+
+    pub(crate) fn seed_offline_scope(&self, network_key: String, instance_id: [u8; 16]) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(ShadowCommand::SeedOfflineScope {
+                network_key,
+                instance_id,
+            });
+        }
+    }
+
+    /// Loads and re-verifies the persisted signed manifest from the partitioned
+    /// local cache for Phase 2 offline cold start (does not require Control).
+    pub(crate) fn load_persisted_for_cold_start(
+        &self,
+        issuer: &str,
+        network_key: &str,
+        instance_id: &[u8; 16],
+        now_ms: i64,
+    ) -> Result<Option<StagedShadowManifest>, ShadowVerifyError> {
+        let cfg = load_pilot_env_config()?;
+        if !issuer.is_empty() && cfg.issuer != issuer {
+            return Err(ShadowVerifyError::new(
+                ShadowVerifyErrorKind::ScopeMismatch,
+                format!("cold-start issuer mismatch: expected {}, got {}", issuer, cfg.issuer),
+            ));
+        }
+        let cache_path = if let Some(ref fixed) = cfg.fixed_cache_file {
+            fixed.clone()
+        } else if let Some(ref dir) = cfg.cache_dir {
+            shadow_cache_file_path(
+                dir,
+                &self.control_origin,
+                &self.account_scope,
+                &cfg.issuer,
+                instance_id,
+            )
+        } else {
+            return Ok(None);
+        };
+        if !cache_path.exists() {
+            return Ok(None);
+        }
+        let wire = crate::util::private_files::read_private_bytes(&cache_path, MAX_WIRE).map_err(
+            |e| ShadowVerifyError::new(ShadowVerifyErrorKind::CacheIO, e.to_string()),
+        )?;
+        let scope = ShadowScope {
+            issuer: &cfg.issuer,
+            network_key,
+            instance_id,
+            now_ms,
+        };
+        let staged = stage_shadow_manifest(&wire, &cfg.trusted_keys, &scope, None)?;
+        {
+            let mut d = self.diag.write();
+            d.issuer = staged.manifest.issuer.clone();
+            d.network_instance_id = format_uuid(&staged.manifest.network_instance_id);
+            d.revision = staged.manifest.revision;
+            d.issuance_seq = staged.manifest.issuance_seq;
+            d.verified = true;
+            d.envelope_bytes = wire.len();
+            d.reused_count += 1;
+            d.last_error_kind = None;
+            d.last_error = None;
+        }
+        Ok(Some(staged))
     }
 
     pub(crate) fn set_on_verified_manifest(&self, cb: VerifiedManifestCallback) {
@@ -869,9 +1001,31 @@ impl ShadowCoordinator {
         }
     }
 
-    pub(crate) fn receive_envelope(&self, wire: Vec<u8>) {
+    pub(crate) fn receive_envelope(
+        &self,
+        wire: Vec<u8>,
+        source: ManifestEnvelopeSource,
+        on_complete: Option<EnvelopeCompleteCallback>,
+    ) {
         if let Some(tx) = &self.tx {
-            let _ = tx.try_send(ShadowCommand::EnvelopeReceived { wire });
+            if let Err(err) = tx.try_send(ShadowCommand::EnvelopeReceived {
+                wire,
+                source,
+                on_complete,
+            }) {
+                let cmd = match err {
+                    mpsc::TrySendError::Full(cmd) | mpsc::TrySendError::Disconnected(cmd) => cmd,
+                };
+                if let ShadowCommand::EnvelopeReceived {
+                    on_complete: Some(done),
+                    ..
+                } = cmd
+                {
+                    done(VerifiedManifestApplyOutcome::RetryableFailure);
+                }
+            }
+        } else if let Some(done) = on_complete {
+            done(VerifiedManifestApplyOutcome::RetryableFailure);
         }
     }
 
@@ -913,6 +1067,8 @@ struct WorkerState {
     pinned_scope: Option<(String, [u8; 16])>, // (network_key, instance_id)
     latest_staged: Option<StagedShadowManifest>,
     authority_applied_ver: Option<(u64, u64)>,
+    authority_applied_outcome: Option<VerifiedManifestApplyOutcome>,
+    authority_trusted_time_reconciled_ver: Option<(u64, u64)>,
     pending_obs: Option<LegacyObservation>,
     reread_attempted_for: Option<(u64, u64)>,
 }
@@ -928,6 +1084,8 @@ impl WorkerState {
             pinned_scope: None,
             latest_staged: None,
             authority_applied_ver: None,
+            authority_applied_outcome: None,
+            authority_trusted_time_reconciled_ver: None,
             pending_obs: None,
             reread_attempted_for: None,
         }
@@ -1014,6 +1172,30 @@ fn run_shadow_worker(
     }
 }
 
+fn record_verified_apply_result(
+    state: &mut WorkerState,
+    ver: Option<(u64, u64)>,
+    source: ManifestEnvelopeSource,
+    result: VerifiedManifestApplyResult,
+) {
+    match result.outcome {
+        VerifiedManifestApplyOutcome::Applied
+        | VerifiedManifestApplyOutcome::BlockedByRevocation {
+            floor_persisted: true,
+        } => {
+            state.authority_applied_ver = ver;
+            state.authority_applied_outcome = Some(result.outcome);
+        }
+        VerifiedManifestApplyOutcome::BlockedByRevocation {
+            floor_persisted: false,
+        }
+        | VerifiedManifestApplyOutcome::RetryableFailure => {}
+    }
+    if source == ManifestEnvelopeSource::OnlineControl && result.trusted_time_reconciled {
+        state.authority_trusted_time_reconciled_ver = ver;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_shadow_command<F, T>(
     cmd: ShadowCommand,
@@ -1032,15 +1214,29 @@ fn dispatch_shadow_command<F, T>(
         .latest_staged
         .as_ref()
         .map(|s| (s.manifest.revision, s.manifest.issuance_seq));
-    let authority_hint = match &cmd {
-        ShadowCommand::ObserveLegacy { obs } => obs
-            .hint
-            .as_ref()
-            .map(|h| h.authority_enabled)
-            .unwrap_or(false),
-        _ => false,
+    let mut envelope_meta: Option<(ManifestEnvelopeSource, Option<EnvelopeCompleteCallback>)> = None;
+    let mut observe_hint: Option<ManifestShadowHint> = None;
+    let cmd = match cmd {
+        ShadowCommand::EnvelopeReceived {
+            wire,
+            source,
+            on_complete,
+        } => {
+            envelope_meta = Some((source, on_complete));
+            ShadowCommand::EnvelopeReceived {
+                wire,
+                source,
+                on_complete: None,
+            }
+        }
+        ShadowCommand::ObserveLegacy { obs } => {
+            observe_hint = obs.hint.clone();
+            ShadowCommand::ObserveLegacy { obs }
+        }
+        other => other,
     };
-    process_shadow_command(
+
+    let processed_ok = process_shadow_command(
         cmd,
         state,
         control_origin,
@@ -1049,28 +1245,74 @@ fn dispatch_shadow_command<F, T>(
         load_cfg,
         now_ms_fn,
     );
+
+    if let Some((source, on_complete)) = envelope_meta {
+        let final_outcome = if !processed_ok {
+            VerifiedManifestApplyOutcome::RetryableFailure
+        } else {
+            let next_ver = state
+                .latest_staged
+                .as_ref()
+                .map(|s| (s.manifest.revision, s.manifest.issuance_seq));
+            let need_apply = next_ver.is_some()
+                && (next_ver != prev_ver
+                    || state.authority_applied_ver != next_ver
+                    || (source == ManifestEnvelopeSource::OnlineControl
+                        && state.authority_trusted_time_reconciled_ver != next_ver));
+            if need_apply {
+                if let (Some(staged), Some(cb)) =
+                    (state.latest_staged.as_ref(), on_verified.read().clone())
+                {
+                    let result = cb(staged, source);
+                    record_verified_apply_result(state, next_ver, source, result);
+                    result.outcome
+                } else {
+                    VerifiedManifestApplyOutcome::RetryableFailure
+                }
+            } else {
+                state
+                    .authority_applied_outcome
+                    .unwrap_or(VerifiedManifestApplyOutcome::RetryableFailure)
+            }
+        };
+        if let Some(done) = on_complete {
+            done(final_outcome);
+        }
+        return;
+    }
+
     let next_ver = state
         .latest_staged
         .as_ref()
         .map(|s| (s.manifest.revision, s.manifest.issuance_seq));
-    let need_authority_notify =
-        authority_hint && next_ver.is_some() && state.authority_applied_ver != next_ver;
+    let (authority_hint, observe_source) = match (&observe_hint, state.latest_staged.as_ref()) {
+        (Some(hint), Some(staged)) => {
+            let exact_match = staged.manifest.issuer == hint.issuer
+                && staged.manifest.network_key == hint.network_key
+                && staged.manifest.network_instance_id == hint.network_instance_id
+                && staged.manifest.revision == hint.revision
+                && staged.manifest.issuance_seq == hint.issuance_seq;
+            let src = if exact_match {
+                ManifestEnvelopeSource::OnlineControl
+            } else {
+                ManifestEnvelopeSource::LocalCache
+            };
+            (hint.authority_enabled, src)
+        }
+        (Some(hint), None) => (hint.authority_enabled, ManifestEnvelopeSource::LocalCache),
+        (None, _) => (false, ManifestEnvelopeSource::LocalCache),
+    };
+    let need_authority_notify = authority_hint
+        && next_ver.is_some()
+        && (state.authority_applied_ver != next_ver
+            || (observe_source == ManifestEnvelopeSource::OnlineControl
+                && state.authority_trusted_time_reconciled_ver != next_ver));
     if next_ver.is_some() && (next_ver != prev_ver || need_authority_notify) {
         if let (Some(staged), Some(cb)) =
             (state.latest_staged.as_ref(), on_verified.read().clone())
         {
-            match cb(staged) {
-                VerifiedManifestApplyOutcome::Applied
-                | VerifiedManifestApplyOutcome::BlockedByRevocation {
-                    floor_persisted: true,
-                } => {
-                    state.authority_applied_ver = next_ver;
-                }
-                VerifiedManifestApplyOutcome::BlockedByRevocation {
-                    floor_persisted: false,
-                }
-                | VerifiedManifestApplyOutcome::RetryableFailure => {}
-            }
+            let result = cb(staged, observe_source);
+            record_verified_apply_result(state, next_ver, observe_source, result);
         }
     }
 }
@@ -1083,7 +1325,8 @@ fn process_shadow_command<F, T>(
     diag: &Arc<RwLock<ManifestShadowDiagnostics>>,
     load_cfg: F,
     now_ms_fn: T,
-) where
+) -> bool
+where
     F: Fn() -> Result<PilotEnvConfig, ShadowVerifyError>,
     T: Fn() -> Option<i64>,
 {
@@ -1094,18 +1337,28 @@ fn process_shadow_command<F, T>(
             state.pull_needed = false;
             state.retry_attempts = 0;
             diag.write().negotiated = negotiated;
+            true
+        }
+        ShadowCommand::SeedOfflineScope {
+            network_key,
+            instance_id,
+        } => {
+            if state.pinned_scope.is_none() {
+                state.pinned_scope = Some((network_key, instance_id));
+            }
+            true
         }
         ShadowCommand::ObserveLegacy { obs } => {
             if !state.negotiated {
-                return;
+                return false;
             }
             let Some(hint) = obs.hint.clone() else {
                 // Server did not include a shadow hint (e.g. dual-publish
                 // disabled or unpublished); never fail legacy business.
-                return;
+                return false;
             };
             if hint.network_instance_id.len() != 16 || hint.revision == 0 {
-                return;
+                return false;
             }
             let mut hint_id = [0u8; 16];
             hint_id.copy_from_slice(&hint.network_instance_id);
@@ -1118,7 +1371,7 @@ fn process_shadow_command<F, T>(
                     state.pending_obs = None;
                     state.reread_attempted_for = None;
                     state.pull_needed = false;
-                    return;
+                    return true;
                 }
             }
 
@@ -1173,7 +1426,7 @@ fn process_shadow_command<F, T>(
                                         state.pending_obs = None;
                                         state.reread_attempted_for = None;
                                         state.pull_needed = false;
-                                        return;
+                                        return true;
                                     }
                                     state.latest_staged = Some(staged);
                                 }
@@ -1186,17 +1439,24 @@ fn process_shadow_command<F, T>(
             state.reread_attempted_for = None;
             state.retry_attempts = 0;
             state.pull_needed = true;
+            true
         }
-        ShadowCommand::EnvelopeReceived { wire } => {
-            state.in_flight_since = None;
-            state.retry_attempts = 0;
+        ShadowCommand::EnvelopeReceived {
+            wire,
+            source,
+            on_complete: _,
+        } => {
+            if source == ManifestEnvelopeSource::OnlineControl {
+                state.in_flight_since = None;
+                state.retry_attempts = 0;
+            }
             let start = Instant::now();
             let cfg = match load_cfg() {
                 Ok(cfg) => cfg,
                 Err(err) => {
                     record_error(diag, &err);
                     log::warn!("manifest shadow config error: {err}");
-                    return;
+                    return false;
                 }
             };
             let (network_key, instance_id) = match resolve_scope(&cfg, state) {
@@ -1204,11 +1464,11 @@ fn process_shadow_command<F, T>(
                 Err(err) => {
                     record_error(diag, &err);
                     log::warn!("manifest shadow scope error: {err}");
-                    return;
+                    return false;
                 }
             };
             let Some(now_ms) = now_ms_fn() else {
-                return;
+                return false;
             };
             let scope = ShadowScope {
                 issuer: &cfg.issuer,
@@ -1244,7 +1504,8 @@ fn process_shadow_command<F, T>(
                         d.last_error = None;
                     }
                     log::info!(
-                        "manifest shadow validated issuer={} instance={} revision={} issuance={} bytes={} elapsed_us={}",
+                        "manifest shadow validated source={:?} issuer={} instance={} revision={} issuance={} bytes={} elapsed_us={}",
+                        source,
                         staged.manifest.issuer,
                         format_uuid(&staged.manifest.network_instance_id),
                         staged.manifest.revision,
@@ -1254,40 +1515,44 @@ fn process_shadow_command<F, T>(
                     );
 
                     // Side-by-side comparison using the exact same alignment
-                    // predicate as the cache fast-path.
-                    if let Some(obs) = state.pending_obs.clone() {
-                        if let Some(hint) = obs.hint.as_ref() {
-                            let target = (hint.revision, hint.issuance_seq);
-                            if manifest_aligns_with_hint(&staged.manifest, hint) {
-                                apply_comparison(&staged.config, &obs, diag);
-                                state.pending_obs = None;
-                                state.reread_attempted_for = None;
-                                state.pull_needed = false;
-                            } else if state.reread_attempted_for != Some(target) {
-                                // Retry once to align with the latest published hint.
-                                state.reread_attempted_for = Some(target);
-                                state.last_pull_at = None;
-                                state.pull_needed = true;
-                            } else {
-                                let mut d = diag.write();
-                                d.aligned = false;
-                                d.unaligned_count += 1;
-                                state.pull_needed = false;
-                                log::warn!(
-                                    "manifest shadow remains unaligned: manifest=({},{}) hint=({},{})",
-                                    staged.manifest.revision,
-                                    staged.manifest.issuance_seq,
-                                    hint.revision,
-                                    hint.issuance_seq
-                                );
+                    // predicate as the cache fast-path (Control pull path only).
+                    if source == ManifestEnvelopeSource::OnlineControl {
+                        if let Some(obs) = state.pending_obs.clone() {
+                            if let Some(hint) = obs.hint.as_ref() {
+                                let target = (hint.revision, hint.issuance_seq);
+                                if manifest_aligns_with_hint(&staged.manifest, hint) {
+                                    apply_comparison(&staged.config, &obs, diag);
+                                    state.pending_obs = None;
+                                    state.reread_attempted_for = None;
+                                    state.pull_needed = false;
+                                } else if state.reread_attempted_for != Some(target) {
+                                    // Retry once to align with the latest published hint.
+                                    state.reread_attempted_for = Some(target);
+                                    state.last_pull_at = None;
+                                    state.pull_needed = true;
+                                } else {
+                                    let mut d = diag.write();
+                                    d.aligned = false;
+                                    d.unaligned_count += 1;
+                                    state.pull_needed = false;
+                                    log::warn!(
+                                        "manifest shadow remains unaligned: manifest=({},{}) hint=({},{})",
+                                        staged.manifest.revision,
+                                        staged.manifest.issuance_seq,
+                                        hint.revision,
+                                        hint.issuance_seq
+                                    );
+                                }
                             }
                         }
                     }
                     state.latest_staged = Some(staged);
+                    true
                 }
                 Err(err) => {
                     record_error(diag, &err);
-                    log::warn!("manifest shadow snapshot rejected: {err}");
+                    log::warn!("manifest shadow snapshot rejected (source={:?}): {err}", source);
+                    false
                 }
             }
         }
@@ -1845,6 +2110,8 @@ mod tests {
         process_shadow_command(
             ShadowCommand::EnvelopeReceived {
                 wire: make_wire(1, 1, &cfg_v1),
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
             },
             &mut state,
             "https://ctrl:443",
@@ -1860,6 +2127,8 @@ mod tests {
         process_shadow_command(
             ShadowCommand::EnvelopeReceived {
                 wire: make_wire(2, 3, &cfg_v2),
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
             },
             &mut state,
             "https://ctrl:443",
@@ -1894,6 +2163,8 @@ mod tests {
         process_shadow_command(
             ShadowCommand::EnvelopeReceived {
                 wire: make_wire(2, 3, &cfg_v2),
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
             },
             &mut state,
             "https://ctrl:443",
@@ -1908,6 +2179,8 @@ mod tests {
         process_shadow_command(
             ShadowCommand::EnvelopeReceived {
                 wire: make_wire(2, 4, &cfg_v2),
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
             },
             &mut state,
             "https://ctrl:443",
@@ -1983,14 +2256,14 @@ mod tests {
         let auth_cb = authority.clone();
         let peers_cb = applied_peers.clone();
         let on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>> = Arc::new(RwLock::new(
-            Some(Arc::new(move |staged| {
+            Some(Arc::new(move |staged, _source| {
                 let plan = auth_cb.write().apply_verified_manifest(
                     staged,
                     "self-1",
                     &[0x11; 32],
                     now_ms,
                 );
-                match plan {
+                let outcome = match plan {
                     crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig {
                         peers,
                         ..
@@ -2012,7 +2285,8 @@ mod tests {
                     | crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
                         VerifiedManifestApplyOutcome::RetryableFailure
                     }
-                }
+                };
+                VerifiedManifestApplyResult::from_outcome(outcome)
             })),
         ));
 
@@ -2104,7 +2378,11 @@ mod tests {
             now,
         );
         dispatch_shadow_command(
-            ShadowCommand::EnvelopeReceived { wire: rev1_wire },
+            ShadowCommand::EnvelopeReceived {
+                wire: rev1_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
+            },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -2263,8 +2541,8 @@ mod tests {
         auth1.write().activate_for_instance("ctrl-a", &inst).unwrap();
         let auth1_cb = auth1.clone();
         let cb1: Arc<RwLock<Option<VerifiedManifestCallback>>> =
-            Arc::new(RwLock::new(Some(Arc::new(move |staged| {
-                match auth1_cb
+            Arc::new(RwLock::new(Some(Arc::new(move |staged, _source| {
+                let outcome = match auth1_cb
                     .write()
                     .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms)
                 {
@@ -2281,7 +2559,8 @@ mod tests {
                     | crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
                         VerifiedManifestApplyOutcome::RetryableFailure
                     }
-                }
+                };
+                VerifiedManifestApplyResult::from_outcome(outcome)
             }))));
         let mut state1 = WorkerState::new();
         dispatch_shadow_command(
@@ -2307,6 +2586,8 @@ mod tests {
         dispatch_shadow_command(
             ShadowCommand::EnvelopeReceived {
                 wire: rev1_wire.clone(),
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
             },
             &mut state1,
             "https://ctrl:443",
@@ -2325,6 +2606,8 @@ mod tests {
         dispatch_shadow_command(
             ShadowCommand::EnvelopeReceived {
                 wire: rev3_revoke_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
             },
             &mut state1,
             "https://ctrl:443",
@@ -2349,8 +2632,8 @@ mod tests {
         ));
         let auth2_cb = auth2.clone();
         let cb2: Arc<RwLock<Option<VerifiedManifestCallback>>> =
-            Arc::new(RwLock::new(Some(Arc::new(move |staged| {
-                match auth2_cb
+            Arc::new(RwLock::new(Some(Arc::new(move |staged, _source| {
+                let outcome = match auth2_cb
                     .write()
                     .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms)
                 {
@@ -2367,7 +2650,8 @@ mod tests {
                     | crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
                         VerifiedManifestApplyOutcome::RetryableFailure
                     }
-                }
+                };
+                VerifiedManifestApplyResult::from_outcome(outcome)
             }))));
         let mut state2 = WorkerState::new();
         dispatch_shadow_command(
@@ -2398,7 +2682,11 @@ mod tests {
         );
         // Old valid signed rev=1, seq=1 envelope arrives -> must NOT restore access.
         dispatch_shadow_command(
-            ShadowCommand::EnvelopeReceived { wire: rev1_wire },
+            ShadowCommand::EnvelopeReceived {
+                wire: rev1_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
+            },
             &mut state2,
             "https://ctrl:443",
             "u1",
@@ -2528,8 +2816,8 @@ mod tests {
         let auth_cb = auth.clone();
         let peers_cb = active_peers.clone();
         let cb: Arc<RwLock<Option<VerifiedManifestCallback>>> =
-            Arc::new(RwLock::new(Some(Arc::new(move |staged| {
-                match auth_cb
+            Arc::new(RwLock::new(Some(Arc::new(move |staged, _source| {
+                let outcome = match auth_cb
                     .write()
                     .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms)
                 {
@@ -2564,7 +2852,8 @@ mod tests {
                     crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
                         VerifiedManifestApplyOutcome::RetryableFailure
                     }
-                }
+                };
+                VerifiedManifestApplyResult::from_outcome(outcome)
             }))));
 
         let mut state = WorkerState::new();
@@ -2590,7 +2879,11 @@ mod tests {
             now,
         );
         dispatch_shadow_command(
-            ShadowCommand::EnvelopeReceived { wire: rev1_wire },
+            ShadowCommand::EnvelopeReceived {
+                wire: rev1_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
+            },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -2608,7 +2901,11 @@ mod tests {
         std::fs::remove_file(&pin_path).unwrap();
         std::fs::create_dir_all(&pin_path).unwrap();
         dispatch_shadow_command(
-            ShadowCommand::EnvelopeReceived { wire: rev2_wire },
+            ShadowCommand::EnvelopeReceived {
+                wire: rev2_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
+            },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -2650,6 +2947,8 @@ mod tests {
         dispatch_shadow_command(
             ShadowCommand::EnvelopeReceived {
                 wire: rev3_revoke_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
             },
             &mut state,
             "https://ctrl:443",
@@ -2811,7 +3110,7 @@ mod tests {
         let fail_cb = fail_syscfg.clone();
         let attempts_cb = syscfg_attempts.clone();
         let cb: Arc<RwLock<Option<VerifiedManifestCallback>>> =
-            Arc::new(RwLock::new(Some(Arc::new(move |staged| {
+            Arc::new(RwLock::new(Some(Arc::new(move |staged, _source| {
                 let plan = auth_cb
                     .write()
                     .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms);
@@ -2834,7 +3133,7 @@ mod tests {
                     auth_cb.write().mark_system_config_sync_result(Ok(()));
                     VerifiedManifestApplyOutcome::Applied
                 };
-                match plan {
+                let outcome = match plan {
                     crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig {
                         peers,
                         dns_profile,
@@ -2861,7 +3160,8 @@ mod tests {
                     | crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
                         VerifiedManifestApplyOutcome::RetryableFailure
                     }
-                }
+                };
+                VerifiedManifestApplyResult::from_outcome(outcome)
             }))));
 
         let mut state = WorkerState::new();
@@ -2887,7 +3187,11 @@ mod tests {
             now,
         );
         dispatch_shadow_command(
-            ShadowCommand::EnvelopeReceived { wire: rev1_wire },
+            ShadowCommand::EnvelopeReceived {
+                wire: rev1_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
+            },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -2906,7 +3210,11 @@ mod tests {
         //    authority_applied_ver stays at (1, 1) so same-version retry runs!
         fail_syscfg.store(true, Ordering::SeqCst);
         dispatch_shadow_command(
-            ShadowCommand::EnvelopeReceived { wire: rev2_wire },
+            ShadowCommand::EnvelopeReceived {
+                wire: rev2_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
+            },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -3088,7 +3396,7 @@ mod tests {
         let synced_dns_cb = synced_dns.clone();
         let fail_cb = fail_syscfg.clone();
         let cb: Arc<RwLock<Option<VerifiedManifestCallback>>> =
-            Arc::new(RwLock::new(Some(Arc::new(move |staged| {
+            Arc::new(RwLock::new(Some(Arc::new(move |staged, _source| {
                 let plan = auth_cb
                     .write()
                     .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms);
@@ -3110,7 +3418,7 @@ mod tests {
                     auth_cb.write().mark_system_config_sync_result(Ok(()));
                     VerifiedManifestApplyOutcome::Applied
                 };
-                match plan {
+                let outcome = match plan {
                     crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig {
                         dns_profile,
                         force_system_config_sync,
@@ -3133,7 +3441,8 @@ mod tests {
                     | crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
                         VerifiedManifestApplyOutcome::RetryableFailure
                     }
-                }
+                };
+                VerifiedManifestApplyResult::from_outcome(outcome)
             }))));
 
         let mut state = WorkerState::new();
@@ -3162,6 +3471,8 @@ mod tests {
         dispatch_shadow_command(
             ShadowCommand::EnvelopeReceived {
                 wire: rev1_seq1_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
             },
             &mut state,
             "https://ctrl:443",
@@ -3181,6 +3492,8 @@ mod tests {
         dispatch_shadow_command(
             ShadowCommand::EnvelopeReceived {
                 wire: rev1_seq2_renew_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
             },
             &mut state,
             "https://ctrl:443",
@@ -3200,6 +3513,8 @@ mod tests {
         dispatch_shadow_command(
             ShadowCommand::EnvelopeReceived {
                 wire: rev1_seq3_renew_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
             },
             &mut state,
             "https://ctrl:443",
@@ -3213,6 +3528,565 @@ mod tests {
         assert!(!auth.read().is_system_config_sync_pending());
         assert!(auth.read().system_config_degraded().is_none());
         assert_eq!(state.authority_applied_ver, Some((1, 3)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_catchup_rehandshake_waits_for_delayed_apply_and_skips_on_failure() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!(
+            "sdl-shadow-catchup-rehandshake-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let key = SigningKey::from_bytes(&[0xb7; 32]);
+        let mut trusted = BTreeMap::new();
+        trusted.insert("k1".to_string(), key.verifying_key());
+        let inst = [0x91u8; 16];
+        let now_ms = 1_750_000_000_000i64;
+        let cfg = PilotEnvConfig {
+            issuer: "ctrl-a".into(),
+            trusted_keys: trusted,
+            cache_dir: Some(root.clone()),
+            fixed_cache_file: None,
+            pinned_network_key: Some("sales.ms.net".into()),
+            pinned_instance_id: Some(inst),
+        };
+        let member = |id: &str, name: &str, ip: Ipv4Addr, b: u8| {
+            crate::proto::message::ManifestMember {
+                device_id: id.into(),
+                name: name.into(),
+                virtual_ip: u32::from(ip),
+                device_pub_key: vec![b; 32],
+                authorized_until_unix_ms: now_ms + 60_000,
+                ..Default::default()
+            }
+        };
+        let make_wire = |rev: u64, seq: u64, members: Vec<crate::proto::message::ManifestMember>| {
+            let net_cfg = ManifestNetworkConfig {
+                virtual_gateway: u32::from(Ipv4Addr::new(10, 26, 0, 1)),
+                virtual_netmask: u32::from(Ipv4Addr::new(255, 255, 255, 0)),
+                members,
+                ..Default::default()
+            };
+            let manifest = NetworkManifest {
+                schema_version: 1,
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                issued_at_unix_ms: now_ms - 1_000,
+                expires_at_unix_ms: now_ms + 60_000,
+                config_payload: net_cfg.write_to_bytes().unwrap(),
+                ..Default::default()
+            };
+            let payload = manifest.write_to_bytes().unwrap();
+            let mut msg = Vec::with_capacity(DOMAIN.len() + payload.len());
+            msg.extend_from_slice(DOMAIN);
+            msg.extend_from_slice(&payload);
+            SignedNetworkManifest {
+                alg: "ed25519-manifest-v1".into(),
+                key_id: "k1".into(),
+                payload,
+                signature: key.sign(&msg).to_bytes().to_vec(),
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap()
+        };
+
+        let self_m = member("self-1", "node-self", Ipv4Addr::new(10, 26, 0, 2), 0x11);
+        let peer_new = member("peer-new", "node-new", Ipv4Addr::new(10, 26, 0, 3), 0x22);
+        let rev2_wire = make_wire(2, 2, vec![self_m.clone(), peer_new]);
+        let rev3_wire = make_wire(3, 3, vec![self_m]);
+
+        let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
+            enabled: true,
+            ..Default::default()
+        }));
+        let applied_rev = Arc::new(AtomicUsize::new(1));
+        let last_seen_source = Arc::new(RwLock::new(None::<ManifestEnvelopeSource>));
+        let fail_apply = Arc::new(AtomicBool::new(false));
+        let (apply_entered_tx, apply_entered_rx) = mpsc::channel::<u64>();
+        let (apply_release_tx, apply_release_rx) = mpsc::channel::<()>();
+        let apply_release_rx = Arc::new(parking_lot::Mutex::new(apply_release_rx));
+
+        let applied_rev_cb = applied_rev.clone();
+        let last_source_cb = last_seen_source.clone();
+        let fail_apply_cb = fail_apply.clone();
+        let release_cb = apply_release_rx.clone();
+        let on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>> =
+            Arc::new(RwLock::new(Some(Arc::new(move |staged, source| {
+                *last_source_cb.write() = Some(source);
+                let _ = apply_entered_tx.send(staged.manifest.revision);
+                // Artificially hold apply open until the test releases it.
+                let _ = release_cb.lock().recv();
+                if fail_apply_cb.load(Ordering::SeqCst) {
+                    return VerifiedManifestApplyResult::from_outcome(
+                        VerifiedManifestApplyOutcome::RetryableFailure,
+                    );
+                }
+                applied_rev_cb.store(staged.manifest.revision as usize, Ordering::SeqCst);
+                VerifiedManifestApplyResult::from_outcome(VerifiedManifestApplyOutcome::Applied)
+            }))));
+
+        // Run a real async worker thread to exercise queuing and delayed apply.
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ShadowCommand>(16);
+        let worker_diag = diag.clone();
+        let worker_cb = on_verified.clone();
+        let worker_cfg = cfg.clone();
+        let worker = thread::spawn(move || {
+            let mut state = WorkerState::new();
+            while let Ok(cmd) = cmd_rx.recv() {
+                dispatch_shadow_command(
+                    cmd,
+                    &mut state,
+                    "https://ctrl:443",
+                    "u1",
+                    &worker_diag,
+                    &worker_cb,
+                    || Ok(worker_cfg.clone()),
+                    || Some(now_ms),
+                );
+            }
+        });
+
+        let rehandshake_count = Arc::new(AtomicUsize::new(0));
+        let rev_seen_at_rehandshake = Arc::new(AtomicUsize::new(0));
+
+        // 1. Submit valid PeerCatchup rev=2 while apply is artificially delayed (>250ms).
+        let (done_tx, done_rx) = mpsc::channel::<VerifiedManifestApplyOutcome>();
+        let rh_cnt = rehandshake_count.clone();
+        let rh_rev = rev_seen_at_rehandshake.clone();
+        let app_rev = applied_rev.clone();
+        cmd_tx
+            .send(ShadowCommand::EnvelopeReceived {
+                wire: rev2_wire,
+                source: ManifestEnvelopeSource::PeerCatchup,
+                on_complete: Some(Box::new(move |outcome| {
+                    if outcome == VerifiedManifestApplyOutcome::Applied {
+                        rh_rev.store(app_rev.load(Ordering::SeqCst), Ordering::SeqCst);
+                        rh_cnt.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = done_tx.send(outcome);
+                })),
+            })
+            .unwrap();
+
+        // Wait until worker actually enters apply callback for rev=2.
+        assert_eq!(
+            apply_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            2
+        );
+        // Hold apply for 250ms (well past the legacy 150ms sleep) and assert NO re-handshake yet!
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            rehandshake_count.load(Ordering::SeqCst),
+            0,
+            "re-handshake must NOT start while manifest apply is still in progress"
+        );
+        assert!(done_rx.try_recv().is_err());
+
+        // Release apply -> re-handshake fires strictly AFTER apply and observes rev=2!
+        apply_release_tx.send(()).unwrap();
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            VerifiedManifestApplyOutcome::Applied
+        );
+        assert_eq!(rehandshake_count.load(Ordering::SeqCst), 1);
+        assert_eq!(rev_seen_at_rehandshake.load(Ordering::SeqCst), 2);
+        assert_eq!(*last_seen_source.read(), Some(ManifestEnvelopeSource::PeerCatchup));
+
+        // 2. Submit corrupted/invalid envelope -> verification fails -> NO re-handshake!
+        let (bad_done_tx, bad_done_rx) = mpsc::channel::<VerifiedManifestApplyOutcome>();
+        let rh_cnt = rehandshake_count.clone();
+        cmd_tx
+            .send(ShadowCommand::EnvelopeReceived {
+                wire: b"not-a-valid-signed-manifest".to_vec(),
+                source: ManifestEnvelopeSource::PeerCatchup,
+                on_complete: Some(Box::new(move |outcome| {
+                    if outcome == VerifiedManifestApplyOutcome::Applied {
+                        rh_cnt.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = bad_done_tx.send(outcome);
+                })),
+            })
+            .unwrap();
+        assert_eq!(
+            bad_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            VerifiedManifestApplyOutcome::RetryableFailure
+        );
+        assert_eq!(
+            rehandshake_count.load(Ordering::SeqCst),
+            1,
+            "invalid envelope must NOT trigger re-handshake"
+        );
+
+        // 3. Submit valid rev=3 when apply returns RetryableFailure -> NO re-handshake!
+        fail_apply.store(true, Ordering::SeqCst);
+        let (fail_done_tx, fail_done_rx) = mpsc::channel::<VerifiedManifestApplyOutcome>();
+        let rh_cnt = rehandshake_count.clone();
+        cmd_tx
+            .send(ShadowCommand::EnvelopeReceived {
+                wire: rev3_wire,
+                source: ManifestEnvelopeSource::PeerCatchup,
+                on_complete: Some(Box::new(move |outcome| {
+                    if outcome == VerifiedManifestApplyOutcome::Applied {
+                        rh_cnt.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = fail_done_tx.send(outcome);
+                })),
+            })
+            .unwrap();
+        assert_eq!(
+            apply_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            3
+        );
+        apply_release_tx.send(()).unwrap();
+        assert_eq!(
+            fail_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            VerifiedManifestApplyOutcome::RetryableFailure
+        );
+        assert_eq!(
+            rehandshake_count.load(Ordering::SeqCst),
+            1,
+            "failed apply must NOT trigger re-handshake"
+        );
+
+        drop(cmd_tx);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trusted_time_reconcile_write_failure_retries_on_same_version_without_restart() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!(
+            "sdl-shadow-tt-reconcile-retry-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let key = SigningKey::from_bytes(&[0xc9; 32]);
+        let mut trusted = BTreeMap::new();
+        trusted.insert("k1".to_string(), key.verifying_key());
+        let inst = [0xa2u8; 16];
+        let now_ms = 1_750_000_000_000i64;
+        let pin_path = root.join("manifest-authority-state.json");
+        let tt_path = root.join("trusted-time.json");
+
+        // Create a directory at trusted-time.json so loading marks it corrupted
+        // AND atomic rename fails (EISDIR) until the directory is removed.
+        std::fs::create_dir_all(&tt_path).unwrap();
+
+        let cfg = PilotEnvConfig {
+            issuer: "ctrl-a".into(),
+            trusted_keys: trusted,
+            cache_dir: Some(root.clone()),
+            fixed_cache_file: None,
+            pinned_network_key: Some("sales.ms.net".into()),
+            pinned_instance_id: Some(inst),
+        };
+        let load = || Ok(cfg.clone());
+        let now = || Some(now_ms);
+
+        let member = |id: &str, name: &str, ip: Ipv4Addr, b: u8| {
+            crate::proto::message::ManifestMember {
+                device_id: id.into(),
+                name: name.into(),
+                virtual_ip: u32::from(ip),
+                device_pub_key: vec![b; 32],
+                authorized_until_unix_ms: now_ms + 60_000,
+                ..Default::default()
+            }
+        };
+        let make_wire = |rev: u64, seq: u64, members: Vec<crate::proto::message::ManifestMember>| {
+            let net_cfg = ManifestNetworkConfig {
+                virtual_gateway: u32::from(Ipv4Addr::new(10, 26, 0, 1)),
+                virtual_netmask: u32::from(Ipv4Addr::new(255, 255, 255, 0)),
+                members,
+                ..Default::default()
+            };
+            let manifest = NetworkManifest {
+                schema_version: 1,
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                issued_at_unix_ms: now_ms - 1_000,
+                expires_at_unix_ms: now_ms + 60_000,
+                config_payload: net_cfg.write_to_bytes().unwrap(),
+                ..Default::default()
+            };
+            let payload = manifest.write_to_bytes().unwrap();
+            let mut msg = Vec::with_capacity(DOMAIN.len() + payload.len());
+            msg.extend_from_slice(DOMAIN);
+            msg.extend_from_slice(&payload);
+            SignedNetworkManifest {
+                alg: "ed25519-manifest-v1".into(),
+                key_id: "k1".into(),
+                payload,
+                signature: key.sign(&msg).to_bytes().to_vec(),
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap()
+        };
+
+        let self_m = member("self-1", "node-self", Ipv4Addr::new(10, 26, 0, 2), 0x11);
+        let peer_a = member("peer-a", "node-a", Ipv4Addr::new(10, 26, 0, 3), 0x22);
+        let rev1_wire = make_wire(1, 1, vec![self_m.clone(), peer_a.clone()]);
+        let rev2_wire = make_wire(2, 2, vec![self_m, peer_a]);
+
+        let make_obs = |rev: u64, seq: u64| LegacyObservation {
+            self_device_id: "self-1".into(),
+            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
+            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
+            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
+            dns_profile: None,
+            check_network_fields: true,
+            peers: Vec::new(),
+            hint: Some(ManifestShadowHint {
+                issuer: "ctrl-a".into(),
+                network_key: "sales.ms.net".into(),
+                network_instance_id: inst.to_vec(),
+                revision: rev,
+                issuance_seq: seq,
+                authority_enabled: true,
+                ..Default::default()
+            }),
+        };
+
+        let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
+            enabled: true,
+            ..Default::default()
+        }));
+        let auth = Arc::new(RwLock::new(
+            crate::control::manifest_authority::ManifestAuthorityState::load_from_path(pin_path),
+        ));
+        auth.write().activate_for_instance("ctrl-a", &inst).unwrap();
+        let trusted_time = Arc::new(
+            crate::control::trusted_time::TrustedTimeState::load_from_path(tt_path.clone()),
+        );
+        assert!(trusted_time.is_persisted_state_corrupted());
+        assert!(trusted_time.is_clock_untrusted());
+
+        let control_online = Arc::new(AtomicBool::new(true));
+        let callback_calls = Arc::new(AtomicUsize::new(0));
+
+        let auth_cb = auth.clone();
+        let tt_cb = trusted_time.clone();
+        let online_cb = control_online.clone();
+        let calls_cb = callback_calls.clone();
+        let cb: Arc<RwLock<Option<VerifiedManifestCallback>>> =
+            Arc::new(RwLock::new(Some(Arc::new(move |staged, source| {
+                calls_cb.fetch_add(1, Ordering::SeqCst);
+                let try_reconcile = || -> bool {
+                    if source == ManifestEnvelopeSource::OnlineControl
+                        && online_cb.load(Ordering::SeqCst)
+                    {
+                        tt_cb
+                            .reconcile_from_online_control(
+                                staged.manifest.issued_at_unix_ms,
+                                now_ms,
+                            )
+                            .floor_reconciled
+                    } else {
+                        tt_cb.advance(staged.manifest.issued_at_unix_ms, false);
+                        false
+                    }
+                };
+                let plan = auth_cb
+                    .write()
+                    .apply_verified_manifest(staged, "self-1", &[0x11; 32], now_ms);
+                match plan {
+                    crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig { .. }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::PureRenewal { .. }
+                    | crate::control::manifest_authority::AuthorityApplyPlan::RetrySystemConfigSync { .. } => {
+                        VerifiedManifestApplyResult::new(
+                            VerifiedManifestApplyOutcome::Applied,
+                            try_reconcile(),
+                        )
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
+                        if let Some(outcome) = auth_cb.read().matches_accepted_manifest(staged) {
+                            let reconciled = if source == ManifestEnvelopeSource::OnlineControl
+                                && online_cb.load(Ordering::SeqCst)
+                            {
+                                try_reconcile()
+                            } else {
+                                false
+                            };
+                            VerifiedManifestApplyResult::new(outcome, reconciled)
+                        } else {
+                            VerifiedManifestApplyResult::new(
+                                VerifiedManifestApplyOutcome::RetryableFailure,
+                                false,
+                            )
+                        }
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::SelfRevoked {
+                        floor_persisted,
+                        ..
+                    } => {
+                        let reconciled = if floor_persisted {
+                            try_reconcile()
+                        } else {
+                            false
+                        };
+                        VerifiedManifestApplyResult::new(
+                            VerifiedManifestApplyOutcome::BlockedByRevocation { floor_persisted },
+                            reconciled,
+                        )
+                    }
+                    crate::control::manifest_authority::AuthorityApplyPlan::PersistFailed { .. } => {
+                        VerifiedManifestApplyResult::new(
+                            VerifiedManifestApplyOutcome::RetryableFailure,
+                            false,
+                        )
+                    }
+                }
+            }))));
+
+        let mut state = WorkerState::new();
+        dispatch_shadow_command(
+            ShadowCommand::SessionCapabilities { negotiated: true },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+
+        // 1. First delivery of (rev=1, seq=1) from OnlineControl while trusted-time.json
+        //    write fails (directory blocks rename): manifest applies, but trusted-time
+        //    reconciliation fails -> authority_trusted_time_reconciled_ver stays None!
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived {
+                wire: rev1_wire.clone(),
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
+            },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert_eq!(state.authority_applied_ver, Some((1, 1)));
+        assert_eq!(
+            state.authority_trusted_time_reconciled_ver, None,
+            "failed trusted-time disk write must NOT mark version as reconciled"
+        );
+        assert!(trusted_time.is_persisted_state_corrupted());
+        assert!(trusted_time.is_clock_untrusted());
+        assert_eq!(callback_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Disk recovers -> resend the EXACT SAME version (rev=1, seq=1) via hint/envelope
+        //    without restarting -> worker retries callback, writes trusted-time.json, and
+        //    clears corrupted & clock_untrusted!
+        std::fs::remove_dir_all(&tt_path).unwrap();
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert_eq!(state.authority_applied_ver, Some((1, 1)));
+        assert_eq!(state.authority_trusted_time_reconciled_ver, Some((1, 1)));
+        assert!(
+            !trusted_time.is_persisted_state_corrupted(),
+            "same-version retry after disk recovery must clear corrupted flag without restart"
+        );
+        assert!(!trusted_time.is_clock_untrusted());
+        assert_eq!(callback_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Another same-version hint once both manifest & trusted-time succeeded is deduped.
+        dispatch_shadow_command(
+            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert_eq!(callback_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Control disconnects right before apply of rev=2 runs -> manifest applies,
+        //    trusted_time_reconciled=false -> when Control reconnects and resends rev=2,
+        //    worker retries and marks rev=2 reconciled!
+        control_online.store(false, Ordering::SeqCst);
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived {
+                wire: rev2_wire.clone(),
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
+            },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert_eq!(state.authority_applied_ver, Some((2, 2)));
+        assert_eq!(
+            state.authority_trusted_time_reconciled_ver,
+            Some((1, 1)),
+            "offline Control during apply must NOT mark rev=2 as trusted-time reconciled"
+        );
+        assert_eq!(callback_calls.load(Ordering::SeqCst), 3);
+
+        control_online.store(true, Ordering::SeqCst);
+        dispatch_shadow_command(
+            ShadowCommand::EnvelopeReceived {
+                wire: rev2_wire,
+                source: ManifestEnvelopeSource::OnlineControl,
+                on_complete: None,
+            },
+            &mut state,
+            "https://ctrl:443",
+            "u1",
+            &diag,
+            &cb,
+            load,
+            now,
+        );
+        assert_eq!(state.authority_trusted_time_reconciled_ver, Some((2, 2)));
+        assert_eq!(callback_calls.load(Ordering::SeqCst), 4);
 
         let _ = std::fs::remove_dir_all(&root);
     }

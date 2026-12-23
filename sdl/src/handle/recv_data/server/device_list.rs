@@ -126,11 +126,244 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         })
     }
 
+    pub(crate) fn start_offline_cold_start_if_pinned(
+        &self,
+        stop_manager: crate::util::StopManager,
+    ) {
+        if !crate::control::manifest_shadow::pilot_enabled() {
+            return;
+        }
+        let pinned = self.runtime.state.manifest_authority.read().pinned_scope();
+        if pinned.is_some() {
+            let _ = self.try_offline_cold_start();
+        }
+        // Always run a continuous 2s trusted-time watchdog while pilot/authority
+        // is enabled:
+        // - detects runtime wall-clock rollback / unsynced signals and immediately
+        //   evicts active peer sessions, handshakes, gateway grants, and exit routes;
+        // - detects clock-sync recovery (without Control or restart) and retries
+        //   offline cold start automatically.
+        let handler = self.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("clockWatchdog".into())
+            .spawn(move || {
+                let mut was_untrusted = handler.runtime.state.trusted_time.is_clock_untrusted();
+                while !stop_manager.is_stopping() {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    if stop_manager.is_stopping() {
+                        break;
+                    }
+                    let authority_enabled = handler
+                        .runtime
+                        .state
+                        .manifest_authority
+                        .read()
+                        .is_enabled();
+                    if !authority_enabled {
+                        continue;
+                    }
+                    let now_ms = crate::handle::now_time() as i64;
+                    let trusted = handler.runtime.state.trusted_time.check_and_refresh(now_ms);
+                    if !trusted && !was_untrusted {
+                        was_untrusted = true;
+                        log::warn!(
+                            "runtime clock anomaly detected (now_ms={}, floor_ms={}); entering clock-untrusted and isolating offline data plane",
+                            now_ms,
+                            handler.runtime.state.trusted_time.floor_unix_ms()
+                        );
+                        handler.enforce_clock_untrusted_isolation();
+                    } else if trusted && was_untrusted {
+                        was_untrusted = false;
+                        log::info!("clock trust restored; retrying offline cold start");
+                        let _ = handler.try_offline_cold_start();
+                    }
+                }
+            })
+        {
+            log::warn!("failed to start continuous clock watchdog: {err}");
+        }
+    }
+
+    pub(crate) fn enforce_clock_untrusted_isolation(&self) {
+        self.runtime.state.peers.crypto.clear_all();
+        self.runtime.state.peer_handshake.clear_all();
+        self.runtime
+            .data_plane
+            .gateway_sessions
+            .clear_gateway_grant();
+        self.runtime.state.exit_node.reset_for_auth_pending();
+        self.runtime
+            .control_session
+            .clear_offline_cold_start_active();
+        crate::handle::change_status(
+            &self.runtime.state.current_device,
+            ConnectStatus::Connecting,
+        );
+    }
+
+    pub(crate) fn try_offline_cold_start(&self) -> bool {
+        let Some((issuer, network_key_opt, instance_id)) =
+            self.runtime.state.manifest_authority.read().pinned_scope()
+        else {
+            return false;
+        };
+        let now_ms = crate::handle::now_time() as i64;
+        if !self.runtime.state.trusted_time.check_and_refresh(now_ms) {
+            log::warn!(
+                "offline cold start held in clock-untrusted (now_ms={}, floor_ms={}); full data plane and exit routes disabled until clock sync",
+                now_ms,
+                self.runtime.state.trusted_time.floor_unix_ms()
+            );
+            return false;
+        }
+        let network_key = network_key_opt.unwrap_or_else(|| self.runtime.config.token.clone());
+        let staged = match self
+            .runtime
+            .control_session
+            .load_persisted_manifest_for_cold_start(&issuer, &network_key, &instance_id, now_ms)
+        {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                log::info!("offline cold start: no persisted signed manifest cache yet");
+                return false;
+            }
+            Err(err) => {
+                log::warn!("offline cold start: persisted manifest rejected ({err}); waiting for Control");
+                return false;
+            }
+        };
+
+        self.apply_offline_cold_start_staged(&staged, instance_id, now_ms)
+    }
+
+    fn apply_offline_cold_start_staged(
+        &self,
+        staged: &crate::control::manifest_shadow::StagedShadowManifest,
+        instance_id: [u8; 16],
+        now_ms: i64,
+    ) -> bool {
+        // Respect callback.register(...) BEFORE modifying TUN, PeerTable, status,
+        // or Gateway grants (matching online registration.rs behavior). If the
+        // manifest revokes or expires this device, still fall through to
+        // apply_authoritative_manifest so revocation state and floors persist.
+        if let Some(self_member) = staged.config.members.iter().find(|m| {
+            m.device_id == self.runtime.config.device_id
+                && m.device_pub_key.as_slice() == self.runtime.config.device_pub_key.as_slice()
+                && (m.authorized_until_unix_ms <= 0 || m.authorized_until_unix_ms > now_ms)
+        }) {
+            let self_vip = Ipv4Addr::from(self_member.virtual_ip);
+            let virtual_netmask = Ipv4Addr::from(staged.config.virtual_netmask);
+            let virtual_gateway = Ipv4Addr::from(staged.config.virtual_gateway);
+            if self_vip == Ipv4Addr::UNSPECIFIED {
+                return false;
+            }
+            if !self.callback.register(RegisterInfo::new(
+                self_vip,
+                virtual_netmask,
+                virtual_gateway,
+            )) {
+                log::warn!(
+                    "offline cold start rejected by register callback for vip={}; keeping node offline",
+                    self_vip
+                );
+                return false;
+            }
+        }
+
+        self.runtime
+            .control_session
+            .seed_offline_manifest_scope(staged.manifest.network_key.clone(), instance_id);
+        self.runtime
+            .state
+            .trusted_time
+            .advance(staged.manifest.issued_at_unix_ms, true);
+
+        let already_active = self
+            .runtime
+            .state
+            .manifest_authority
+            .read()
+            .is_active_same_version(staged.manifest.revision, staged.manifest.issuance_seq);
+        if !already_active {
+            let outcome = self
+                .apply_authoritative_manifest(
+                    staged,
+                    crate::control::manifest_shadow::ManifestEnvelopeSource::LocalCache,
+                )
+                .outcome;
+            match outcome {
+                crate::control::manifest_shadow::VerifiedManifestApplyOutcome::Applied => {}
+                crate::control::manifest_shadow::VerifiedManifestApplyOutcome::BlockedByRevocation {
+                    ..
+                } => {
+                    log::warn!("offline cold start: persisted manifest revokes or expires local device");
+                    return false;
+                }
+                crate::control::manifest_shadow::VerifiedManifestApplyOutcome::RetryableFailure => {
+                    log::warn!("offline cold start: authoritative manifest apply degraded/retryable");
+                    return false;
+                }
+            }
+        }
+
+        let current = self.runtime.state.current_device.load();
+        if current.virtual_ip == Ipv4Addr::UNSPECIFIED {
+            return false;
+        }
+        crate::handle::change_status(&self.runtime.state.current_device, ConnectStatus::Connected);
+        if !self.runtime.control_session.is_control_online() {
+            self.runtime
+                .control_session
+                .mark_offline_cold_start_active();
+        }
+
+        // Restore valid non-expired v2 GatewayAccessGrants if present on disk.
+        let restored_grants = self
+            .runtime
+            .state
+            .manifest_authority
+            .read()
+            .load_valid_v2_gateway_grants(
+                &self.runtime.config.device_id,
+                current.virtual_ip,
+                now_ms,
+            );
+        if let Some((grants, policy_rev)) = restored_grants {
+            log::info!(
+                "offline cold start: restored {} valid v2 gateway grant(s) for vip={} policy_rev={}",
+                grants.len(),
+                current.virtual_ip,
+                policy_rev
+            );
+            self.runtime.data_plane.gateway_sessions.set_gateway_grants(
+                &grants,
+                current.virtual_ip,
+                self.runtime.config.device_id.clone(),
+            );
+            self.runtime
+                .state
+                .gateway_grant_policy_rev
+                .store(policy_rev, Ordering::Relaxed);
+            self.runtime
+                .data_plane
+                .gateway_sessions
+                .trigger_connect_now();
+        } else {
+            log::info!(
+                "offline cold start: no valid non-expired v2 gateway grants on disk; relay disabled until Control refreshes grants"
+            );
+        }
+        true
+    }
+
     pub(super) fn apply_authoritative_manifest(
         &self,
         staged: &crate::control::manifest_shadow::StagedShadowManifest,
-    ) -> crate::control::manifest_shadow::VerifiedManifestApplyOutcome {
-        use crate::control::manifest_shadow::VerifiedManifestApplyOutcome;
+        source: crate::control::manifest_shadow::ManifestEnvelopeSource,
+    ) -> crate::control::manifest_shadow::VerifiedManifestApplyResult {
+        use crate::control::manifest_shadow::{
+            ManifestEnvelopeSource, VerifiedManifestApplyOutcome, VerifiedManifestApplyResult,
+        };
         let _guard = self.device_list_update_lock.lock();
         let now_ms = crate::handle::now_time() as i64;
         let plan = self
@@ -144,9 +377,57 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 &self.runtime.config.device_pub_key,
                 now_ms,
             );
+        // Only reconcile trusted-time (which can clear corrupted_persisted_state
+        // and clock_untrusted) AFTER manifest_authority accepts the snapshot AND
+        // ONLY when the snapshot's explicit source is OnlineControl (never from
+        // PeerCatchup or LocalCache, even if Control happens to be online).
+        // Returns `true` ONLY if online-Control trusted-time reconciliation
+        // actually ran and persisted to disk.
+        let update_trusted_time = |accepted_floor_persisted: bool| -> bool {
+            if !accepted_floor_persisted {
+                return false;
+            }
+            if source == ManifestEnvelopeSource::OnlineControl
+                && self.runtime.control_session.is_control_online()
+            {
+                self.runtime
+                    .state
+                    .trusted_time
+                    .reconcile_from_online_control(staged.manifest.issued_at_unix_ms, now_ms)
+                    .floor_reconciled
+            } else {
+                self.runtime
+                    .state
+                    .trusted_time
+                    .advance(staged.manifest.issued_at_unix_ms, false);
+                false
+            }
+        };
         match plan {
             crate::control::manifest_authority::AuthorityApplyPlan::Ignored => {
-                VerifiedManifestApplyOutcome::RetryableFailure
+                if let Some(outcome) = self
+                    .runtime
+                    .state
+                    .manifest_authority
+                    .read()
+                    .matches_accepted_manifest(staged)
+                {
+                    let trusted_time_reconciled = if source == ManifestEnvelopeSource::OnlineControl
+                        && self.runtime.control_session.is_control_online()
+                    {
+                        update_trusted_time(true)
+                    } else {
+                        false
+                    };
+                    return VerifiedManifestApplyResult {
+                        outcome,
+                        trusted_time_reconciled,
+                    };
+                }
+                VerifiedManifestApplyResult::new(
+                    VerifiedManifestApplyOutcome::RetryableFailure,
+                    false,
+                )
             }
             crate::control::manifest_authority::AuthorityApplyPlan::PersistFailed {
                 error,
@@ -165,23 +446,31 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                         ip_list,
                     });
                 }
-                VerifiedManifestApplyOutcome::RetryableFailure
+                VerifiedManifestApplyResult::new(
+                    VerifiedManifestApplyOutcome::RetryableFailure,
+                    false,
+                )
             }
             crate::control::manifest_authority::AuthorityApplyPlan::PureRenewal {
                 revision,
                 issuance_seq,
             } => {
+                let trusted_time_reconciled = update_trusted_time(true);
                 log::info!(
                     "authoritative manifest pure renewal applied rev={} seq={} (TUN and peer sessions preserved)",
                     revision,
                     issuance_seq
                 );
-                VerifiedManifestApplyOutcome::Applied
+                VerifiedManifestApplyResult::new(
+                    VerifiedManifestApplyOutcome::Applied,
+                    trusted_time_reconciled,
+                )
             }
             crate::control::manifest_authority::AuthorityApplyPlan::SelfRevoked {
                 reason,
                 floor_persisted,
             } => {
+                let trusted_time_reconciled = update_trusted_time(floor_persisted);
                 log::warn!("authoritative manifest revoked local device: {reason}");
                 // Phase 1B invariant: FIRST stop all old sessions, routes, ciphers,
                 // exit-node routes and gateway sessions BEFORE touching system config.
@@ -203,7 +492,10 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     &self.runtime.state.current_device,
                     ConnectStatus::Connecting,
                 );
-                VerifiedManifestApplyOutcome::BlockedByRevocation { floor_persisted }
+                VerifiedManifestApplyResult::new(
+                    VerifiedManifestApplyOutcome::BlockedByRevocation { floor_persisted },
+                    trusted_time_reconciled,
+                )
             }
             crate::control::manifest_authority::AuthorityApplyPlan::ApplyConfig {
                 peers,
@@ -213,6 +505,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 dns_profile,
                 force_system_config_sync,
             } => {
+                let trusted_time_reconciled = update_trusted_time(true);
                 // Phase 1B invariant: FIRST stop/clear removed or rebound peer sessions
                 // and routes, THEN apply local system config (TUN / DNS).
                 let ip_list: Vec<PeerInfo> = peers.values().cloned().collect();
@@ -225,13 +518,14 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     previous_peers,
                     ip_list,
                 });
-                self.sync_authoritative_system_config(
+                let outcome = self.sync_authoritative_system_config(
                     self_vip,
                     virtual_gateway,
                     virtual_netmask,
                     dns_profile,
                     force_system_config_sync,
-                )
+                );
+                VerifiedManifestApplyResult::new(outcome, trusted_time_reconciled)
             }
             crate::control::manifest_authority::AuthorityApplyPlan::RetrySystemConfigSync {
                 self_vip,
@@ -239,15 +533,17 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 virtual_netmask,
                 dns_profile,
             } => {
+                let trusted_time_reconciled = update_trusted_time(true);
                 // Snapshot & revocations are already accepted; retry TUN / DNS sync
                 // independently without touching the authoritative peer table.
-                self.sync_authoritative_system_config(
+                let outcome = self.sync_authoritative_system_config(
                     self_vip,
                     virtual_gateway,
                     virtual_netmask,
                     dns_profile,
                     true,
-                )
+                );
+                VerifiedManifestApplyResult::new(outcome, trusted_time_reconciled)
             }
         }
     }
@@ -566,6 +862,843 @@ mod tests {
             Some(next_peer.virtual_ip)
         );
         assert_eq!(peer_table.vip_for_identity(&existing_peer.identity()), None);
+    }
+
+    #[derive(Clone)]
+    struct TestRegisterCallback {
+        allow_register: bool,
+        register_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SdlCallback for TestRegisterCallback {
+        fn register(&self, _info: RegisterInfo) -> bool {
+            self.register_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.allow_register
+        }
+    }
+
+    fn build_test_handler(
+        device_id: &str,
+        device_pub_key: Vec<u8>,
+        pin_dir: &std::path::Path,
+        callback: TestRegisterCallback,
+    ) -> ServerPacketHandler<TestRegisterCallback> {
+        use crate::core::runtime::{
+            AuthRequestConfig, DnsSubsystem, ExitNodeLocalState, ExitNodeSubsystem, PeerSubsystem,
+            PendingRequestTable, RuntimeConfig, SdlNodeState, PENDING_REQUEST_TTL_MS,
+        };
+        use crate::data_plane::gateway_session::GatewaySessions;
+        use crate::data_plane::peer_crypto::PeerCryptoManager;
+        use crate::data_plane::route_manager::RouteManager;
+        use crate::data_plane::runtime::DataPlaneRuntime;
+        use crate::data_plane::stats::DataPlaneStats;
+        use crate::nat::punch_workers::PunchCoordinator;
+        use crate::nat::NatTest;
+        use crate::transport::http3_channel::Http3Channel;
+        use crate::transport::udp_channel::UdpChannel;
+        use crate::tun_device::TunSubsystem;
+        use crate::util::{DebugWatch, StopManager};
+        use ed25519_dalek::SigningKey;
+        use parking_lot::RwLock;
+
+        crate::ensure_rustls_crypto_provider();
+        let stop_manager = StopManager::new(|| {});
+        let config = crate::core::Config::with_defaults(
+            device_id.to_string(),
+            "sales.ms.net".to_string(),
+            "https://127.0.0.1:4242/control".to_string(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let current_device = Arc::new(AtomicCell::new(CurrentDeviceInfo::new0()));
+        let auth_request = Arc::new(RwLock::new(AuthRequestConfig {
+            user_id: None,
+            group: None,
+            ticket: None,
+        }));
+        let exit_node_state = Arc::new(RwLock::new(ExitNodeLocalState::default()));
+        let runtime_config = Arc::new(RuntimeConfig {
+            name: "test-node".to_string(),
+            token: "sales.ms.net".to_string(),
+            ip: None,
+            device_id: device_id.to_string(),
+            device_pub_key,
+            server_addr: config.server_address_str.clone(),
+            mtu: crate::protocol::DEFAULT_TUN_MTU,
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            device_name: None,
+        });
+        let stats = DataPlaneStats::new(false);
+        let udp_channel = UdpChannel::bind(&config, stats.clone()).unwrap();
+        let nat_test = NatTest::new(
+            vec![],
+            config.local_interface.clone(),
+            udp_channel.clone(),
+            None,
+            None,
+            vec![udp_channel.local_udp_port().unwrap()],
+            false,
+            config.punch_model,
+        );
+        let debug_watch = DebugWatch::default();
+        let gateway_sessions =
+            GatewaySessions::new(current_device.clone(), debug_watch.clone(), stats.clone());
+        let peers = PeerSubsystem {
+            table: Arc::new(RwLock::new(Default::default())),
+            nat_info_map: Arc::new(RwLock::new(HashMap::new())),
+            crypto: Arc::new(PeerCryptoManager::new(4)),
+            probe_tracker: Arc::new(crate::util::PeerProbeTracker::new(4)),
+        };
+        let negotiated_capabilities = Arc::new(RwLock::new(HashSet::new()));
+        let gateway_grant_policy_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let route_manager = RouteManager::new(&config, udp_channel.clone(), &peers);
+        let control_session = crate::control::ControlSession::new(
+            Http3Channel::new(config.server_address, &config.server_address_str).unwrap(),
+            runtime_config.clone(),
+            auth_request.clone(),
+            exit_node_state.clone(),
+            crate::control::SharedDataPlane {
+                current_device: current_device.clone(),
+                peer_crypto: peers.crypto.clone(),
+                peer_table: peers.table.clone(),
+                gateway_sessions: gateway_sessions.clone(),
+                gateway_grant_policy_rev: gateway_grant_policy_rev.clone(),
+                route_manager: route_manager.clone(),
+            },
+            stats.clone(),
+            nat_test.clone(),
+            negotiated_capabilities,
+        );
+        let signing_key = Arc::new(SigningKey::from_bytes(&[0x33u8; 32]));
+        let runtime = Arc::new_cyclic(|weak_runtime| {
+            let tun = TunSubsystem::new(
+                stop_manager.clone(),
+                weak_runtime.clone(),
+                config.compressor,
+            );
+            SdlRuntime {
+                config: runtime_config.clone(),
+                state: SdlNodeState {
+                    auth_request: auth_request.clone(),
+                    peers: peers.clone(),
+                    gateway_grant_policy_rev: gateway_grant_policy_rev.clone(),
+                    dns: DnsSubsystem {
+                        profile: Arc::new(RwLock::new(None)),
+                        pending_queries: Arc::new(PendingRequestTable::new(
+                            PENDING_REQUEST_TTL_MS,
+                        )),
+                        #[cfg(any(
+                            target_os = "windows",
+                            target_os = "linux",
+                            target_os = "macos"
+                        ))]
+                        last_interface: Arc::new(Mutex::new(None)),
+                        #[cfg(any(
+                            target_os = "windows",
+                            target_os = "linux",
+                            target_os = "macos"
+                        ))]
+                        applied_interface: Arc::new(Mutex::new(None)),
+                        #[cfg(any(
+                            target_os = "windows",
+                            target_os = "linux",
+                            target_os = "macos"
+                        ))]
+                        applied_profile: Arc::new(Mutex::new(None)),
+                    },
+                    exit_node: ExitNodeSubsystem {
+                        state: exit_node_state.clone(),
+                        route: crate::core::ExitNodeRoute::new(),
+                    },
+                    auth_pending_block_applied: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    pending_rename_requests: Arc::new(PendingRequestTable::new(
+                        PENDING_REQUEST_TTL_MS,
+                    )),
+                    current_device: current_device.clone(),
+                    manifest_authority: Arc::new(RwLock::new(
+                        crate::control::manifest_authority::ManifestAuthorityState::load_from_path(
+                            pin_dir.join("manifest-authority-state.json"),
+                        ),
+                    )),
+                    trusted_time: Arc::new(
+                        crate::control::trusted_time::TrustedTimeState::load_from_path(
+                            pin_dir.join("trusted-time.json"),
+                        ),
+                    ),
+                    peer_handshake: Arc::new(
+                        crate::data_plane::peer_handshake::PeerHandshakeManager::new(signing_key),
+                    ),
+                    data_plane_stats: stats.clone(),
+                    debug_watch: debug_watch.clone(),
+                    tun,
+                },
+                data_plane: DataPlaneRuntime {
+                    route_manager: route_manager.clone(),
+                    udp_channel,
+                    gateway_sessions,
+                    punch_coordinator: PunchCoordinator::new(),
+                },
+                control_session,
+                nat_test,
+            }
+        });
+        ServerPacketHandler::new(runtime.clone(), runtime.state.tun.writer(), callback)
+    }
+
+    #[test]
+    fn offline_cold_start_respects_register_callback_rejection() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-offline-cb-reject-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst = [0x55u8; 16];
+        let now_ms = 1_750_000_000_000i64;
+        let pub_key = vec![0x11u8; 32];
+        let register_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = build_test_handler(
+            "dev-self",
+            pub_key.clone(),
+            &dir,
+            TestRegisterCallback {
+                allow_register: false,
+                register_calls: register_calls.clone(),
+            },
+        );
+        handler
+            .runtime
+            .state
+            .manifest_authority
+            .write()
+            .activate_for_instance("ctrl-test", &inst)
+            .unwrap();
+
+        let mut self_member = crate::proto::message::ManifestMember::new();
+        self_member.device_id = "dev-self".into();
+        self_member.device_pub_key = pub_key;
+        self_member.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 2));
+        self_member.name = "node-1".into();
+        self_member.authorized_until_unix_ms = now_ms + 3600_000;
+
+        let mut cfg = crate::proto::message::ManifestNetworkConfig::new();
+        cfg.virtual_gateway = u32::from(Ipv4Addr::new(10, 26, 0, 1));
+        cfg.virtual_netmask = u32::from(Ipv4Addr::new(255, 255, 255, 0));
+        cfg.members.push(self_member);
+
+        let mut manifest = crate::proto::message::NetworkManifest::new();
+        manifest.issuer = "ctrl-test".into();
+        manifest.network_key = "sales.ms.net".into();
+        manifest.network_instance_id = inst.to_vec();
+        manifest.revision = 1;
+        manifest.issuance_seq = 1;
+        manifest.issued_at_unix_ms = now_ms - 1_000;
+        manifest.expires_at_unix_ms = now_ms + 3600_000;
+        manifest.config_payload = cfg.write_to_bytes().unwrap();
+
+        let staged = crate::control::manifest_shadow::StagedShadowManifest {
+            manifest,
+            config: cfg,
+            wire: vec![1, 2, 3],
+            signed_payload: vec![],
+        };
+
+        let started = handler.apply_offline_cold_start_staged(&staged, inst, now_ms);
+        assert!(!started, "offline cold start must fail when register callback returns false");
+        assert_eq!(register_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let cur = handler.runtime.state.current_device.load();
+        assert_eq!(cur.status, ConnectStatus::Connecting);
+        assert_eq!(cur.virtual_ip, Ipv4Addr::UNSPECIFIED);
+        assert!(handler
+            .runtime
+            .data_plane
+            .gateway_sessions
+            .current_grant_snapshot()
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_clock_rollback_evicts_established_offline_session_and_monotonic_deadline_holds() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-runtime-clock-rollback-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0_wall = 1_750_000_000_000i64;
+        let t0_mono = std::time::Instant::now();
+        let handler = build_test_handler(
+            "dev-self",
+            vec![0x11u8; 32],
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        assert!(handler
+            .runtime
+            .state
+            .trusted_time
+            .check_and_refresh_at(t0_wall, t0_mono));
+
+        // Simulate an established offline session with a 60s hard deadline.
+        let peer_id = crate::core::PeerIdentity::from_device_public_key(&[0x22u8; 32]);
+        let cipher = crate::cipher::Cipher::new_key([0x5au8; 32]).unwrap();
+        handler
+            .runtime
+            .state
+            .peers
+            .crypto
+            .install_peer_session_cipher_with_deadline_at(
+                peer_id.clone(),
+                cipher,
+                Some(t0_wall + 60_000),
+                t0_wall,
+                t0_mono,
+            );
+        crate::handle::change_status(
+            &handler.runtime.state.current_device,
+            ConnectStatus::Connected,
+        );
+        handler
+            .runtime
+            .control_session
+            .mark_offline_cold_start_active();
+
+        // Wall clock rolls back by 1 hour after 60s of monotonic elapsed time:
+        // 1) Monotonic hard deadline rejects the session even before watchdog runs.
+        let t1_mono = t0_mono + std::time::Duration::from_secs(60);
+        let rolled_back_wall = t0_wall - 3_600_000;
+        assert!(handler
+            .runtime
+            .state
+            .peers
+            .crypto
+            .current_cipher_at(&peer_id, rolled_back_wall, t1_mono)
+            .is_err());
+
+        // 2) Continuous clock watchdog detects rollback -> clock-untrusted -> isolates data plane.
+        assert!(!handler
+            .runtime
+            .state
+            .trusted_time
+            .check_and_refresh_at(rolled_back_wall, t1_mono));
+        assert!(handler.runtime.state.trusted_time.is_clock_untrusted());
+        handler.enforce_clock_untrusted_isolation();
+        assert_eq!(
+            handler.runtime.state.current_device.load().status,
+            ConnectStatus::Connecting
+        );
+        assert!(handler
+            .runtime
+            .state
+            .peers
+            .crypto
+            .current_cipher(&peer_id)
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_trusted_time_blocks_offline_cold_start_and_rejects_old_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-corrupt-tt-offline-reject-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst = [0x66u8; 16];
+        let pub_key = vec![0x11u8; 32];
+        let now_ms = crate::handle::now_time() as i64;
+
+        // 1. Prior online session persisted authority pin, v2 gateway grant, and trusted-time floor.
+        {
+            let mut auth = crate::control::manifest_authority::ManifestAuthorityState::load_from_path(
+                dir.join("manifest-authority-state.json"),
+            );
+            auth.activate_for_instance("ctrl-test", &inst).unwrap();
+
+            let mut claims = crate::proto::message::GatewayTicketClaims::new();
+            claims.issuer = "ctrl-test".into();
+            claims.network_instance_id = inst.to_vec();
+            claims.device_id = "dev-self".into();
+            claims.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 2));
+            claims.not_before_unix_ms = now_ms - 60_000;
+            claims.expire_unix_ms = now_ms + 3_600_000;
+            let mut signed = crate::proto::message::SignedGatewayTicket::new();
+            signed.alg = "ed25519-gateway-ticket-v1".into();
+            signed.claims = claims.write_to_bytes().unwrap();
+            let mut grant = crate::proto::message::GatewayAccessGrant::new();
+            grant.gateway_id = "gw-1".into();
+            grant.ticket = signed.write_to_bytes().unwrap();
+            grant.ticket_expire_unix_ms = now_ms + 3_600_000;
+            auth.persist_v2_gateway_grants(
+                "dev-self",
+                Ipv4Addr::new(10, 26, 0, 2),
+                &[grant],
+                1,
+                now_ms,
+            );
+
+            let tt = crate::control::trusted_time::TrustedTimeState::load_from_path(
+                dir.join("trusted-time.json"),
+            );
+            // Suppose floor was advanced past an old credential's expiry window.
+            tt.advance(now_ms + 7_200_000, true);
+        }
+
+        // 2. Corrupt trusted-time.json on disk before restart.
+        crate::util::private_files::write_private(
+            &dir.join("trusted-time.json"),
+            b"{corrupted-trusted-time",
+        )
+        .unwrap();
+
+        // 3. Restart -> offline cold start MUST fail closed and NEVER adopt old credentials,
+        //    even though wall clock (now_ms) is > MIN_SANE_UNIX_MS and old grant appears unexpired.
+        let register_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = build_test_handler(
+            "dev-self",
+            pub_key,
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: register_calls.clone(),
+            },
+        );
+        assert!(handler.runtime.state.trusted_time.is_persisted_state_corrupted());
+        assert!(handler.runtime.state.trusted_time.is_clock_untrusted());
+        assert!(
+            !handler.try_offline_cold_start(),
+            "corrupted trusted-time.json must block offline cold start"
+        );
+        assert_eq!(register_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let cur = handler.runtime.state.current_device.load();
+        assert_eq!(cur.status, ConnectStatus::Connecting);
+        assert_eq!(cur.virtual_ip, Ipv4Addr::UNSPECIFIED);
+        assert!(handler
+            .runtime
+            .data_plane
+            .gateway_sessions
+            .current_grant_snapshot()
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_manifest_does_not_clear_corrupted_trusted_time_or_clock_untrusted() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-rejected-manifest-keeps-corrupt-tt-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst_a = [0x77u8; 16];
+        let inst_b = [0x88u8; 16];
+        let pub_key = vec![0x11u8; 32];
+        let now_ms = crate::handle::now_time() as i64;
+
+        // Pre-seed a pinned authority state at rev=5, seq=5 and a corrupted trusted-time.json.
+        let pin = serde_json::json!({
+            "version": 1,
+            "issuer": "ctrl-test",
+            "network_key": "sales.ms.net",
+            "network_instance_id_hex": "77777777777777777777777777777777",
+            "revision_floor": 5,
+            "issuance_seq_floor": 5,
+        });
+        crate::util::private_files::write_private(
+            &dir.join("manifest-authority-state.json"),
+            &serde_json::to_vec(&pin).unwrap(),
+        )
+        .unwrap();
+        crate::util::private_files::write_private(
+            &dir.join("trusted-time.json"),
+            b"{corrupted",
+        )
+        .unwrap();
+
+        let handler = build_test_handler(
+            "dev-self",
+            pub_key,
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        // Simulate online Control connection so only manifest acceptance should guard recovery.
+        handler.runtime.control_session.mark_control_online();
+        assert!(handler.runtime.state.trusted_time.is_persisted_state_corrupted());
+        assert!(handler.runtime.state.trusted_time.is_clock_untrusted());
+
+        let mk_staged = |inst: [u8; 16], rev: u64, seq: u64, include_self: bool| {
+            let mut cfg = crate::proto::message::ManifestNetworkConfig::new();
+            cfg.virtual_gateway = u32::from(Ipv4Addr::new(10, 26, 0, 1));
+            cfg.virtual_netmask = u32::from(Ipv4Addr::new(255, 255, 255, 0));
+            if include_self {
+                let mut m = crate::proto::message::ManifestMember::new();
+                m.device_id = "dev-self".into();
+                m.device_pub_key = vec![0x11u8; 32];
+                m.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 2));
+                m.name = "node-1".into();
+                m.authorized_until_unix_ms = now_ms + 3_600_000;
+                cfg.members.push(m);
+            }
+            let mut manifest = crate::proto::message::NetworkManifest::new();
+            manifest.issuer = "ctrl-test".into();
+            manifest.network_key = "sales.ms.net".into();
+            manifest.network_instance_id = inst.to_vec();
+            manifest.revision = rev;
+            manifest.issuance_seq = seq;
+            manifest.issued_at_unix_ms = now_ms;
+            manifest.expires_at_unix_ms = now_ms + 3_600_000;
+            manifest.config_payload = cfg.write_to_bytes().unwrap();
+            crate::control::manifest_shadow::StagedShadowManifest {
+                manifest,
+                config: cfg,
+                wire: vec![1, 2, 3],
+                signed_payload: vec![],
+            }
+        };
+
+        // 1. Wrong instance ID -> rejected; corrupted & clock_untrusted MUST stay true!
+        let wrong_inst = mk_staged(inst_b, 6, 6, true);
+        let res = handler.apply_authoritative_manifest(
+            &wrong_inst,
+            crate::control::manifest_shadow::ManifestEnvelopeSource::OnlineControl,
+        );
+        assert_eq!(
+            res.outcome,
+            crate::control::manifest_shadow::VerifiedManifestApplyOutcome::RetryableFailure
+        );
+        assert!(!res.trusted_time_reconciled);
+        assert!(handler.runtime.state.trusted_time.is_persisted_state_corrupted());
+        assert!(handler.runtime.state.trusted_time.is_clock_untrusted());
+
+        // 2. Rolled-back version (rev=4 < floor 5) -> rejected; corrupted & clock_untrusted MUST stay true!
+        let rolled_back = mk_staged(inst_a, 4, 4, true);
+        let res = handler.apply_authoritative_manifest(
+            &rolled_back,
+            crate::control::manifest_shadow::ManifestEnvelopeSource::OnlineControl,
+        );
+        assert_eq!(
+            res.outcome,
+            crate::control::manifest_shadow::VerifiedManifestApplyOutcome::RetryableFailure
+        );
+        assert!(!res.trusted_time_reconciled);
+        assert!(handler.runtime.state.trusted_time.is_persisted_state_corrupted());
+        assert!(handler.runtime.state.trusted_time.is_clock_untrusted());
+
+        // 3. Accepted online manifest for pinned instance above floor (rev=6, seq=6,
+        //    here self-revoked with persisted floor) -> reconciles trusted-time!
+        let accepted = mk_staged(inst_a, 6, 6, false);
+        let res = handler.apply_authoritative_manifest(
+            &accepted,
+            crate::control::manifest_shadow::ManifestEnvelopeSource::OnlineControl,
+        );
+        assert_eq!(
+            res.outcome,
+            crate::control::manifest_shadow::VerifiedManifestApplyOutcome::BlockedByRevocation {
+                floor_persisted: true
+            }
+        );
+        assert!(res.trusted_time_reconciled);
+        assert!(!handler.runtime.state.trusted_time.is_persisted_state_corrupted());
+        assert!(!handler.runtime.state.trusted_time.is_clock_untrusted());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_catchup_manifest_cannot_clear_corrupted_trusted_time_even_when_control_online() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-peer-catchup-keeps-corrupt-tt-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst = [0x99u8; 16];
+        let self_pub = vec![0x11u8; 32];
+        let peer_pub = vec![0x22u8; 32];
+        let now_ms = crate::handle::now_time() as i64;
+
+        let pin = serde_json::json!({
+            "version": 1,
+            "issuer": "ctrl-test",
+            "network_key": "sales.ms.net",
+            "network_instance_id_hex": "99999999999999999999999999999999",
+            "revision_floor": 5,
+            "issuance_seq_floor": 5,
+        });
+        crate::util::private_files::write_private(
+            &dir.join("manifest-authority-state.json"),
+            &serde_json::to_vec(&pin).unwrap(),
+        )
+        .unwrap();
+        crate::util::private_files::write_private(
+            &dir.join("trusted-time.json"),
+            b"{corrupted-trusted-time",
+        )
+        .unwrap();
+
+        let handler = build_test_handler(
+            "dev-self",
+            self_pub.clone(),
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        // Pre-populate matching local VIP/mask/gw so system config sync does not need a real TUN.
+        let mut dev = CurrentDeviceInfo::new0();
+        dev.update(
+            Ipv4Addr::new(10, 26, 0, 2),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(10, 26, 0, 1),
+        );
+        dev.virtual_ip = Ipv4Addr::new(10, 26, 0, 2);
+        dev.virtual_netmask = Ipv4Addr::new(255, 255, 255, 0);
+        dev.virtual_gateway = Ipv4Addr::new(10, 26, 0, 1);
+        handler.runtime.state.current_device.store(dev);
+
+        // Control IS concurrently online!
+        handler.runtime.control_session.mark_control_online();
+        assert!(handler.runtime.control_session.is_control_online());
+        assert!(handler.runtime.state.trusted_time.is_persisted_state_corrupted());
+        assert!(handler.runtime.state.trusted_time.is_clock_untrusted());
+
+        let mut cfg = crate::proto::message::ManifestNetworkConfig::new();
+        cfg.virtual_gateway = u32::from(Ipv4Addr::new(10, 26, 0, 1));
+        cfg.virtual_netmask = u32::from(Ipv4Addr::new(255, 255, 255, 0));
+        let mut self_m = crate::proto::message::ManifestMember::new();
+        self_m.device_id = "dev-self".into();
+        self_m.device_pub_key = self_pub;
+        self_m.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 2));
+        self_m.name = "node-1".into();
+        self_m.authorized_until_unix_ms = now_ms + 3_600_000;
+        let mut peer_m = crate::proto::message::ManifestMember::new();
+        peer_m.device_id = "dev-peer".into();
+        peer_m.device_pub_key = peer_pub;
+        peer_m.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 3));
+        peer_m.name = "node-2".into();
+        peer_m.authorized_until_unix_ms = now_ms + 3_600_000;
+        cfg.members.push(self_m);
+        cfg.members.push(peer_m);
+
+        let mut manifest = crate::proto::message::NetworkManifest::new();
+        manifest.issuer = "ctrl-test".into();
+        manifest.network_key = "sales.ms.net".into();
+        manifest.network_instance_id = inst.to_vec();
+        manifest.revision = 6;
+        manifest.issuance_seq = 6;
+        manifest.issued_at_unix_ms = now_ms;
+        manifest.expires_at_unix_ms = now_ms + 3_600_000;
+        manifest.config_payload = cfg.write_to_bytes().unwrap();
+
+        let staged = crate::control::manifest_shadow::StagedShadowManifest {
+            manifest,
+            config: cfg,
+            wire: vec![1, 2, 3],
+            signed_payload: vec![],
+        };
+
+        // Valid, authorized manifest from PeerCatchup while Control is online:
+        // manifest applies, but MUST NOT clear corrupted_persisted_state or clock_untrusted!
+        let peer_res = handler.apply_authoritative_manifest(
+            &staged,
+            crate::control::manifest_shadow::ManifestEnvelopeSource::PeerCatchup,
+        );
+        assert_eq!(
+            peer_res.outcome,
+            crate::control::manifest_shadow::VerifiedManifestApplyOutcome::Applied
+        );
+        assert!(!peer_res.trusted_time_reconciled);
+        assert!(handler.runtime.state.peers.contains(&Ipv4Addr::new(10, 26, 0, 3)));
+        assert!(
+            handler.runtime.state.trusted_time.is_persisted_state_corrupted(),
+            "PeerCatchup manifest must NOT clear corrupted trusted-time even while Control is online"
+        );
+        assert!(
+            handler.runtime.state.trusted_time.is_clock_untrusted(),
+            "PeerCatchup manifest must NOT clear clock_untrusted even while Control is online"
+        );
+
+        // Once OnlineControl itself delivers/confirms the exact accepted manifest,
+        // trusted-time reconciles cleanly.
+        let ctrl_res = handler.apply_authoritative_manifest(
+            &staged,
+            crate::control::manifest_shadow::ManifestEnvelopeSource::OnlineControl,
+        );
+        assert_eq!(
+            ctrl_res.outcome,
+            crate::control::manifest_shadow::VerifiedManifestApplyOutcome::Applied
+        );
+        assert!(ctrl_res.trusted_time_reconciled);
+        assert!(!handler.runtime.state.trusted_time.is_persisted_state_corrupted());
+        assert!(!handler.runtime.state.trusted_time.is_clock_untrusted());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn online_reconcile_with_lagging_clock_keeps_blocking_until_clock_syncs_without_new_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-online-reconcile-lag-clock-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst = [0xabu8; 16];
+        let self_pub = vec![0x11u8; 32];
+        let peer_pub = vec![0x22u8; 32];
+        let now_ms = crate::handle::now_time() as i64;
+        // Persisted floor is 30 minutes ahead of current local wall clock (> 5m skew tolerance),
+        // representing a local clock that rolled back / lags behind trusted time.
+        let future_floor = now_ms + 30 * 60_000;
+
+        let pin = serde_json::json!({
+            "version": 1,
+            "issuer": "ctrl-test",
+            "network_key": "sales.ms.net",
+            "network_instance_id_hex": "abababababababababababababababab",
+            "revision_floor": 1,
+            "issuance_seq_floor": 1,
+        });
+        crate::util::private_files::write_private(
+            &dir.join("manifest-authority-state.json"),
+            &serde_json::to_vec(&pin).unwrap(),
+        )
+        .unwrap();
+        let tt_doc = serde_json::json!({
+            "version": 1,
+            "trusted_floor_unix_ms": future_floor,
+        });
+        crate::util::private_files::write_private(
+            &dir.join("trusted-time.json"),
+            &serde_json::to_vec(&tt_doc).unwrap(),
+        )
+        .unwrap();
+
+        let handler = build_test_handler(
+            "dev-self",
+            self_pub.clone(),
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        let mut dev = CurrentDeviceInfo::new0();
+        dev.update(
+            Ipv4Addr::new(10, 26, 0, 2),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(10, 26, 0, 1),
+        );
+        dev.virtual_ip = Ipv4Addr::new(10, 26, 0, 2);
+        dev.virtual_netmask = Ipv4Addr::new(255, 255, 255, 0);
+        dev.virtual_gateway = Ipv4Addr::new(10, 26, 0, 1);
+        handler.runtime.state.current_device.store(dev);
+        handler.runtime.control_session.mark_control_online();
+
+        // Lagging local clock fails check_and_refresh -> clock_untrusted = true.
+        assert!(!handler.runtime.state.trusted_time.check_and_refresh(now_ms));
+        assert!(handler.runtime.state.trusted_time.is_clock_untrusted());
+
+        let mut cfg = crate::proto::message::ManifestNetworkConfig::new();
+        cfg.virtual_gateway = u32::from(Ipv4Addr::new(10, 26, 0, 1));
+        cfg.virtual_netmask = u32::from(Ipv4Addr::new(255, 255, 255, 0));
+        let mut self_m = crate::proto::message::ManifestMember::new();
+        self_m.device_id = "dev-self".into();
+        self_m.device_pub_key = self_pub;
+        self_m.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 2));
+        self_m.name = "node-1".into();
+        self_m.authorized_until_unix_ms = future_floor + 3_600_000;
+        let mut peer_m = crate::proto::message::ManifestMember::new();
+        peer_m.device_id = "dev-peer".into();
+        peer_m.device_pub_key = peer_pub;
+        peer_m.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 3));
+        peer_m.name = "node-2".into();
+        peer_m.authorized_until_unix_ms = future_floor + 3_600_000;
+        cfg.members.push(self_m);
+        cfg.members.push(peer_m);
+
+        let mut manifest = crate::proto::message::NetworkManifest::new();
+        manifest.issuer = "ctrl-test".into();
+        manifest.network_key = "sales.ms.net".into();
+        manifest.network_instance_id = inst.to_vec();
+        manifest.revision = 2;
+        manifest.issuance_seq = 2;
+        manifest.issued_at_unix_ms = now_ms - 60_000;
+        manifest.expires_at_unix_ms = future_floor + 3_600_000;
+        manifest.config_payload = cfg.write_to_bytes().unwrap();
+
+        let staged = crate::control::manifest_shadow::StagedShadowManifest {
+            manifest,
+            config: cfg,
+            wire: vec![1, 2, 3],
+            signed_payload: vec![],
+        };
+
+        // Online Control delivers valid rev=2 -> floor file reconciliation succeeds,
+        // but local wall clock still lags behind future_floor (>5m), so clock_untrusted
+        // MUST stay true and peer handshake initiation MUST remain blocked!
+        let res = handler.apply_authoritative_manifest(
+            &staged,
+            crate::control::manifest_shadow::ManifestEnvelopeSource::OnlineControl,
+        );
+        assert_eq!(
+            res.outcome,
+            crate::control::manifest_shadow::VerifiedManifestApplyOutcome::Applied
+        );
+        assert!(res.trusted_time_reconciled);
+        assert!(!handler.runtime.state.trusted_time.is_persisted_state_corrupted());
+        assert!(
+            handler.runtime.state.trusted_time.is_clock_untrusted(),
+            "online reconcile must NOT clear clock_untrusted while local wall clock lags beyond tolerance"
+        );
+        // Peer handshake initiation must be blocked while clock_untrusted is true.
+        let peer_vip = Ipv4Addr::new(10, 26, 0, 3);
+        handler.runtime.initiate_peer_handshake(peer_vip, true);
+        assert!(
+            handler
+                .runtime
+                .state
+                .peer_handshake
+                .poll_retransmits(std::time::Instant::now() + std::time::Duration::from_secs(1))
+                .is_empty(),
+            "peer handshake must stay blocked while clock_untrusted is true"
+        );
+
+        // Local clock syncs up to future_floor (no restart, no new Manifest version):
+        // clock_untrusted clears automatically and peer handshake is unblocked!
+        assert!(handler
+            .runtime
+            .state
+            .trusted_time
+            .check_and_refresh(future_floor));
+        assert!(!handler.runtime.state.trusted_time.is_clock_untrusted());
+        handler.runtime.initiate_peer_handshake(peer_vip, true);
+        assert!(
+            !handler
+                .runtime
+                .state
+                .peer_handshake
+                .poll_retransmits(std::time::Instant::now() + std::time::Duration::from_secs(1))
+                .is_empty(),
+            "peer handshake must proceed automatically after clock sync without restart or new manifest"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

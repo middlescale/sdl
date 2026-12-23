@@ -184,6 +184,8 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     break;
                 }
             }
+            let was_control_offline = !self.runtime.control_session.is_control_online();
+            self.runtime.control_session.mark_control_online();
             self.runtime
                 .data_plane
                 .gateway_sessions
@@ -200,7 +202,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                         format!("{:?}", e),
                     ));
                 }
-            } else if old.status.offline() {
+            } else if was_control_offline {
                 self.runtime.force_apply_dns_profile(&self.callback);
             }
             self.set_device_info_list(device_list_update);
@@ -220,13 +222,13 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             }
             self.runtime
                 .control_session
-                .request_punch_status_report_with_nat_ready(if old.status.offline() {
+                .request_punch_status_report_with_nat_ready(if was_control_offline {
                     crate::proto::message::PunchTriggerReason::PunchTriggerReconnectRecovery
                 } else {
                     crate::proto::message::PunchTriggerReason::PunchTriggerStatusUpdate
                 });
             if should_refresh_gateway_grant_after_registration(
-                old.status.offline(),
+                was_control_offline,
                 has_gateway_grants(
                     &response.gateway_access_grants,
                     response.gateway_access_grant.as_ref(),
@@ -252,7 +254,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     }
                 }
             }
-            if old.status.offline() {
+            if was_control_offline {
                 self.callback.success();
             }
             drop(_device_list_update_guard);

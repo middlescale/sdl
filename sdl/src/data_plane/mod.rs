@@ -1,5 +1,7 @@
 pub mod gateway_session;
+pub mod manifest_reassembly;
 pub mod peer_crypto;
+pub mod peer_handshake;
 pub mod route;
 pub mod route_manager;
 pub mod route_state;

@@ -161,6 +161,11 @@ impl ClientPacketHandler {
                         )
                     },
                 );
+                // Rekey trigger (P2-04): decryption failure in authority mode initiates a
+                // rate-limited Noise_XX re-handshake so a restarted peer recovers automatically.
+                if self.runtime.state.manifest_authority.read().is_enabled() {
+                    self.runtime.initiate_peer_handshake(*peer_ip, false);
+                }
                 Ok(false)
             }
         }
@@ -307,6 +312,29 @@ impl PacketHandler for ClientPacketHandler {
         current_device: &CurrentDeviceInfo,
     ) -> anyhow::Result<()> {
         let source = net_packet.source();
+        // Phase 2 restricted peer handshake entry (§6.2 & §6.3):
+        // Handled BEFORE decrypt_by_route and unknown-peer drop, strictly rate-limited
+        // and length-capped, and NEVER allowed to write TUN, forward business traffic,
+        // or publish confirmed routes.
+        if net_packet.protocol() == Protocol::Control {
+            let sub_proto = control_packet::Protocol::from(net_packet.transport_protocol());
+            if matches!(
+                sub_proto,
+                control_packet::Protocol::PeerHandshakeInit
+                    | control_packet::Protocol::PeerHandshakeResp
+                    | control_packet::Protocol::PeerHandshakeConfirm
+                    | control_packet::Protocol::PeerHandshakeAck
+                    | control_packet::Protocol::PeerManifestChunk
+            ) {
+                self.handle_restricted_peer_handshake(
+                    current_device,
+                    sub_proto,
+                    source,
+                    net_packet.payload(),
+                );
+                return Ok(());
+            }
+        }
         // RecvDataHandler has already rejected gateway-sourced packets unless
         // they arrived through the authenticated gateway receive path.
         let is_peer = !current_device.is_gateway_vip(&source);
@@ -388,6 +416,135 @@ impl PacketHandler for ClientPacketHandler {
 }
 
 impl ClientPacketHandler {
+    fn handle_restricted_peer_handshake(
+        &self,
+        current_device: &CurrentDeviceInfo,
+        sub_proto: control_packet::Protocol,
+        source: Ipv4Addr,
+        payload: &[u8],
+    ) {
+        if current_device.virtual_ip == Ipv4Addr::UNSPECIFIED
+            || source == current_device.virtual_ip
+            || self.runtime.state.trusted_time.is_clock_untrusted()
+        {
+            return;
+        }
+        let ctx = {
+            self.runtime
+                .state
+                .manifest_authority
+                .read()
+                .handshake_context(&self.runtime.config.device_id, current_device.virtual_ip)
+        };
+        let Some(ctx) = ctx else {
+            return;
+        };
+        let now_ms = crate::handle::now_time() as i64;
+        let now = std::time::Instant::now();
+        let outcome = match sub_proto {
+            control_packet::Protocol::PeerHandshakeInit => self
+                .runtime
+                .state
+                .peer_handshake
+                .handle_init(&ctx, source, payload, now_ms, now),
+            control_packet::Protocol::PeerHandshakeResp => self
+                .runtime
+                .state
+                .peer_handshake
+                .handle_resp(&ctx, source, payload, now_ms, now),
+            control_packet::Protocol::PeerHandshakeConfirm => self
+                .runtime
+                .state
+                .peer_handshake
+                .handle_confirm(&ctx, source, payload, now_ms, now),
+            control_packet::Protocol::PeerHandshakeAck => self
+                .runtime
+                .state
+                .peer_handshake
+                .handle_ack(&ctx, source, payload, now),
+            control_packet::Protocol::PeerManifestChunk => self
+                .runtime
+                .state
+                .peer_handshake
+                .handle_manifest_chunk(&ctx, source, payload, now),
+            _ => return,
+        };
+        match outcome {
+            Ok(step) => {
+                for pkt in step.outbound {
+                    self.runtime.send_outbound_handshake_packet(pkt);
+                }
+                if let Some(est) = step.established {
+                    match crate::cipher::Cipher::new_key(est.session_key) {
+                        Ok(cipher) => {
+                            self.runtime
+                                .state
+                                .peers
+                                .crypto
+                                .install_peer_session_cipher_with_deadline(
+                                    est.peer_identity,
+                                    cipher,
+                                    Some(est.hard_deadline_unix_ms),
+                                );
+                            self.runtime
+                                .state
+                                .peers
+                                .table
+                                .write()
+                                .mark_peer_online(&est.peer_vip);
+                            log::info!(
+                                "Noise_XX peer handshake established BusinessAuthorized session cipher for peer={} hard_deadline_ms={}",
+                                est.peer_vip,
+                                est.hard_deadline_unix_ms
+                            );
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "failed to construct peer session cipher for {}: {:?}",
+                                est.peer_vip,
+                                err
+                            );
+                        }
+                    }
+                }
+                if let Some((peer_vip, envelope_wire)) = step.reassembled_manifest {
+                    log::info!(
+                        "received §6.3 catch-up manifest from peer={} ({} bytes); submitting for §4 verification",
+                        peer_vip,
+                        envelope_wire.len()
+                    );
+                    // Trigger a fresh handshake strictly AFTER the catch-up manifest
+                    // has been verified, persisted, and applied by the worker.
+                    let runtime = self.runtime.clone();
+                    self.runtime.control_session.receive_peer_catchup_manifest(
+                        &envelope_wire,
+                        Box::new(move |outcome| {
+                            if outcome
+                                == crate::control::manifest_shadow::VerifiedManifestApplyOutcome::Applied
+                            {
+                                runtime.initiate_peer_handshake(peer_vip, true);
+                            } else {
+                                log::debug!(
+                                    "skipping post-catchup peer handshake for {} because manifest apply outcome was {:?}",
+                                    peer_vip,
+                                    outcome
+                                );
+                            }
+                        }),
+                    );
+                }
+            }
+            Err(reason) => {
+                log::debug!(
+                    "restricted peer handshake {:?} from {} rejected: {}",
+                    sub_proto,
+                    source,
+                    reason
+                );
+            }
+        }
+    }
+
     fn activate_peer_for_payload(&self, peer_ip: Ipv4Addr) {
         if self
             .runtime

@@ -1,6 +1,6 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -94,6 +94,8 @@ pub struct ControlSession {
     reconnect_failure_count: Arc<std::sync::atomic::AtomicU32>,
     last_registration_reject_handshake_at_ms: Arc<AtomicU64>,
     last_device_auth_retry_at_ms: Arc<AtomicU64>,
+    control_online: Arc<AtomicBool>,
+    offline_data_plane_active: Arc<AtomicBool>,
 }
 
 impl ControlSession {
@@ -155,7 +157,33 @@ impl ControlSession {
             reconnect_failure_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             last_registration_reject_handshake_at_ms: Arc::new(AtomicU64::new(0)),
             last_device_auth_retry_at_ms: Arc::new(AtomicU64::new(0)),
+            control_online: Arc::new(AtomicBool::new(false)),
+            offline_data_plane_active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn mark_control_online(&self) {
+        self.control_online.store(true, Ordering::Relaxed);
+        self.offline_data_plane_active
+            .store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mark_control_offline(&self) {
+        self.control_online.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mark_offline_cold_start_active(&self) {
+        self.offline_data_plane_active
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn clear_offline_cold_start_active(&self) {
+        self.offline_data_plane_active
+            .store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_control_online(&self) -> bool {
+        self.control_online.load(Ordering::Relaxed)
     }
 
     pub fn current_device(&self) -> CurrentDeviceInfo {
@@ -316,11 +344,21 @@ impl ControlSession {
         call: &Call,
         connect_count: &mut usize,
     ) -> io::Result<()> {
-        let current_device = self.data_plane.current_device();
-        if current_device.status.offline() {
+        if !self.is_control_online() {
             *connect_count += 1;
             self.resolve_and_update_server_addr();
-            call.connect(ConnectInfo::new(*connect_count, self.channel.server_addr()));
+            let server_addr = self.channel.server_addr();
+            if server_addr.ip().is_unspecified() || server_addr.port() == 0 {
+                self.record_reconnect_failure();
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!(
+                        "control address {} is currently unresolved",
+                        self.config.server_addr
+                    ),
+                ));
+            }
+            call.connect(ConnectInfo::new(*connect_count, server_addr));
             log::info!("发送握手请求,{:?}", self.config);
             if let Err(e) = self.send_handshake() {
                 log::warn!("{:?}", e);
@@ -358,18 +396,22 @@ impl ControlSession {
     }
 
     fn force_reconnect_without_callback(&self, reason: String) -> bool {
-        if self.current_device().status.offline() {
+        let was_online = self.control_online.swap(false, Ordering::Relaxed);
+        let offline_data_plane = self.offline_data_plane_active.load(Ordering::Relaxed);
+        if !was_online && (offline_data_plane || self.current_device().status.offline()) {
             return false;
         }
         self.last_control_packet_at_ms.store(0, Ordering::Relaxed);
         self.unanswered_heartbeats.store(0, Ordering::Relaxed);
         self.channel.reset_connection();
-        self.data_plane
-            .change_connection_status(ConnectStatus::Connecting);
-        self.data_plane.reset_peer_epoch();
-        self.data_plane
-            .gateway_grant_policy_rev
-            .store(0, Ordering::Relaxed);
+        if !offline_data_plane {
+            self.data_plane
+                .change_connection_status(ConnectStatus::Connecting);
+            self.data_plane.reset_peer_epoch();
+            self.data_plane
+                .gateway_grant_policy_rev
+                .store(0, Ordering::Relaxed);
+        }
         self.clear_negotiated_capabilities();
         self.data_plane.route_manager.clear_peer(&CONTROL_VIP);
         log::warn!("{reason}");
@@ -394,16 +436,22 @@ impl ControlSession {
         let mut last_periodic_repunch_target = None;
         let mut last_mapping_report_at: Option<Instant> = None;
         loop {
-            let current_device = self.current_device();
-            if current_device.status.offline() {
+            if !self.is_control_online() {
                 let reconnect_delay = self.reconnect_delay();
                 if last_connect_at.elapsed() >= reconnect_delay {
                     last_connect_at = Instant::now();
                     if let Err(e) = self.maintain_connection(&call, &mut connect_count) {
-                        call.error(ErrorInfo::new_msg(
-                            ErrorType::Disconnect,
-                            format!("connect:{},error:{:?}", self.channel.server_addr(), e),
-                        ));
+                        if !self.offline_data_plane_active.load(Ordering::Relaxed) {
+                            call.error(ErrorInfo::new_msg(
+                                ErrorType::Disconnect,
+                                format!("connect:{},error:{:?}", self.channel.server_addr(), e),
+                            ));
+                        } else {
+                            log::debug!(
+                                "control reconnect deferred during offline cold start: {:?}",
+                                e
+                            );
+                        }
                     }
                 }
                 if stop_receiver
@@ -784,10 +832,46 @@ impl ControlSession {
         }
     }
 
-    pub(crate) fn receive_shadow_manifest(&self, wire: &[u8]) {
-        if self.shadow_enabled() {
-            self.shadow.receive_envelope(wire.to_vec());
+    pub(crate) fn receive_control_shadow_manifest(&self, wire: &[u8]) {
+        if super::manifest_shadow::pilot_enabled() {
+            self.shadow.receive_envelope(
+                wire.to_vec(),
+                super::manifest_shadow::ManifestEnvelopeSource::OnlineControl,
+                None,
+            );
         }
+    }
+
+    pub(crate) fn receive_peer_catchup_manifest(
+        &self,
+        wire: &[u8],
+        on_complete: super::manifest_shadow::EnvelopeCompleteCallback,
+    ) {
+        if super::manifest_shadow::pilot_enabled() {
+            self.shadow.receive_envelope(
+                wire.to_vec(),
+                super::manifest_shadow::ManifestEnvelopeSource::PeerCatchup,
+                Some(on_complete),
+            );
+        } else {
+            on_complete(super::manifest_shadow::VerifiedManifestApplyOutcome::RetryableFailure);
+        }
+    }
+
+    pub(crate) fn seed_offline_manifest_scope(&self, network_key: String, instance_id: [u8; 16]) {
+        self.shadow.seed_offline_scope(network_key, instance_id);
+    }
+
+    pub(crate) fn load_persisted_manifest_for_cold_start(
+        &self,
+        issuer: &str,
+        network_key: &str,
+        instance_id: &[u8; 16],
+        now_ms: i64,
+    ) -> Result<Option<super::manifest_shadow::StagedShadowManifest>, super::manifest_shadow::ShadowVerifyError>
+    {
+        self.shadow
+            .load_persisted_for_cold_start(issuer, network_key, instance_id, now_ms)
     }
 
     pub fn manifest_shadow_snapshot(&self) -> Option<serde_json::Value> {
@@ -1094,6 +1178,12 @@ fn handshake_request_packet() -> io::Result<NetPacket<Vec<u8>>> {
         request
             .capabilities
             .push(super::manifest_authority::MANIFEST_AUTHORITY_CAPABILITY.into());
+        request
+            .capabilities
+            .push(super::manifest_authority::OFFLINE_COLD_START_CAPABILITY.into());
+        request
+            .capabilities
+            .push(crate::data_plane::peer_handshake::PEER_HANDSHAKE_NOISE_XX_CAPABILITY.into());
     }
     request
         .capabilities
@@ -1137,6 +1227,9 @@ fn next_periodic_repunch_target(
 }
 
 fn try_refresh_gateway_grant(control_session: &ControlSession, gateway_sessions: &GatewaySessions) {
+    if !control_session.is_control_online() {
+        return;
+    }
     let current_device = control_session.current_device();
     if !current_device.status.online() {
         return;

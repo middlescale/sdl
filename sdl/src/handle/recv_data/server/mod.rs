@@ -109,8 +109,8 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         let cb_handler = handler.clone();
         runtime
             .control_session
-            .set_on_verified_manifest(Arc::new(move |staged| {
-                cb_handler.apply_authoritative_manifest(staged)
+            .set_on_verified_manifest(Arc::new(move |staged, source| {
+                cb_handler.apply_authoritative_manifest(staged, source)
             }));
         handler
     }
@@ -377,7 +377,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             service_packet::Protocol::ManifestShadowResponse => {
                 self.runtime
                     .control_session
-                    .receive_shadow_manifest(net_packet.payload());
+                    .receive_control_shadow_manifest(net_packet.payload());
             }
             service_packet::Protocol::DeviceAuthAck => {
                 self.handle_device_auth_ack(current_device, net_packet, endpoint)?
@@ -419,8 +419,8 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         Ok(())
     }
 
-    fn register(&self, current_device: &CurrentDeviceInfo) -> anyhow::Result<()> {
-        if current_device.status.online() {
+    fn register(&self, _current_device: &CurrentDeviceInfo) -> anyhow::Result<()> {
+        if self.runtime.control_session.is_control_online() {
             log::info!("已连接的不需要注册，{:?}", self.runtime.config);
             return Ok(());
         }
@@ -439,6 +439,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 self.callback.error(err);
             }
             InErrorPacket::Disconnect => {
+                self.runtime.control_session.mark_control_offline();
                 crate::handle::change_status(
                     &self.runtime.state.current_device,
                     ConnectStatus::Connecting,

@@ -120,6 +120,10 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
         }
     }
 
+    pub(crate) fn start_offline_cold_start_if_pinned(&self, stop_manager: crate::util::StopManager) {
+        self.server.start_offline_cold_start_if_pinned(stop_manager);
+    }
+
     fn handle0(
         &self,
         buf: &mut [u8],

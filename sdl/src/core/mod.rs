@@ -205,7 +205,23 @@ impl Config {
 
         let mut server_address = "0.0.0.0:0".parse().unwrap();
         if _query_dns {
-            server_address = address_choose(dns_query_all(control_addr.authority())?)?;
+            match dns_query_all(control_addr.authority()).and_then(address_choose) {
+                Ok(addr) => server_address = addr,
+                Err(err) => {
+                    if crate::control::manifest_authority::ManifestAuthorityState::load_from_env()
+                        .pinned_scope()
+                        .is_some()
+                    {
+                        log::warn!(
+                            "control address {} unresolved during startup ({}); proceeding with deferred resolution for offline cold start",
+                            control_addr.authority(),
+                            err
+                        );
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         }
         #[cfg(feature = "port_mapping")]
         let port_mapping_list = crate::port_mapping::convert(port_mapping_list)?;

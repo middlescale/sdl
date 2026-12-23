@@ -3,15 +3,24 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
+use protobuf::Message;
+
 use crate::control::manifest_shadow::StagedShadowManifest;
 use crate::core::{PeerIdentity, PeerInfo, PeerStatus};
-use crate::proto::message::{ChannelMode, DeviceInfo, ManifestMember, ManifestNetworkConfig};
+use crate::data_plane::peer_handshake::HandshakeManifestContext;
+use crate::proto::message::{
+    ChannelMode, DeviceInfo, GatewayAccessGrant, GatewayTicketClaims, ManifestMember,
+    ManifestNetworkConfig, SignedGatewayTicket,
+};
 use crate::DnsProfile;
 
 pub(crate) const MANIFEST_AUTHORITY_CAPABILITY: &str = "manifest_authority_v1";
 pub(crate) const GATEWAY_TICKET_V2_CAPABILITY: &str = "gateway_ticket_v2";
+pub(crate) const OFFLINE_COLD_START_CAPABILITY: &str = "offline_cold_start_v1";
 const AUTHORITY_PIN_FILE_NAME: &str = "manifest-authority-state.json";
+const GATEWAY_GRANTS_FILE_NAME: &str = "gateway-grants.json";
 const AUTHORITY_PIN_VERSION: u64 = 1;
+const GATEWAY_GRANTS_CACHE_VERSION: u64 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DynamicPeerOverlay {
@@ -34,6 +43,7 @@ pub(crate) struct AuthoritativeManifestSnapshot {
     pub(crate) expires_at_unix_ms: i64,
     pub(crate) config: ManifestNetworkConfig,
     pub(crate) raw_config_payload: Vec<u8>,
+    pub(crate) raw_envelope_wire: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -72,10 +82,12 @@ pub(crate) enum AuthorityApplyPlan {
 pub(crate) struct ManifestAuthorityState {
     enabled: bool,
     pinned_issuer: Option<String>,
+    pinned_network_key: Option<String>,
     pinned_instance_id: Option<Vec<u8>>,
     revision_floor: u64,
     issuance_seq_floor: u64,
     persist_path: Option<PathBuf>,
+    grants_cache_path: Option<PathBuf>,
     active: Option<AuthoritativeManifestSnapshot>,
     self_revoked: bool,
     system_config_sync_pending: bool,
@@ -102,8 +114,10 @@ impl ManifestAuthorityState {
     }
 
     pub(crate) fn load_from_path(path: PathBuf) -> Self {
+        let grants_cache_path = path.parent().map(|d| d.join(GATEWAY_GRANTS_FILE_NAME));
         let mut st = Self {
             persist_path: Some(path.clone()),
+            grants_cache_path,
             ..Self::default()
         };
         if !path.exists() {
@@ -137,6 +151,11 @@ impl ManifestAuthorityState {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let network_key = pin
+            .get("network_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let inst_hex = pin
             .get("network_instance_id_hex")
             .and_then(|v| v.as_str())
@@ -166,10 +185,177 @@ impl ManifestAuthorityState {
         };
         st.enabled = true;
         st.pinned_issuer = Some(issuer);
+        if !network_key.is_empty() {
+            st.pinned_network_key = Some(network_key);
+        }
         st.pinned_instance_id = Some(inst_bytes);
         st.revision_floor = revision_floor;
         st.issuance_seq_floor = issuance_seq_floor;
         st
+    }
+
+    pub(crate) fn pinned_scope(&self) -> Option<(String, Option<String>, [u8; 16])> {
+        let issuer = self.pinned_issuer.clone()?;
+        let inst: [u8; 16] = self.pinned_instance_id.as_ref()?.as_slice().try_into().ok()?;
+        Some((issuer, self.pinned_network_key.clone(), inst))
+    }
+
+    pub(crate) fn handshake_context(
+        &self,
+        self_device_id: &str,
+        self_vip: Ipv4Addr,
+    ) -> Option<HandshakeManifestContext> {
+        if !self.enabled || self.self_revoked {
+            return None;
+        }
+        let active = self.active.as_ref()?;
+        let inst: [u8; 16] = active.network_instance_id.as_slice().try_into().ok()?;
+        let self_auth_until = active
+            .config
+            .members
+            .iter()
+            .find(|m| m.device_id == self_device_id)
+            .map(|m| m.authorized_until_unix_ms)
+            .unwrap_or(0);
+        Some(HandshakeManifestContext {
+            issuer: active.issuer.clone(),
+            network_instance_id: inst,
+            revision: active.revision,
+            issuance_seq: active.issuance_seq,
+            manifest_expires_at_unix_ms: active.expires_at_unix_ms,
+            self_device_id: self_device_id.to_string(),
+            self_vip,
+            self_authorized_until_unix_ms: self_auth_until,
+            raw_signed_manifest: active.raw_envelope_wire.clone(),
+            members: active.config.members.clone(),
+        })
+    }
+
+    pub(crate) fn persist_v2_gateway_grants(
+        &self,
+        device_id: &str,
+        virtual_ip: Ipv4Addr,
+        grants: &[GatewayAccessGrant],
+        policy_rev: u64,
+        now_ms: i64,
+    ) {
+        let Some(path) = &self.grants_cache_path else {
+            return;
+        };
+        let Some((issuer, _, inst_id)) = self.pinned_scope() else {
+            return;
+        };
+        let mut encoded_grants = Vec::new();
+        for g in grants {
+            if g.ticket_expire_unix_ms <= now_ms || g.ticket.is_empty() {
+                continue;
+            }
+            // Only persist v2 Ed25519 grants matching our pinned instance and identity.
+            let Ok(signed) = SignedGatewayTicket::parse_from_bytes(&g.ticket) else {
+                continue;
+            };
+            if signed.alg != "ed25519-gateway-ticket-v1" {
+                continue;
+            }
+            let Ok(claims) = GatewayTicketClaims::parse_from_bytes(&signed.claims) else {
+                continue;
+            };
+            if claims.issuer != issuer
+                || claims.network_instance_id.as_slice() != inst_id.as_slice()
+                || claims.device_id != device_id
+                || claims.virtual_ip != u32::from(virtual_ip)
+                || claims.expire_unix_ms <= now_ms
+            {
+                continue;
+            }
+            if let Ok(wire) = g.write_to_bytes() {
+                encoded_grants.push(encode_hex_lower(&wire));
+            }
+        }
+        if encoded_grants.is_empty() {
+            return;
+        }
+        let doc = serde_json::json!({
+            "version": GATEWAY_GRANTS_CACHE_VERSION,
+            "issuer": issuer,
+            "network_instance_id_hex": encode_hex_lower(&inst_id),
+            "device_id": device_id,
+            "virtual_ip": virtual_ip.to_string(),
+            "policy_rev": policy_rev,
+            "saved_at_unix_ms": now_ms,
+            "grants_wire_hex": encoded_grants,
+        });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
+            if let Err(err) = write_private_file_atomic(path, &bytes) {
+                log::warn!("failed to persist v2 gateway grants cache: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn load_valid_v2_gateway_grants(
+        &self,
+        device_id: &str,
+        virtual_ip: Ipv4Addr,
+        now_ms: i64,
+    ) -> Option<(Vec<GatewayAccessGrant>, u64)> {
+        let path = self.grants_cache_path.as_ref()?;
+        let (issuer, _, inst_id) = self.pinned_scope()?;
+        if !path.exists() {
+            return None;
+        }
+        let raw = std::fs::read(path).ok()?;
+        let doc: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        if doc.get("version").and_then(|v| v.as_u64()) != Some(GATEWAY_GRANTS_CACHE_VERSION) {
+            return None;
+        }
+        if doc.get("issuer").and_then(|v| v.as_str()) != Some(issuer.as_str())
+            || doc.get("network_instance_id_hex").and_then(|v| v.as_str())
+                != Some(encode_hex_lower(&inst_id).as_str())
+            || doc.get("device_id").and_then(|v| v.as_str()) != Some(device_id)
+            || doc.get("virtual_ip").and_then(|v| v.as_str()) != Some(virtual_ip.to_string().as_str())
+        {
+            return None;
+        }
+        let policy_rev = doc.get("policy_rev").and_then(|v| v.as_u64()).unwrap_or(0);
+        let items = doc.get("grants_wire_hex")?.as_array()?;
+        let mut grants = Vec::new();
+        for item in items {
+            let Some(hex_str) = item.as_str() else {
+                continue;
+            };
+            let Some(wire) = decode_hex_bytes(hex_str) else {
+                continue;
+            };
+            let Ok(g) = GatewayAccessGrant::parse_from_bytes(&wire) else {
+                continue;
+            };
+            if g.ticket_expire_unix_ms <= now_ms || g.ticket.is_empty() {
+                continue;
+            }
+            let Ok(signed) = SignedGatewayTicket::parse_from_bytes(&g.ticket) else {
+                continue;
+            };
+            if signed.alg != "ed25519-gateway-ticket-v1" {
+                continue;
+            }
+            let Ok(claims) = GatewayTicketClaims::parse_from_bytes(&signed.claims) else {
+                continue;
+            };
+            if claims.issuer == issuer
+                && claims.network_instance_id.as_slice() == inst_id.as_slice()
+                && claims.device_id == device_id
+                && claims.virtual_ip == u32::from(virtual_ip)
+                && claims.not_before_unix_ms <= now_ms
+                && now_ms < claims.expire_unix_ms
+            {
+                grants.push(g);
+            }
+        }
+        if grants.is_empty() {
+            None
+        } else {
+            Some((grants, policy_rev))
+        }
     }
 
     fn persist_pin(&self) -> Result<(), String> {
@@ -187,6 +373,7 @@ impl ManifestAuthorityState {
         let pin = serde_json::json!({
             "version": AUTHORITY_PIN_VERSION,
             "issuer": issuer,
+            "network_key": self.pinned_network_key.as_deref().unwrap_or(""),
             "network_instance_id_hex": encode_hex_lower(instance_id),
             "revision_floor": revision_floor,
             "issuance_seq_floor": issuance_seq_floor,
@@ -215,6 +402,60 @@ impl ManifestAuthorityState {
     #[allow(dead_code)]
     pub(crate) fn is_system_config_sync_pending(&self) -> bool {
         self.system_config_sync_pending
+    }
+
+    pub(crate) fn is_active_same_version(&self, revision: u64, issuance_seq: u64) -> bool {
+        !self.self_revoked
+            && !self.system_config_sync_pending
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.revision == revision && a.issuance_seq == issuance_seq)
+    }
+
+    /// Checks whether `staged` exactly matches the already-accepted manifest
+    /// for the pinned `(issuer, network_instance_id)`. Used when online Control
+    /// confirms a manifest version that was previously accepted via Peer catch-up
+    /// or local cache so trusted-time reconciliation can proceed safely without
+    /// ever accepting wrong-instance or rolled-back manifests.
+    pub(crate) fn matches_accepted_manifest(
+        &self,
+        staged: &StagedShadowManifest,
+    ) -> Option<crate::control::manifest_shadow::VerifiedManifestApplyOutcome> {
+        use crate::control::manifest_shadow::VerifiedManifestApplyOutcome;
+        if !self.enabled {
+            return None;
+        }
+        let (Some(pinned_issuer), Some(pinned_id)) =
+            (&self.pinned_issuer, &self.pinned_instance_id)
+        else {
+            return None;
+        };
+        if staged.manifest.issuer != *pinned_issuer
+            || staged.manifest.network_instance_id != *pinned_id
+        {
+            return None;
+        }
+        let active = self.active.as_ref()?;
+        if active.revision != staged.manifest.revision
+            || active.issuance_seq != staged.manifest.issuance_seq
+            || active.raw_config_payload != staged.manifest.config_payload
+        {
+            return None;
+        }
+        if self.self_revoked {
+            if self.system_config_degraded.is_none() {
+                Some(VerifiedManifestApplyOutcome::BlockedByRevocation {
+                    floor_persisted: true,
+                })
+            } else {
+                None
+            }
+        } else if !self.system_config_sync_pending {
+            Some(VerifiedManifestApplyOutcome::Applied)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn mark_system_config_sync_result(&mut self, result: Result<(), String>) {
@@ -371,6 +612,9 @@ impl ManifestAuthorityState {
                 updated.issuance_seq = staged.manifest.issuance_seq;
                 updated.issued_at_unix_ms = staged.manifest.issued_at_unix_ms;
                 updated.expires_at_unix_ms = staged.manifest.expires_at_unix_ms;
+                if !staged.wire.is_empty() {
+                    updated.raw_envelope_wire = staged.wire.clone();
+                }
                 self.revision_floor = next_rev_floor;
                 self.issuance_seq_floor = next_seq_floor;
                 if self.self_revoked {
@@ -423,6 +667,10 @@ impl ManifestAuthorityState {
             }
         }
 
+        if self.pinned_network_key.is_none() && !staged.manifest.network_key.trim().is_empty() {
+            self.pinned_network_key = Some(staged.manifest.network_key.clone());
+        }
+
         // Persist accepted manifest snapshot first so rollback to an older version
         // is impossible even if local system config fails later.
         let snapshot = AuthoritativeManifestSnapshot {
@@ -435,6 +683,7 @@ impl ManifestAuthorityState {
             expires_at_unix_ms: staged.manifest.expires_at_unix_ms,
             config: staged.config.clone(),
             raw_config_payload: staged.manifest.config_payload.clone(),
+            raw_envelope_wire: staged.wire.clone(),
         };
 
         let next_rev_floor = self.revision_floor.max(snapshot.revision);
@@ -1165,6 +1414,121 @@ mod tests {
             restarted_old_floor.overlay_device_list_dynamic(&[], "self-1", now_ms),
             Some(HashMap::new())
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_and_load_valid_v2_gateway_grants_filters_legacy_expired_and_mismatched() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-v2-grants-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pin_path = dir.join(AUTHORITY_PIN_FILE_NAME);
+        let inst = [0x42u8; 16];
+        let vip = Ipv4Addr::new(10, 26, 0, 9);
+        let now_ms = 1_750_000_000_000i64;
+
+        let mut st = ManifestAuthorityState::load_from_path(pin_path.clone());
+        st.activate_for_instance("ctrl-offline", &inst).unwrap();
+
+        let make_grant = |alg: &str,
+                          issuer: &str,
+                          inst_id: &[u8],
+                          dev: &str,
+                          grant_vip: Ipv4Addr,
+                          not_before: i64,
+                          expire: i64,
+                          gw_id: &str| {
+            let mut claims = GatewayTicketClaims::new();
+            claims.issuer = issuer.to_string();
+            claims.network_instance_id = inst_id.to_vec();
+            claims.device_id = dev.to_string();
+            claims.virtual_ip = u32::from(grant_vip);
+            claims.not_before_unix_ms = not_before;
+            claims.expire_unix_ms = expire;
+            let mut signed = SignedGatewayTicket::new();
+            signed.alg = alg.to_string();
+            signed.claims = claims.write_to_bytes().unwrap();
+            let mut g = GatewayAccessGrant::new();
+            g.gateway_id = gw_id.to_string();
+            g.ticket = signed.write_to_bytes().unwrap();
+            g.ticket_expire_unix_ms = expire;
+            g
+        };
+
+        let valid_v2 = make_grant(
+            "ed25519-gateway-ticket-v1",
+            "ctrl-offline",
+            &inst,
+            "dev-1",
+            vip,
+            now_ms - 10_000,
+            now_ms + 3600_000,
+            "gw-1",
+        );
+        let legacy_hmac = make_grant(
+            "hmac-sha256-network-v1",
+            "ctrl-offline",
+            &inst,
+            "dev-1",
+            vip,
+            now_ms - 10_000,
+            now_ms + 3600_000,
+            "gw-legacy",
+        );
+        let expired_v2 = make_grant(
+            "ed25519-gateway-ticket-v1",
+            "ctrl-offline",
+            &inst,
+            "dev-1",
+            vip,
+            now_ms - 60_000,
+            now_ms - 1_000,
+            "gw-expired",
+        );
+        let wrong_inst = make_grant(
+            "ed25519-gateway-ticket-v1",
+            "ctrl-offline",
+            &[0x99u8; 16],
+            "dev-1",
+            vip,
+            now_ms - 10_000,
+            now_ms + 3600_000,
+            "gw-other-inst",
+        );
+
+        st.persist_v2_gateway_grants(
+            "dev-1",
+            vip,
+            &[valid_v2, legacy_hmac, expired_v2, wrong_inst],
+            7,
+            now_ms,
+        );
+
+        // Reload fresh state (simulating offline restart).
+        let reloaded = ManifestAuthorityState::load_from_path(pin_path);
+        let (grants, policy_rev) = reloaded
+            .load_valid_v2_gateway_grants("dev-1", vip, now_ms + 1_000)
+            .expect("valid v2 grant must survive restart");
+        assert_eq!(policy_rev, 7);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].gateway_id, "gw-1");
+
+        // Wrong device or VIP or after ticket expiry must return None.
+        assert!(reloaded
+            .load_valid_v2_gateway_grants("dev-2", vip, now_ms + 1_000)
+            .is_none());
+        assert!(reloaded
+            .load_valid_v2_gateway_grants("dev-1", Ipv4Addr::new(10, 26, 0, 10), now_ms + 1_000)
+            .is_none());
+        assert!(reloaded
+            .load_valid_v2_gateway_grants("dev-1", vip, now_ms + 3600_001)
+            .is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
