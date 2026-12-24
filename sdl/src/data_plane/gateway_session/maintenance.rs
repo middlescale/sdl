@@ -148,8 +148,8 @@ impl GatewaySessions {
 
     pub(super) fn run(&self, stop_receiver: mpsc::Receiver<GatewayWorkerSignal>) {
         loop {
-            self.trigger_connect_now();
-            match stop_receiver.recv_timeout(self.next_maintenance_delay()) {
+            let delay = self.trigger_connect_and_compute_delay();
+            match stop_receiver.recv_timeout(delay) {
                 Ok(GatewayWorkerSignal::Stop) => break,
                 Ok(GatewayWorkerSignal::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -165,14 +165,24 @@ impl GatewaySessions {
     }
 
     pub fn trigger_connect_now(&self) {
+        let _ = self.trigger_connect_and_compute_delay();
+    }
+
+    pub(super) fn trigger_connect_and_compute_delay(&self) -> Duration {
         // Serialize periodic and immediate maintenance passes, including UDP
         // rebuilds. The registry lock only protects membership and selection.
         let _maintenance = self.maintenance_lock.lock();
         let current_device = self.current_device.load();
         let snapshot = self.refresh_selection_and_snapshot();
         let active_endpoint = snapshot.active_endpoint;
+        let plan = self.compute_rendezvous_maintenance_plan(&snapshot);
         for session in snapshot.sessions {
             let endpoint = session.endpoint;
+            if let Some(ref allowed) = plan.allowed_endpoints {
+                if !allowed.contains(&endpoint) {
+                    continue;
+                }
+            }
             let probe_interval_ms = if Some(endpoint) == active_endpoint {
                 GATEWAY_PROBE_INTERVAL_MS
             } else {
@@ -190,15 +200,36 @@ impl GatewaySessions {
                 }
             }
         }
+        if !plan.probe_notifications.is_empty() {
+            if let Some(cb) = self.rendezvous_probe_cb.lock().clone() {
+                for (peer_vip, endpoint) in plan.probe_notifications {
+                    cb(peer_vip, endpoint);
+                }
+            }
+        }
+        self.next_maintenance_delay_for_plan(plan.allowed_endpoints.as_ref(), plan.next_wakeup)
     }
 
+    #[cfg(test)]
     pub(super) fn next_maintenance_delay(&self) -> Duration {
+        self.next_maintenance_delay_for_plan(None, None)
+    }
+
+    pub(super) fn next_maintenance_delay_for_plan(
+        &self,
+        allowed_endpoints: Option<&std::collections::HashSet<SocketAddr>>,
+        explorer_wakeup: Option<Duration>,
+    ) -> Duration {
         let current_device = self.current_device.load();
         let snapshot = self.session_snapshot();
         let active_endpoint = snapshot.active_endpoint;
-        snapshot
+        let session_delay = snapshot
             .sessions
             .iter()
+            .filter(|session| {
+                allowed_endpoints
+                    .is_none_or(|allowed| allowed.contains(&session.endpoint))
+            })
             .map(|session| {
                 let probe_interval_ms = if Some(session.endpoint) == active_endpoint {
                     GATEWAY_PROBE_INTERVAL_MS
@@ -208,7 +239,11 @@ impl GatewaySessions {
                 session.next_maintenance_delay(&current_device, probe_interval_ms)
             })
             .min()
-            .unwrap_or(NO_GATEWAY_MAINTENANCE_DELAY)
+            .unwrap_or(NO_GATEWAY_MAINTENANCE_DELAY);
+        match explorer_wakeup {
+            Some(wakeup) => session_delay.min(wakeup),
+            None => session_delay,
+        }
     }
 
     /// Recreates UDP gateway sockets after the local underlay changed. Stream
@@ -505,5 +540,136 @@ mod tests {
         );
 
         assert!(!sessions.udp_rebuild_backoff.lock().contains_key(&endpoint));
+    }
+
+    #[test]
+    fn excluded_expired_gateway_does_not_spin_worker_and_explore_slots_rotate_on_time() {
+        let sessions = GatewaySessions::default();
+        sessions.current_device.store(CurrentDeviceInfo {
+            virtual_ip: Ipv4Addr::new(10, 26, 0, 3),
+            ..CurrentDeviceInfo::new0()
+        });
+        sessions.set_rendezvous_scope("ctrl.ms.net".into(), [0x99u8; 16]);
+        sessions.rendezvous_explorer.lock().set_fixed_jitter_ms_for_test(0);
+
+        let now_ms = now_time() as i64;
+        // Register 6 gateways: top 2 are anchors, next 2 are initial explore slots,
+        // and the last 2 are outside the maintained set.
+        let mut grants = Vec::new();
+        for i in 0..6u16 {
+            let port = 29910 + i;
+            grants.push(GatewayAccessGrant {
+                gateway_id: format!("gw-{i:02}"),
+                ticket: vec![1, 2, 3],
+                session_id: 20 + u64::from(i),
+                policy_rev: 1,
+                soft_refresh_after_unix_ms: now_ms + 120_000,
+                hard_expire_unix_ms: now_ms + 300_000,
+                ticket_expire_unix_ms: now_ms + 300_000,
+                gateway_capabilities: vec![
+                    crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2.into(),
+                ],
+                gateway_channel: Some(GatewayChannel {
+                    kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_UDP),
+                    addr: format!("udp://127.0.0.1:{port}"),
+                    udp_public_key: [7; 32].to_vec(),
+                    udp_key_id: "key-1".into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            });
+        }
+        sessions.set_gateway_grants(&grants, Ipv4Addr::new(10, 26, 0, 3), "device-1".into());
+
+        // Put all 6 sessions in an authenticated, far-future-lease healthy state first,
+        // then inspect HRW order so we know exactly which endpoint is excluded.
+        let snapshot = sessions.session_snapshot();
+        for s in &snapshot.sessions {
+            let mut st = s.state.lock();
+            st.authenticated = true;
+            st.keepalive_secs = 60;
+            st.lease_expire_unix_ms = now_ms + 300_000;
+            st.grace_expire_unix_ms = now_ms + 360_000;
+            st.last_hello_unix_ms = now_ms;
+            st.last_probe_sent_unix_ms = now_ms;
+        }
+        let ordered = {
+            let plan_candidates = sessions.build_rendezvous_candidates_for_test(&snapshot);
+            sessions
+                .rendezvous_explorer
+                .lock()
+                .order_candidates(&plan_candidates)
+        };
+        assert_eq!(ordered.len(), 6);
+        let excluded_ep = ordered[5].endpoint;
+        let explore_ep = ordered[2].endpoint;
+
+        // Make the excluded gateway immediately due (expired lease + pending UDP rebuild + unauthenticated Hello due).
+        {
+            let excluded = sessions.session_at(excluded_ep).unwrap();
+            let mut st = excluded.state.lock();
+            st.authenticated = false;
+            st.last_hello_unix_ms = 0;
+            st.lease_expire_unix_ms = now_ms - 5_000;
+            st.udp_rebuild_requested = true;
+        }
+        // Confirm the excluded session itself WOULD return Duration::ZERO if not filtered out!
+        assert_eq!(
+            sessions
+                .session_at(excluded_ep)
+                .unwrap()
+                .next_maintenance_delay(
+                    &sessions.current_device.load(),
+                    GATEWAY_PROBE_INTERVAL_MS
+                ),
+            Duration::ZERO
+        );
+
+        // 1. Steady state (only 2 anchors maintained): excluded due gateway MUST NOT spin worker!
+        let steady_delay = sessions.trigger_connect_and_compute_delay();
+        assert!(
+            steady_delay >= Duration::from_secs(9),
+            "excluded due gateway must not spin worker (got {:?})",
+            steady_delay
+        );
+        assert!(
+            sessions
+                .session_at(excluded_ep)
+                .unwrap()
+                .state
+                .lock()
+                .udp_rebuild_requested,
+            "excluded gateway must remain skipped (not ticked/rebuilt)"
+        );
+
+        // 2. Active discovery with authenticated explore slots: worker MUST wake on time for 6 s dwell rotation
+        //    (shorter than the ~10 s anchor probe delay, and strictly > 0 despite excluded due gateway).
+        let peer = Ipv4Addr::new(10, 26, 0, 9);
+        sessions.register_rendezvous_discovery(peer);
+        let dwell_delay = sessions.trigger_connect_and_compute_delay();
+        assert!(
+            dwell_delay > Duration::from_secs(4)
+                && dwell_delay <= super::super::hrw::RENDEZVOUS_BASE_EXPLORE_DWELL,
+            "worker must wake for exploration dwell rotation (got {:?})",
+            dwell_delay
+        );
+
+        // 3. Unauthenticated explore slot: worker MUST wake on time for 3 s connect fail-fast
+        //    even when anchors won't probe for ~10 s and excluded gateway is immediately due.
+        {
+            let explore_sess = sessions.session_at(explore_ep).unwrap();
+            let mut st = explore_sess.state.lock();
+            st.authenticated = false;
+            st.last_hello_unix_ms = now_ms; // fresh Hello just sent, next retry > 3 s
+            st.lease_expire_unix_ms = now_ms + 300_000;
+        }
+        let fail_fast_delay = sessions.trigger_connect_and_compute_delay();
+        assert!(
+            fail_fast_delay > Duration::ZERO
+                && fail_fast_delay <= super::super::hrw::RENDEZVOUS_EXPLORE_CONNECT_FAIL_FAST,
+            "worker must wake on time for exploration fail-fast (got {:?})",
+            fail_fast_delay
+        );
     }
 }

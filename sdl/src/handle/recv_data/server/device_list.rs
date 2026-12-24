@@ -41,6 +41,26 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         // the flag here: only RegistrationResponse clears CLI/runtime
         // auth-pending state after its authoritative snapshot commits.
         self.runtime.reset_peer_epoch_for_auth_pending_recovery();
+        let (punch_cancels, cancelled_workers) = self
+            .runtime
+            .state
+            .autonomous_punch
+            .apply_control_schedule(
+                false,
+                response.punch_policy_epoch,
+                response.punch_schedule_seq,
+                response.default_punch_coordinator.enum_value_or_default(),
+                &response.device_info_list,
+            );
+        for peer_vip in cancelled_workers {
+            self.runtime
+                .data_plane
+                .punch_coordinator
+                .cancel_autonomous_peer(peer_vip);
+        }
+        if !punch_cancels.is_empty() {
+            self.runtime.send_autonomous_punch_packets(punch_cancels);
+        }
         let device_list_update =
             self.prepare_device_list_update(response.device_info_list, response.epoch as _);
         self.apply_gateway_grants(
@@ -386,6 +406,13 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         let update_trusted_time = |accepted_floor_persisted: bool| -> bool {
             if !accepted_floor_persisted {
                 return false;
+            }
+            if let Ok(inst_id) = <[u8; 16]>::try_from(staged.manifest.network_instance_id.as_slice())
+            {
+                self.runtime
+                    .data_plane
+                    .gateway_sessions
+                    .set_rendezvous_scope(staged.manifest.issuer.clone(), inst_id);
             }
             if source == ManifestEnvelopeSource::OnlineControl
                 && self.runtime.control_session.is_control_online()
@@ -751,7 +778,7 @@ pub(super) fn try_commit_device_list_state(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::handle::recv_data) mod tests {
     use super::*;
     use crate::handle::recv_data::server::test_util::test_peer;
     use crate::proto::message::ChannelMode;
@@ -865,9 +892,9 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct TestRegisterCallback {
-        allow_register: bool,
-        register_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub(in crate::handle::recv_data) struct TestRegisterCallback {
+        pub(in crate::handle::recv_data) allow_register: bool,
+        pub(in crate::handle::recv_data) register_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl SdlCallback for TestRegisterCallback {
@@ -878,7 +905,7 @@ mod tests {
         }
     }
 
-    fn build_test_handler(
+    pub(in crate::handle::recv_data) fn build_test_handler(
         device_id: &str,
         device_pub_key: Vec<u8>,
         pin_dir: &std::path::Path,
@@ -1030,6 +1057,9 @@ mod tests {
                     ),
                     peer_handshake: Arc::new(
                         crate::data_plane::peer_handshake::PeerHandshakeManager::new(signing_key),
+                    ),
+                    autonomous_punch: Arc::new(
+                        crate::data_plane::autonomous_punch::AutonomousPunchManager::new(),
                     ),
                     data_plane_stats: stats.clone(),
                     debug_watch: debug_watch.clone(),

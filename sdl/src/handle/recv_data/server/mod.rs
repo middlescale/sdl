@@ -1,5 +1,8 @@
 mod auth;
 mod debug;
+#[cfg(test)]
+pub(super) mod device_list;
+#[cfg(not(test))]
 mod device_list;
 mod dns;
 mod gateway;
@@ -113,6 +116,11 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 cb_handler.apply_authoritative_manifest(staged, source)
             }));
         handler
+    }
+
+    #[cfg(test)]
+    pub(super) fn runtime_for_test(&self) -> Arc<SdlRuntime> {
+        self.runtime.clone()
     }
 }
 

@@ -1,3 +1,4 @@
+pub mod autonomous_punch;
 pub mod gateway_session;
 pub mod manifest_reassembly;
 pub mod peer_crypto;

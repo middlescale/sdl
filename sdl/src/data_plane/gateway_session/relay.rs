@@ -1,9 +1,9 @@
 //! Relay delivery, learned ingress gateways, and peer health probes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::core::PeerIdentity;
 use crate::data_plane::peer_crypto::PeerCryptoManager;
@@ -18,6 +18,12 @@ use super::{
     GatewaySession, GatewaySessions, PeerIngressGateway, PeerRelayHealthSummary,
     PEER_INGRESS_GATEWAY_TTL, PEER_RELAY_PROBE_INTERVAL_MS,
 };
+
+pub(super) struct RendezvousMaintenancePlan {
+    pub(super) allowed_endpoints: Option<HashSet<SocketAddr>>,
+    pub(super) probe_notifications: Vec<(Ipv4Addr, SocketAddr)>,
+    pub(super) next_wakeup: Option<Duration>,
+}
 
 impl GatewaySessions {
     /// Records the gateway that most recently delivered relay traffic for a peer.
@@ -99,10 +105,249 @@ impl GatewaySessions {
         peer: Option<&PeerIdentity>,
         packet: &NetPacket<B>,
     ) -> io::Result<()> {
+        if self.registry.lock().manual_endpoint().is_some() {
+            return self.send_relay(packet);
+        }
         if let Some(session) = peer.and_then(|peer| self.peer_ingress_session(peer)) {
             return session.send_relay(packet);
         }
         self.send_relay(packet)
+    }
+
+    pub fn set_rendezvous_scope(&self, issuer: String, instance_id: [u8; 16]) {
+        let (changed, had_prev) = self
+            .rendezvous_explorer
+            .lock()
+            .set_scope(issuer, instance_id);
+        if changed && had_prev {
+            self.peer_ingress_gateways.lock().clear();
+        }
+        self.wake_maintenance();
+    }
+
+    pub fn set_rendezvous_probe_callback(
+        &self,
+        cb: std::sync::Arc<dyn Fn(Ipv4Addr, SocketAddr) + Send + Sync>,
+    ) {
+        *self.rendezvous_probe_cb.lock() = Some(cb);
+    }
+
+    pub fn register_rendezvous_discovery(&self, peer_vip: Ipv4Addr) {
+        self.rendezvous_explorer
+            .lock()
+            .register_pending_peer(peer_vip, Instant::now());
+        self.wake_maintenance();
+    }
+
+    pub fn mark_rendezvous_peer_discovered(&self, peer_vip: Ipv4Addr) {
+        self.rendezvous_explorer
+            .lock()
+            .mark_peer_discovered(peer_vip, Instant::now());
+    }
+
+    pub(crate) fn rendezvous_peer_status(
+        &self,
+        peer_vip: Ipv4Addr,
+    ) -> super::hrw::RendezvousPeerStatus {
+        self.rendezvous_explorer.lock().peer_status(peer_vip)
+    }
+
+    /// Returns up to 2 HRW-ordered authorized UDP gateway endpoints that advertise
+    /// `gateway_observed_addr_v1` for real P2P UDP socket probing.
+    pub fn observed_addr_udp_targets(&self) -> Vec<SocketAddr> {
+        let now_ms = now_time() as i64;
+        let candidates: Vec<_> = self
+            .build_rendezvous_candidates(&self.session_snapshot(), Instant::now())
+            .into_iter()
+            .filter(|c| {
+                self.session_at(c.endpoint).is_some_and(|session| {
+                    session.is_udp() && {
+                        let st = session.state.lock();
+                        st.supports_observed_addr
+                            && !st.ticket.is_empty()
+                            && now_ms <= st.hard_expire_unix_ms()
+                    }
+                })
+            })
+            .collect();
+        let ordered = self.rendezvous_explorer.lock().order_candidates(&candidates);
+        let mut targets = Vec::with_capacity(2);
+        for c in ordered {
+            if !targets.contains(&c.endpoint) {
+                targets.push(c.endpoint);
+                if targets.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        targets
+    }
+
+    /// Sends Rendezvous control signaling (`PeerHandshake*`, `PeerPunchOffer/Answer/Cancel`).
+    ///
+    /// Keeps the peer's cached ingress gateway as the first preference on initial
+    /// attempts when the peer is responsive. Once a retransmit occurs
+    /// (`bypass_ingress_hint == true`) or the peer has entered rendezvous discovery
+    /// after going unanswered, bypasses the single-gateway short-circuit and fans
+    /// out across up to `HRW_MAX_CONCURRENT_SLOTS` authenticated HRW/relay
+    /// gateways (prioritizing non-stale backups ahead of the cached ingress hint)
+    /// so a peer that migrated while the old gateway stayed locally healthy is
+    /// still reached.
+    pub fn send_rendezvous_for_peer<B: AsRef<[u8]>>(
+        &self,
+        peer: Option<&PeerIdentity>,
+        peer_vip: Ipv4Addr,
+        bypass_ingress_hint: bool,
+        packet: &NetPacket<B>,
+    ) -> io::Result<()> {
+        let in_discovery = self
+            .rendezvous_explorer
+            .lock()
+            .is_peer_pending_discovery(peer_vip);
+        let preferred_ep = peer.and_then(|peer| self.peer_ingress_gateway(peer));
+        if !bypass_ingress_hint && !in_discovery {
+            if let Some(session) = preferred_ep.and_then(|ep| self.relay_session_at(ep)) {
+                return session.send_relay(packet);
+            }
+        }
+        let snapshot = self.session_snapshot();
+        let candidates = self.build_rendezvous_candidates(&snapshot, Instant::now());
+        let (has_scope, ordered) = {
+            let explorer = self.rendezvous_explorer.lock();
+            (
+                explorer.scope().is_some(),
+                explorer.order_candidates(&candidates),
+            )
+        };
+        let bypass_preferred = (bypass_ingress_hint || in_discovery)
+            .then_some(preferred_ep)
+            .flatten();
+        let mut sessions_to_try: Vec<GatewaySession> = Vec::new();
+        let mut deferred_preferred: Option<GatewaySession> = None;
+        if has_scope {
+            for c in ordered {
+                if !c.authenticated {
+                    continue;
+                }
+                if let Some(session) = self.session_at(c.endpoint) {
+                    if Some(session.endpoint) == bypass_preferred {
+                        deferred_preferred = Some(session);
+                    } else {
+                        sessions_to_try.push(session);
+                    }
+                }
+            }
+        } else {
+            for session in self.relay_candidates() {
+                if Some(session.endpoint) == bypass_preferred {
+                    deferred_preferred = Some(session);
+                } else {
+                    sessions_to_try.push(session);
+                }
+            }
+        }
+        if let Some(pref) = deferred_preferred {
+            sessions_to_try.push(pref);
+        }
+
+        let mut sent_any = false;
+        let mut last_err = None;
+        let mut attempts = 0usize;
+        for session in sessions_to_try {
+            match session.send_relay(packet) {
+                Ok(()) => {
+                    sent_any = true;
+                    attempts += 1;
+                    if attempts >= super::hrw::HRW_MAX_CONCURRENT_SLOTS {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        if sent_any {
+            Ok(())
+        } else {
+            self.send_relay(packet).or_else(|e| Err(last_err.unwrap_or(e)))
+        }
+    }
+
+    pub(super) fn compute_rendezvous_maintenance_plan(
+        &self,
+        snapshot: &super::registry::GatewaySessionSnapshot,
+    ) -> RendezvousMaintenancePlan {
+        let now = Instant::now();
+        let mut explorer = self.rendezvous_explorer.lock();
+        if explorer.scope().is_none() {
+            return RendezvousMaintenancePlan {
+                allowed_endpoints: None,
+                probe_notifications: Vec::new(),
+                next_wakeup: None,
+            };
+        }
+        let candidates = self.build_rendezvous_candidates(snapshot, now);
+        let plan = explorer.tick(&candidates, now);
+        let allowed: HashSet<SocketAddr> = plan.active_endpoints.into_iter().collect();
+        RendezvousMaintenancePlan {
+            allowed_endpoints: Some(allowed),
+            probe_notifications: plan.probe_notifications,
+            next_wakeup: plan.next_wakeup,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_rendezvous_candidates_for_test(
+        &self,
+        snapshot: &super::registry::GatewaySessionSnapshot,
+    ) -> Vec<super::hrw::RendezvousGatewayCandidate> {
+        self.build_rendezvous_candidates(snapshot, Instant::now())
+    }
+
+    fn build_rendezvous_candidates(
+        &self,
+        snapshot: &super::registry::GatewaySessionSnapshot,
+        now: Instant,
+    ) -> Vec<super::hrw::RendezvousGatewayCandidate> {
+        let manual_endpoint = self.registry.lock().manual_endpoint();
+        let ingress_latest: HashMap<SocketAddr, Instant> = {
+            let guard = self.peer_ingress_gateways.lock();
+            let mut map: HashMap<SocketAddr, Instant> = HashMap::new();
+            for ingress in guard.values() {
+                if ingress.expires_at > now {
+                    // `expires_at` is `seen_at + PEER_INGRESS_GATEWAY_TTL`.
+                    let seen_at = ingress
+                        .expires_at
+                        .checked_sub(super::PEER_INGRESS_GATEWAY_TTL)
+                        .unwrap_or(now);
+                    map.entry(ingress.endpoint)
+                        .and_modify(|prev| {
+                            if seen_at > *prev {
+                                *prev = seen_at;
+                            }
+                        })
+                        .or_insert(seen_at);
+                }
+            }
+            map
+        };
+        snapshot
+            .sessions
+            .iter()
+            .map(|session| {
+                let st = session.state.lock();
+                super::hrw::RendezvousGatewayCandidate {
+                    gateway_id: st.gateway_id.clone(),
+                    endpoint: session.endpoint,
+                    authenticated: st.authenticated,
+                    connect_started_at: st.connect_started_at,
+                    has_active_relay: Some(session.endpoint) == snapshot.active_endpoint,
+                    is_manual_pin: Some(session.endpoint) == manual_endpoint,
+                    last_peer_ingress_at: ingress_latest.get(&session.endpoint).copied(),
+                }
+            })
+            .collect()
     }
 
     pub fn send_relay<B: AsRef<[u8]>>(&self, packet: &NetPacket<B>) -> io::Result<()> {
@@ -400,6 +645,245 @@ mod tests {
                 .peer_ingress_session(&peer)
                 .map(|session| session.endpoint),
             Some(ingress_endpoint)
+        );
+    }
+
+    #[test]
+    fn stale_ingress_gateway_is_preferred_initially_then_bypassed_to_reach_migrated_peer_on_backup() {
+        use std::net::{Ipv4Addr, UdpSocket};
+        use crate::protocol::{control_packet, NetPacket, Protocol, MAX_TTL};
+
+        let g1_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let g2_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let g1_addr = g1_sink.local_addr().unwrap();
+        let g2_addr = g2_sink.local_addr().unwrap();
+        g1_sink
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        g2_sink
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        let sessions = GatewaySessions::default();
+        sessions.set_rendezvous_scope("ctrl.ms.net".into(), [0x44u8; 16]);
+        let peer = PeerIdentity::from_device_public_key(b"peer-migrated");
+        let peer_vip = Ipv4Addr::new(10, 26, 0, 7);
+
+        let make_udp_session = |gw_id: &str, endpoint: std::net::SocketAddr| {
+            let grant = GatewayAccessGrant {
+                session_id: 9,
+                gateway_id: gw_id.into(),
+                ..Default::default()
+            };
+            let channel_meta = GatewayChannel {
+                kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_UDP),
+                addr: format!("udp://{endpoint}"),
+                udp_public_key: [9; 32].to_vec(),
+                udp_key_id: "key-1".into(),
+                ..Default::default()
+            };
+            let s = GatewaySession::new_udp(
+                endpoint,
+                &grant,
+                &channel_meta,
+                DebugWatch::default(),
+                DataPlaneStats::new(true),
+            )
+            .expect("create UDP session");
+            s.active.store(true);
+            {
+                let (_tx, rx) = std::sync::mpsc::channel();
+                *s.udp_stop_handle.lock() = Some(super::super::UdpStopHandle {
+                    stop_sender: None,
+                    stopped_receiver: rx,
+                    runtime_active: std::sync::Arc::new(crossbeam_utils::atomic::AtomicCell::new(
+                        true,
+                    )),
+                });
+            }
+            {
+                let mut st = s.state.lock();
+                st.gateway_id = gw_id.into();
+                st.authenticated = true;
+                st.hard_expire_unix_ms = now_time() as i64 + 60_000;
+            }
+            s
+        };
+
+        let mut registry = sessions.registry.lock();
+        registry.install_session(make_udp_session("gw-1", g1_addr));
+        registry.install_session(make_udp_session("gw-2", g2_addr));
+        drop(registry);
+
+        // Both G1 and G2 are locally healthy, and G1 is cached as the peer's historical ingress.
+        sessions.remember_peer_ingress_gateway(peer.clone(), g1_addr);
+
+        let mut raw = vec![0u8; 24];
+        let mut pkt = NetPacket::new(raw.as_mut_slice()).unwrap();
+        pkt.set_default_version();
+        pkt.set_protocol(Protocol::Control);
+        pkt.set_transport_protocol(control_packet::Protocol::PeerPunchOffer.into());
+        pkt.set_initial_ttl(MAX_TTL);
+        pkt.set_source(Ipv4Addr::new(10, 26, 0, 2));
+        pkt.set_destination(peer_vip);
+        pkt.set_payload(b"probe-offer!").unwrap();
+
+        let mut buf = [0u8; 512];
+        // 1. Initial attempt (bypass=false, not in discovery): prefers cached G1 only.
+        sessions
+            .send_rendezvous_for_peer(Some(&peer), peer_vip, false, &pkt)
+            .unwrap();
+        assert!(g1_sink.recv_from(&mut buf).is_ok(), "initial attempt should use preferred G1");
+        assert!(g2_sink.recv_from(&mut buf).is_err(), "initial attempt should not fan out to G2");
+
+        // 2. Peer migrated to G2 while G1 remains locally healthy; retransmit (bypass=true) MUST reach G2!
+        sessions
+            .send_rendezvous_for_peer(Some(&peer), peer_vip, true, &pkt)
+            .unwrap();
+        assert!(
+            g2_sink.recv_from(&mut buf).is_ok(),
+            "retransmit bypassing stale ingress hint MUST probe shared backup G2"
+        );
+        let _ = g1_sink.recv_from(&mut buf);
+
+        // 3. After peer goes unanswered and enters rendezvous discovery, even bypass=false MUST probe G2!
+        sessions.register_rendezvous_discovery(peer_vip);
+        sessions
+            .send_rendezvous_for_peer(Some(&peer), peer_vip, false, &pkt)
+            .unwrap();
+        assert!(
+            g2_sink.recv_from(&mut buf).is_ok(),
+            "peer in rendezvous discovery MUST bypass stale G1 hint and reach G2"
+        );
+        let _ = g1_sink.recv_from(&mut buf);
+
+        // 4. Once peer replies on G2, updating ingress hint + discovered converges future sends onto G2 only.
+        sessions.remember_peer_ingress_gateway(peer.clone(), g2_addr);
+        sessions.mark_rendezvous_peer_discovered(peer_vip);
+        sessions
+            .send_rendezvous_for_peer(Some(&peer), peer_vip, false, &pkt)
+            .unwrap();
+        assert!(g2_sink.recv_from(&mut buf).is_ok(), "fresh attempt should prefer learned G2");
+        assert!(g1_sink.recv_from(&mut buf).is_err(), "fresh attempt should stop sending to old G1");
+    }
+
+    #[test]
+    fn pinned_udp_reconnecting_blocks_business_relay_while_same_id_healthy_transport_serves_rendezvous()
+    {
+        use crate::protocol::{control_packet, ip_turn_packet, NetPacket, Protocol, MAX_TTL};
+        use std::net::{Ipv4Addr, UdpSocket};
+
+        let pinned_udp_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sibling_healthy_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pinned_udp_addr = pinned_udp_sink.local_addr().unwrap();
+        let sibling_healthy_addr = sibling_healthy_sink.local_addr().unwrap();
+        pinned_udp_sink
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        sibling_healthy_sink
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        let sessions = GatewaySessions::default();
+        sessions.set_rendezvous_scope("ctrl.ms.net".into(), [0x66u8; 16]);
+        let peer = PeerIdentity::from_device_public_key(b"peer-pinned-dual");
+        let peer_vip = Ipv4Addr::new(10, 26, 0, 8);
+
+        let make_session = |endpoint: std::net::SocketAddr, authenticated: bool| {
+            let grant = GatewayAccessGrant {
+                session_id: 11,
+                gateway_id: "gw-dual".into(),
+                ..Default::default()
+            };
+            let channel_meta = GatewayChannel {
+                kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_UDP),
+                addr: format!("udp://{endpoint}"),
+                udp_public_key: [11; 32].to_vec(),
+                udp_key_id: "key-1".into(),
+                ..Default::default()
+            };
+            let s = GatewaySession::new_udp(
+                endpoint,
+                &grant,
+                &channel_meta,
+                DebugWatch::default(),
+                DataPlaneStats::new(true),
+            )
+            .expect("create session");
+            s.active.store(true);
+            {
+                let (_tx, rx) = std::sync::mpsc::channel();
+                *s.udp_stop_handle.lock() = Some(super::super::UdpStopHandle {
+                    stop_sender: None,
+                    stopped_receiver: rx,
+                    runtime_active: std::sync::Arc::new(crossbeam_utils::atomic::AtomicCell::new(
+                        true,
+                    )),
+                });
+            }
+            {
+                let mut st = s.state.lock();
+                st.gateway_id = "gw-dual".into();
+                st.authenticated = authenticated;
+                st.hard_expire_unix_ms = now_time() as i64 + 60_000;
+            }
+            s
+        };
+
+        let mut registry = sessions.registry.lock();
+        // Same gateway_id "gw-dual": pinned UDP is reconnecting (unauthenticated),
+        // while sibling transport on the same gateway_id is authenticated & healthy.
+        registry.install_session(make_session(pinned_udp_addr, false));
+        registry.install_session(make_session(sibling_healthy_addr, true));
+        drop(registry);
+        sessions
+            .set_manual_endpoint(Some(pinned_udp_addr))
+            .expect("pin UDP endpoint");
+
+        // 1. Business relay MUST NOT cross the manual pin onto the sibling transport!
+        let mut biz_raw = vec![0u8; 24];
+        let mut biz_pkt = NetPacket::new(biz_raw.as_mut_slice()).unwrap();
+        biz_pkt.set_default_version();
+        biz_pkt.set_protocol(Protocol::IpTurn);
+        biz_pkt.set_transport_protocol(ip_turn_packet::Protocol::Ipv4.into());
+        biz_pkt.set_initial_ttl(MAX_TTL);
+        biz_pkt.set_source(Ipv4Addr::new(10, 26, 0, 2));
+        biz_pkt.set_destination(peer_vip);
+        biz_pkt.set_payload(b"business-ip!").unwrap();
+
+        let biz_res = sessions.send_relay_for_peer(Some(&peer), &biz_pkt);
+        assert!(
+            biz_res.is_err(),
+            "business relay must stay strictly pinned and fail while pinned UDP is reconnecting"
+        );
+        let mut buf = [0u8; 512];
+        assert!(
+            sibling_healthy_sink.recv_from(&mut buf).is_err(),
+            "business relay must NOT leak onto unpinned sibling transport"
+        );
+
+        // 2. Rendezvous signaling promotes pinned gateway_id first and succeeds via the
+        //    authenticated sibling transport under the same gateway_id!
+        let mut rdv_raw = vec![0u8; 24];
+        let mut rdv_pkt = NetPacket::new(rdv_raw.as_mut_slice()).unwrap();
+        rdv_pkt.set_default_version();
+        rdv_pkt.set_protocol(Protocol::Control);
+        rdv_pkt.set_transport_protocol(control_packet::Protocol::PeerPunchOffer.into());
+        rdv_pkt.set_initial_ttl(MAX_TTL);
+        rdv_pkt.set_source(Ipv4Addr::new(10, 26, 0, 2));
+        rdv_pkt.set_destination(peer_vip);
+        rdv_pkt.set_payload(b"rdv-offer!!!").unwrap();
+
+        sessions
+            .send_rendezvous_for_peer(Some(&peer), peer_vip, false, &rdv_pkt)
+            .expect("rendezvous must remain reachable via healthy same-ID sibling transport");
+        assert!(
+            sibling_healthy_sink.recv_from(&mut buf).is_ok(),
+            "rendezvous packet must be delivered over the healthy same-ID sibling transport"
+        );
+        assert!(
+            pinned_udp_sink.recv_from(&mut buf).is_err(),
+            "unauthenticated pinned UDP should not receive packets while reconnecting"
         );
     }
 }

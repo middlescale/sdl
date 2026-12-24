@@ -33,6 +33,10 @@ pub enum Protocol {
     PeerHandshakeConfirm,
     PeerManifestChunk,
     PeerHandshakeAck,
+    /// Phase 3 端到端加密自主打洞协调（仅 BusinessAuthorized 会话解密后处理）
+    PeerPunchOffer,
+    PeerPunchAnswer,
+    PeerPunchCancel,
     Unknown(u8),
 }
 
@@ -50,6 +54,9 @@ impl From<u8> for Protocol {
             9 => Protocol::PeerHandshakeConfirm,
             10 => Protocol::PeerManifestChunk,
             11 => Protocol::PeerHandshakeAck,
+            12 => Protocol::PeerPunchOffer,
+            13 => Protocol::PeerPunchAnswer,
+            14 => Protocol::PeerPunchCancel,
             val => Protocol::Unknown(val),
         }
     }
@@ -69,6 +76,9 @@ impl Into<u8> for Protocol {
             Protocol::PeerHandshakeConfirm => 9,
             Protocol::PeerManifestChunk => 10,
             Protocol::PeerHandshakeAck => 11,
+            Protocol::PeerPunchOffer => 12,
+            Protocol::PeerPunchAnswer => 13,
+            Protocol::PeerPunchCancel => 14,
             Protocol::Unknown(val) => val,
         }
     }
@@ -81,6 +91,9 @@ pub enum ControlPacket<B> {
     PunchResponse,
     AddrRequest,
     AddrResponse(AddrPacket<B>),
+    PeerPunchOffer(B),
+    PeerPunchAnswer(B),
+    PeerPunchCancel(B),
 }
 
 impl<B: AsRef<[u8]>> ControlPacket<B> {
@@ -92,6 +105,9 @@ impl<B: AsRef<[u8]>> ControlPacket<B> {
             Protocol::PunchResponse => Ok(ControlPacket::PunchResponse),
             Protocol::AddrRequest => Ok(ControlPacket::AddrRequest),
             Protocol::AddrResponse => Ok(ControlPacket::AddrResponse(AddrPacket::new(buffer)?)),
+            Protocol::PeerPunchOffer => Ok(ControlPacket::PeerPunchOffer(buffer)),
+            Protocol::PeerPunchAnswer => Ok(ControlPacket::PeerPunchAnswer(buffer)),
+            Protocol::PeerPunchCancel => Ok(ControlPacket::PeerPunchCancel(buffer)),
             Protocol::PeerHandshakeInit
             | Protocol::PeerHandshakeResp
             | Protocol::PeerHandshakeConfirm

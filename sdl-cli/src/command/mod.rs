@@ -318,7 +318,11 @@ pub fn command_list(sdl: &Sdl) -> Vec<DeviceItem> {
             .is_some_and(|next_hop| info.is_gateway_vip(&next_hop));
         let last_path = route_path_label(route.as_ref(), next_hop_is_gateway).unwrap_or_default();
         let (nat_traversal_type, rt) = device_path_label(route, next_hop_is_gateway, peer_active);
-        let status = format!("{:?}", peer.status());
+        let status = if sdl.peer_rendezvous_unreachable(peer_virtual_ip) {
+            "Unreachable".to_string()
+        } else {
+            format!("{:?}", peer.status())
+        };
         let relay_health = sdl.peer_relay_health_summary(peer_virtual_ip);
         let item = DeviceItem {
             name,
@@ -329,6 +333,7 @@ pub fn command_list(sdl: &Sdl) -> Vec<DeviceItem> {
             ipv6,
             nat_traversal_type,
             last_path,
+            rendezvous_status: sdl.peer_rendezvous_status(peer_virtual_ip).to_string(),
             rt,
             up_rate: up_rates.get(&peer_virtual_ip).copied().unwrap_or_default(),
             down_rate: down_rates

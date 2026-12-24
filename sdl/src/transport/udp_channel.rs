@@ -14,7 +14,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::core::Config;
 use crate::data_plane::stats::DataPlaneStats;
-use crate::nat::looks_like_stun_response;
+use crate::nat::{looks_like_observed_addr_response, looks_like_stun_response};
 use crate::protocol::{Protocol, Version, BUFFER_SIZE, HEAD_LEN, MAX_TTL};
 use crate::transport::ConnectProtocol;
 use crate::transport::TransportEndpoint;
@@ -172,7 +172,9 @@ fn looks_like_sdl_udp_packet(buf: &[u8]) -> bool {
 }
 
 fn should_accept_udp_ingress_frame(buf: &[u8]) -> bool {
-    looks_like_stun_response(buf) || looks_like_sdl_udp_packet(buf)
+    looks_like_stun_response(buf)
+        || looks_like_observed_addr_response(buf)
+        || looks_like_sdl_udp_packet(buf)
 }
 
 #[derive(Clone)]
@@ -977,6 +979,16 @@ mod tests {
         ];
 
         assert!(should_accept_udp_ingress_frame(&buf));
+    }
+
+    #[test]
+    fn should_accept_udp_ingress_frame_accepts_observed_addr_response() {
+        let mut buf = [0u8; 52];
+        buf[0..4].copy_from_slice(b"MOA1");
+        buf[4] = 1;
+        buf[5] = 2;
+        assert!(super::should_accept_udp_ingress_frame(&buf));
+        assert!(!super::should_accept_udp_ingress_frame(&buf[..51]));
     }
 
     #[test]

@@ -197,8 +197,13 @@ impl GatewaySessionRegistry {
             })
     }
 
-    fn active_endpoint(&self) -> Option<SocketAddr> {
+    pub(super) fn active_endpoint(&self) -> Option<SocketAddr> {
         self.selected_endpoint
+            .filter(|endpoint| self.contains_endpoint(*endpoint))
+    }
+
+    pub(super) fn manual_endpoint(&self) -> Option<SocketAddr> {
+        self.manual_endpoint
             .filter(|endpoint| self.contains_endpoint(*endpoint))
     }
 

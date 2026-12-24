@@ -130,6 +130,8 @@ pub struct DeviceItem {
     /// label. Empty when no peer-specific route is known.
     #[serde(default)]
     pub last_path: String,
+    #[serde(default)]
+    pub rendezvous_status: String,
     pub rt: String,
     #[serde(default)]
     pub up_rate: u64,

@@ -161,7 +161,7 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
                 .handle(net_packet, extend, endpoint, &current_device)
         } else {
             self.client
-                .handle(net_packet, extend, endpoint, &current_device)
+                .handle(net_packet, extend, endpoint, &current_device, ingress)
         }
     }
 }

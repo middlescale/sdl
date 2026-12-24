@@ -71,6 +71,9 @@ message RegistrationResponse {
     bool manifest_authority_enabled = 17;
     string manifest_issuer = 18;
     bytes network_instance_id = 19;
+    uint64 punch_policy_epoch = 20;
+    uint64 punch_schedule_seq = 21;
+    PunchCoordinatorMode default_punch_coordinator = 22;
 }
 enum GatewayChannelKind {
     GATEWAY_CHANNEL_UNKNOWN = 0;
@@ -303,6 +306,12 @@ enum ChannelMode {
     CHANNEL_MODE_RELAY = 2;
 }
 
+enum PunchCoordinatorMode {
+    PUNCH_COORDINATOR_UNSPECIFIED = 0;
+    PUNCH_COORDINATOR_CONTROL = 1;
+    PUNCH_COORDINATOR_PEER = 2;
+}
+
 message DeviceInfo {
     string name = 1;
     fixed32 virtual_ip = 2;
@@ -314,6 +323,7 @@ message DeviceInfo {
     bool exit_node_advertised = 11;
     bool exit_node_approved = 12;
     bool exit_node_usable = 13;
+    PunchCoordinatorMode punch_coordinator = 14;
 }
 
 message SignedNetworkManifest {
@@ -378,6 +388,9 @@ message DeviceList {
     repeated GatewayAccessGrant gateway_access_grants = 3;
     uint64 gateway_policy_rev = 4;
     ManifestShadowHint manifest_shadow_hint = 5;
+    uint64 punch_policy_epoch = 6;
+    uint64 punch_schedule_seq = 7;
+    PunchCoordinatorMode default_punch_coordinator = 8;
 }
 
 message PunchInfo {
@@ -506,4 +519,38 @@ message ClientStatusInfo {
 }
 message RouteItem {
     fixed32 next_ip = 1;
+}
+
+message PeerPunchOffer {
+    uint64 session_id = 1;
+    uint32 attempt = 2;
+    int64 issued_at_unix_ms = 3;
+    uint32 candidate_ttl_ms = 4;
+    PunchNatType nat_type = 5;
+    uint32 public_port_range = 6;
+    PunchNatModel punch_model = 7;
+    ChannelMode preferred_channel_mode = 8;
+    repeated PunchEndpoint public_udp_endpoints = 9;
+    repeated PunchEndpoint local_udp_endpoints = 10;
+    uint64 candidate_revision = 11;
+}
+
+message PeerPunchAnswer {
+    uint64 session_id = 1;
+    uint32 attempt = 2;
+    bool accepted = 3;
+    string reason = 4;
+    uint32 candidate_ttl_ms = 5;
+    PunchNatType nat_type = 6;
+    uint32 public_port_range = 7;
+    PunchNatModel punch_model = 8;
+    ChannelMode preferred_channel_mode = 9;
+    repeated PunchEndpoint public_udp_endpoints = 10;
+    repeated PunchEndpoint local_udp_endpoints = 11;
+    uint64 candidate_revision = 12;
+}
+
+message PeerPunchCancel {
+    uint64 session_id = 1;
+    string reason = 2;
 }

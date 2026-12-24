@@ -92,6 +92,13 @@ impl GatewaySession {
         let mut state = self.state.lock();
         let auth_changed = state.session_id != grant.session_id || state.ticket != grant.ticket;
         state.gateway_id = grant.gateway_id.clone();
+        state.supports_observed_addr = grant
+            .gateway_capabilities
+            .iter()
+            .any(|cap| cap == crate::nat::observed_addr::CAPABILITY_GATEWAY_OBSERVED_ADDR_V1);
+        if state.connect_started_at.is_none() {
+            state.connect_started_at = Some(std::time::Instant::now());
+        }
         state.ticket = grant.ticket.clone();
         state.session_id = grant.session_id;
         state.policy_rev = grant.policy_rev;

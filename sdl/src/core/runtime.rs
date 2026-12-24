@@ -423,6 +423,7 @@ pub(crate) struct SdlNodeState {
     pub(crate) manifest_authority: Arc<RwLock<crate::control::manifest_authority::ManifestAuthorityState>>,
     pub(crate) trusted_time: Arc<crate::control::trusted_time::TrustedTimeState>,
     pub(crate) peer_handshake: Arc<crate::data_plane::peer_handshake::PeerHandshakeManager>,
+    pub(crate) autonomous_punch: Arc<crate::data_plane::autonomous_punch::AutonomousPunchManager>,
     pub(crate) data_plane_stats: DataPlaneStats,
     pub(crate) debug_watch: DebugWatch,
     pub(crate) tun: TunSubsystem,
@@ -458,6 +459,15 @@ impl SdlRuntime {
     }
 
     pub(crate) fn initiate_peer_handshake(&self, target_vip: Ipv4Addr, force: bool) {
+        self.initiate_peer_handshake_via(target_vip, force, None);
+    }
+
+    pub(crate) fn initiate_peer_handshake_via(
+        &self,
+        target_vip: Ipv4Addr,
+        force: bool,
+        via_gateway: Option<SocketAddr>,
+    ) {
         if self.state.trusted_time.is_clock_untrusted() {
             return;
         }
@@ -479,13 +489,22 @@ impl SdlRuntime {
             .peer_handshake
             .initiate(&ctx, target_vip, force, std::time::Instant::now())
         {
-            self.send_outbound_handshake_packet(pkt);
+            self.send_outbound_handshake_packet_with_options(pkt, via_gateway, via_gateway.is_some());
         }
     }
 
     pub(crate) fn send_outbound_handshake_packet(
         &self,
         pkt: crate::data_plane::peer_handshake::OutboundHandshakePacket,
+    ) {
+        self.send_outbound_handshake_packet_with_options(pkt, None, false);
+    }
+
+    pub(crate) fn send_outbound_handshake_packet_with_options(
+        &self,
+        pkt: crate::data_plane::peer_handshake::OutboundHandshakePacket,
+        via_gateway: Option<SocketAddr>,
+        bypass_ingress_hint: bool,
     ) {
         use crate::data_plane::peer_handshake::OutboundHandshakePacket;
         use crate::protocol::{control_packet, NetPacket, Protocol, HEAD_LEN, MAX_TTL};
@@ -522,7 +541,15 @@ impl SdlRuntime {
         if net_packet.set_payload(&payload).is_err() {
             return;
         }
-        if let Err(err) = self.send_to_peer(&net_packet, &dst_vip) {
+        let send_res = if let Some(gw_endpoint) = via_gateway {
+            self.data_plane
+                .gateway_sessions
+                .send_relay_to_or_active(gw_endpoint, &net_packet)
+        } else {
+            self.send_rendezvous_to_peer(&net_packet, &dst_vip, bypass_ingress_hint)
+                .map(|_| ())
+        };
+        if let Err(err) = send_res {
             log::debug!(
                 "send peer handshake {:?} to {} failed: {:?}",
                 sub_proto,
@@ -530,6 +557,266 @@ impl SdlRuntime {
                 err
             );
         }
+    }
+
+    pub(crate) fn peer_has_business_session(&self, peer_vip: Ipv4Addr) -> bool {
+        let Some(identity) = self.state.peers.identity_for_vip(&peer_vip) else {
+            return false;
+        };
+        self.state.peers.crypto.current_cipher(&identity).is_ok()
+    }
+
+    pub(crate) fn send_autonomous_punch_packets(
+        &self,
+        packets: Vec<crate::data_plane::autonomous_punch::OutboundAutonomousPunch>,
+    ) {
+        for pkt in packets {
+            self.send_autonomous_punch_packet(pkt, None);
+        }
+    }
+
+    pub(crate) fn send_autonomous_punch_packet(
+        &self,
+        pkt: crate::data_plane::autonomous_punch::OutboundAutonomousPunch,
+        via_gateway: Option<SocketAddr>,
+    ) {
+        use crate::data_plane::autonomous_punch::OutboundAutonomousPunch;
+        use crate::protocol::body::ENCRYPTION_RESERVED;
+        use crate::protocol::{control_packet, NetPacket, Protocol, HEAD_LEN, MAX_TTL};
+        let current = self.state.current_device.load();
+        if current.virtual_ip == Ipv4Addr::UNSPECIFIED {
+            return;
+        }
+        let (dst_vip, sub_proto, payload, bypass_ingress_hint) = match pkt {
+            OutboundAutonomousPunch::Offer {
+                dst_vip,
+                payload,
+                bypass_ingress_hint,
+            } => (
+                dst_vip,
+                control_packet::Protocol::PeerPunchOffer,
+                payload,
+                bypass_ingress_hint,
+            ),
+            OutboundAutonomousPunch::Answer { dst_vip, payload } => (
+                dst_vip,
+                control_packet::Protocol::PeerPunchAnswer,
+                payload,
+                false,
+            ),
+            OutboundAutonomousPunch::Cancel { dst_vip, payload } => (
+                dst_vip,
+                control_packet::Protocol::PeerPunchCancel,
+                payload,
+                false,
+            ),
+        };
+        let Some(peer_identity) = self.state.peers.identity_for_vip(&dst_vip) else {
+            return;
+        };
+        let Ok(cipher) = self.state.peers.crypto.current_cipher(&peer_identity) else {
+            return;
+        };
+        let Ok(mut net_packet) =
+            NetPacket::new_encrypt(vec![0u8; HEAD_LEN + payload.len() + ENCRYPTION_RESERVED])
+        else {
+            return;
+        };
+        net_packet.set_default_version();
+        net_packet.set_protocol(Protocol::Control);
+        net_packet.set_transport_protocol(sub_proto.into());
+        net_packet.set_initial_ttl(MAX_TTL);
+        net_packet.set_source(current.virtual_ip);
+        net_packet.set_destination(dst_vip);
+        if net_packet.set_payload(&payload).is_err() {
+            return;
+        }
+        if let Err(err) = cipher.encrypt_ipv4(&mut net_packet) {
+            log::debug!(
+                "encrypt autonomous punch {:?} for {} failed: {:?}",
+                sub_proto,
+                dst_vip,
+                err
+            );
+            return;
+        }
+        let send_res = if let Some(gw_endpoint) = via_gateway {
+            self.data_plane
+                .gateway_sessions
+                .send_relay_to_or_active(gw_endpoint, &net_packet)
+        } else {
+            self.send_rendezvous_to_peer(&net_packet, &dst_vip, bypass_ingress_hint)
+                .map(|_| ())
+        };
+        if let Err(err) = send_res {
+            log::debug!(
+                "send autonomous punch {:?} to {} failed: {:?}",
+                sub_proto,
+                dst_vip,
+                err
+            );
+        }
+    }
+
+    pub(crate) fn execute_autonomous_punch_actions(
+        &self,
+        actions: crate::data_plane::autonomous_punch::AutonomousPunchActions,
+    ) {
+        for (peer_vip, session_id) in actions.cancel_worker_sessions {
+            self.data_plane
+                .punch_coordinator
+                .cancel_autonomous_session(peer_vip, session_id);
+        }
+        self.send_autonomous_punch_packets(actions.outbound);
+        for submit in actions.submit_punch {
+            let autonomous_punch = &self.state.autonomous_punch;
+            let peer_vip = submit.peer_vip;
+            let session_id = submit.session_id;
+            let token = submit.ownership_token;
+            if !autonomous_punch.is_autonomous_token_valid(peer_vip, session_id, token) {
+                log::debug!(
+                    "dropping stale autonomous punch action for peer={} session_id={} before submit",
+                    peer_vip,
+                    session_id
+                );
+                continue;
+            }
+            let peer_nat_for_cache = submit.peer_nat.clone();
+            let queued = self
+                .data_plane
+                .punch_coordinator
+                .submit_autonomous_with_guard(peer_vip, session_id, submit.peer_nat, || {
+                    autonomous_punch.is_autonomous_token_valid(peer_vip, session_id, token)
+                });
+            if queued {
+                self.state
+                    .peers
+                    .nat_info_map
+                    .write()
+                    .insert(peer_vip, peer_nat_for_cache);
+            } else {
+                log::debug!(
+                    "autonomous punch submit skipped (superseded or worker busy) for peer={} session_id={}",
+                    peer_vip,
+                    session_id
+                );
+            }
+        }
+        for peer_vip in actions.rendezvous_fallback_peers {
+            self.data_plane
+                .gateway_sessions
+                .register_rendezvous_discovery(peer_vip);
+        }
+    }
+
+    pub(crate) fn trigger_observed_addr_probe(&self) -> usize {
+        if self.routes().use_channel_type().is_only_relay() {
+            return 0;
+        }
+        let targets = self.data_plane.gateway_sessions.observed_addr_udp_targets();
+        if targets.is_empty() {
+            return 0;
+        }
+        let instance_hint = self
+            .state
+            .manifest_authority
+            .read()
+            .pinned_scope()
+            .map(|(_, _, inst)| inst);
+        self.nat_test.request_observed_addr(&targets, instance_hint)
+    }
+
+    /// Handles direct-route recovery for `peer_vip` autonomously when the peer is
+    /// currently scheduled in `PEER` mode. Returns `true` if autonomous punch owns
+    /// this recovery (so Control `PunchTriggerManualRequest` must NOT be sent).
+    pub(crate) fn try_handle_autonomous_direct_recovery(&self, peer_vip: Ipv4Addr) -> bool {
+        if self.state.trusted_time.is_clock_untrusted() {
+            return false;
+        }
+        let current = self.state.current_device.load();
+        if current.virtual_ip == Ipv4Addr::UNSPECIFIED || peer_vip == current.virtual_ip {
+            return false;
+        }
+        let control_online = self.control_session.is_control_online();
+        let has_session = self.peer_has_business_session(peer_vip);
+        let peer_supports = self
+            .state
+            .peer_handshake
+            .peer_supports_punch_coord(peer_vip);
+        let mode = self.state.autonomous_punch.effective_mode_for_peer(
+            peer_vip,
+            control_online,
+            has_session,
+            peer_supports,
+        );
+        if mode != crate::proto::message::PunchCoordinatorMode::PUNCH_COORDINATOR_PEER {
+            // If Control is offline and we have no business session yet in authority
+            // mode, initiate Noise_XX handshake first so we learn peer_capabilities.
+            if !control_online
+                && !has_session
+                && self.state.manifest_authority.read().is_enabled()
+            {
+                self.initiate_peer_handshake(peer_vip, false);
+                return true;
+            }
+            return false;
+        }
+        if !has_session {
+            if self.state.manifest_authority.read().is_enabled() {
+                self.initiate_peer_handshake(peer_vip, false);
+            }
+            return true;
+        }
+        if !self.nat_test.has_public_udp_endpoints()
+            || self.data_plane.route_manager.direct_path_count(&peer_vip) == 0
+        {
+            let _ = self.trigger_observed_addr_probe();
+        }
+        let local_nat = self.nat_test.nat_info();
+        let candidate_revision = self.nat_test.candidate_revision();
+        let local_channel_type = self.data_plane.route_manager.use_channel_type();
+        let peer_channel_mode = self.state.peers.preferred_channel_mode(&peer_vip);
+        if let Some(offer_pkt) = self.state.autonomous_punch.maybe_initiate_offer(
+            peer_vip,
+            control_online,
+            has_session,
+            peer_supports,
+            local_channel_type,
+            peer_channel_mode,
+            &local_nat,
+            candidate_revision,
+            crate::handle::now_time() as i64,
+            std::time::Instant::now(),
+        ) {
+            self.send_autonomous_punch_packet(offer_pkt, None);
+        }
+        true
+    }
+
+    /// Sends Rendezvous control signaling (`PeerHandshake*`, `PeerPunchOffer/Answer/Cancel`)
+    /// using an existing P2P direct path when available, or authorized HRW Rendezvous
+    /// Gateways otherwise. Unlike business `IpTurn` (`send_to_peer`), `UseChannelType::P2p`
+    /// permits Rendezvous signaling through Gateway while strictly forbidding business relay.
+    pub(crate) fn send_rendezvous_to_peer<B: AsRef<[u8]>>(
+        &self,
+        packet: &NetPacket<B>,
+        vip: &Ipv4Addr,
+        bypass_ingress_hint: bool,
+    ) -> io::Result<RouteKind> {
+        let peer_identity = self.state.peers.identity_for_vip(vip);
+        let (direct_route, _) = self.data_plane.route_manager.payload_route_read(vip);
+        if let Some(route) = direct_route {
+            if self.data_plane.send_p2p(packet, route.endpoint).is_ok() {
+                return Ok(RouteKind::P2p);
+            }
+        }
+        self.data_plane.gateway_sessions.send_rendezvous_for_peer(
+            peer_identity.as_ref(),
+            *vip,
+            bypass_ingress_hint,
+            packet,
+        )?;
+        Ok(RouteKind::GatewayRelay)
     }
 
     pub(crate) fn set_gateway_selection(&self, endpoint: Option<SocketAddr>) -> anyhow::Result<()> {

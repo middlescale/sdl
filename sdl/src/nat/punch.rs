@@ -322,9 +322,23 @@ impl Punch {
         &mut self,
         buf: &[u8],
         id: Ipv4Addr,
-        mut nat_info: NatInfo,
+        nat_info: NatInfo,
         count: usize,
     ) -> io::Result<bool> {
+        self.punch_cancellable(buf, id, nat_info, count, &|| false)
+    }
+
+    pub fn punch_cancellable(
+        &mut self,
+        buf: &[u8],
+        id: Ipv4Addr,
+        mut nat_info: NatInfo,
+        count: usize,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> io::Result<bool> {
+        if should_cancel() {
+            return Ok(false);
+        }
         if self.route_manager.has_enough_direct_paths(&id) {
             log::info!("已打洞成功,无需打洞:{:?}", id);
             return Ok(false);
@@ -346,6 +360,9 @@ impl Punch {
         }
         for addr in ordered_punch_probe_endpoints(&nat_info, self.punch_model, nat_info.punch_model)
         {
+            if should_cancel() {
+                return Ok(sent);
+            }
             if self.nat_test.is_local_address(false, addr) {
                 continue;
             }
@@ -355,7 +372,7 @@ impl Punch {
             log::info!("发送到打洞地址:{:?},rs={:?} {}", addr, rs, id);
             thread::sleep(Duration::from_millis(3));
         }
-        if !self.punch_model.use_ipv4() || !nat_info.punch_model.use_ipv4() {
+        if should_cancel() || !self.punch_model.use_ipv4() || !nat_info.punch_model.use_ipv4() {
             return Ok(sent);
         }
 
@@ -375,7 +392,7 @@ impl Punch {
                     max_k2 = max_k2.mul(2).div(count).max(max_k1 as usize);
                 }
                 let port = nat_info.public_ports.get(0).map(|e| *e).unwrap_or(0);
-                if nat_info.public_port_range < max_k1 * 3 {
+                if port > 0 && nat_info.public_port_range < max_k1 * 3 {
                     //端口变化不大时，在预测的范围内随机发送
                     let min_port = if port > nat_info.public_port_range {
                         port - nat_info.public_port_range
@@ -384,22 +401,27 @@ impl Punch {
                     };
                     let (max_port, overflow) = port.overflowing_add(nat_info.public_port_range);
                     let max_port = if overflow { 65535 } else { max_port };
-                    let k = if max_port - min_port + 1 > max_k1 {
+                    let span = max_port.saturating_sub(min_port).saturating_add(1);
+                    let k = if span > max_k1 {
                         max_k1 as usize
                     } else {
-                        (max_port - min_port + 1) as usize
+                        span as usize
                     };
                     let mut nums: Vec<u16> = (min_port..=max_port).collect();
                     nums.shuffle(&mut rand::thread_rng());
-                    self.punch_symmetric(
+                    let sent_k1 = self.punch_symmetric(
                         id,
                         &nums[..k],
                         buf,
                         &nat_info.public_ips,
                         max_k1 as usize,
+                        should_cancel,
                     )?;
-                    if k > 0 && !nat_info.public_ips.is_empty() {
+                    if sent_k1 > 0 && !nat_info.public_ips.is_empty() {
                         sent = true;
+                    }
+                    if should_cancel() {
+                        return Ok(sent);
                     }
                 }
                 let start = *self.port_index.entry(id).or_insert(0);
@@ -407,15 +429,16 @@ impl Punch {
                 if end > self.port_vec.len() {
                     end = self.port_vec.len();
                 }
-                let mut index = start
-                    + self.punch_symmetric(
-                        id,
-                        &self.port_vec[start..end],
-                        buf,
-                        &nat_info.public_ips,
-                        max_k2,
-                    )?;
-                if start < end && !nat_info.public_ips.is_empty() {
+                let progressed = self.punch_symmetric(
+                    id,
+                    &self.port_vec[start..end],
+                    buf,
+                    &nat_info.public_ips,
+                    max_k2,
+                    should_cancel,
+                )?;
+                let mut index = start + progressed;
+                if progressed > 0 && !nat_info.public_ips.is_empty() {
                     sent = true;
                 }
                 if index >= self.port_vec.len() {
@@ -431,7 +454,13 @@ impl Punch {
                     .copied()
                     .filter(|port| *port != 0)
                 {
+                    if should_cancel() {
+                        return Ok(sent);
+                    }
                     for ip in &nat_info.public_ips {
+                        if should_cancel() {
+                            return Ok(sent);
+                        }
                         if ip.is_unspecified() {
                             continue;
                         }
@@ -458,10 +487,17 @@ impl Punch {
         buf: &[u8],
         ips: &Vec<Ipv4Addr>,
         max: usize,
+        should_cancel: &dyn Fn() -> bool,
     ) -> io::Result<usize> {
         let mut count = 0;
         for (index, port) in ports.iter().enumerate() {
+            if should_cancel() {
+                return Ok(index);
+            }
             for pub_ip in ips {
+                if should_cancel() {
+                    return Ok(index);
+                }
                 count += 1;
                 if count == max {
                     return Ok(index);

@@ -1,0 +1,219 @@
+{
+  "version": 1,
+  "domain": "sdl-hrw-rendezvous-v1\\0",
+  "cases": [
+    {
+      "name": "standard_5_gateways_instance_a",
+      "issuer": "ctrl.middlescale.net",
+      "network_instance_id_hex": "0102030405060708090a0b0c0d0e0f10",
+      "input_gateway_ids": [
+        "gw-us-1",
+        "gw-eu-1",
+        "gw-ap-1",
+        "gw-ap-2",
+        "gw-cn-1"
+      ],
+      "expected_order": [
+        "gw-cn-1",
+        "gw-eu-1",
+        "gw-us-1",
+        "gw-ap-2",
+        "gw-ap-1"
+      ],
+      "expected_entries": [
+        {
+          "gateway_id": "gw-cn-1",
+          "score_u64": 15443127977616696440,
+          "sha256_hex": "d65103130ebd6478ac22aa37dc12299cbe35eccdebbe8e13d35910f0659b7141"
+        },
+        {
+          "gateway_id": "gw-eu-1",
+          "score_u64": 13421922517639245326,
+          "sha256_hex": "ba443f6adab42e0e67dc55f5df8daa51465192c67bc67b19a315a204c75380ab"
+        },
+        {
+          "gateway_id": "gw-us-1",
+          "score_u64": 6808012728971229669,
+          "sha256_hex": "5e7aeb81b0aaf9e5c2d98a3120c8fb927dc055483e08ed6581e4c20845a3c336"
+        },
+        {
+          "gateway_id": "gw-ap-2",
+          "score_u64": 3898924419079138247,
+          "sha256_hex": "361bc31a0d4eebc7c501155f1ae3d8e1ce77c04b6762f40bb297d7a1fa2a3910"
+        },
+        {
+          "gateway_id": "gw-ap-1",
+          "score_u64": 2095767857033665330,
+          "sha256_hex": "1d15a9c31a2c5b32b005260efcfa0855a8fb86793d12c61cb3f2c9d531270141"
+        }
+      ]
+    },
+    {
+      "name": "same_gateways_different_instance_reshuffles",
+      "issuer": "ctrl.middlescale.net",
+      "network_instance_id_hex": "ffeeddccbbaa99887766554433221100",
+      "input_gateway_ids": [
+        "gw-us-1",
+        "gw-eu-1",
+        "gw-ap-1",
+        "gw-ap-2",
+        "gw-cn-1"
+      ],
+      "expected_order": [
+        "gw-eu-1",
+        "gw-us-1",
+        "gw-ap-2",
+        "gw-ap-1",
+        "gw-cn-1"
+      ],
+      "expected_entries": [
+        {
+          "gateway_id": "gw-eu-1",
+          "score_u64": 17513731453377160384,
+          "sha256_hex": "f30d45f71221a4c0833f80e7da4aaa74e8b7ace8f1d453ccd28e79c2f9d46b1e"
+        },
+        {
+          "gateway_id": "gw-us-1",
+          "score_u64": 15590685858701560925,
+          "sha256_hex": "d85d3e2f7c9ccc5db57fac2627b095ad43c76890fff7c6491d89b69fad8a5bb3"
+        },
+        {
+          "gateway_id": "gw-ap-2",
+          "score_u64": 13660005181272194056,
+          "sha256_hex": "bd921656abb97c08968dac6964c5076e0de8969dfdaadd10146cb68b55b6f743"
+        },
+        {
+          "gateway_id": "gw-ap-1",
+          "score_u64": 9075096248834744170,
+          "sha256_hex": "7df137f4d6465f6a68c12525257772b186987900a853aa0b35f3e4ff296f42b6"
+        },
+        {
+          "gateway_id": "gw-cn-1",
+          "score_u64": 6555529630976640578,
+          "sha256_hex": "5af9eb7778e906424d32fc25acb70c4866699f5df1b70434a936ceb60b6abf6f"
+        }
+      ]
+    },
+    {
+      "name": "different_issuer_same_instance_isolated",
+      "issuer": "ctrl-alt.middlescale.net",
+      "network_instance_id_hex": "0102030405060708090a0b0c0d0e0f10",
+      "input_gateway_ids": [
+        "gw-us-1",
+        "gw-eu-1",
+        "gw-ap-1",
+        "gw-ap-2",
+        "gw-cn-1"
+      ],
+      "expected_order": [
+        "gw-cn-1",
+        "gw-ap-1",
+        "gw-us-1",
+        "gw-eu-1",
+        "gw-ap-2"
+      ],
+      "expected_entries": [
+        {
+          "gateway_id": "gw-cn-1",
+          "score_u64": 15689200694017570192,
+          "sha256_hex": "d9bb3ce800bab590b15e481f54a1921e96934579d9d3cc61214363cc0cefb812"
+        },
+        {
+          "gateway_id": "gw-ap-1",
+          "score_u64": 15359679991843060778,
+          "sha256_hex": "d5288b92d17afc2aa6b913576b36c962f9da46cf052f311d031f980c890be97d"
+        },
+        {
+          "gateway_id": "gw-us-1",
+          "score_u64": 13655732503600596945,
+          "sha256_hex": "bd82e85c60de87d10f3f7df494f09a17d828c84d4ff6fa8c085d0d326a3206d7"
+        },
+        {
+          "gateway_id": "gw-eu-1",
+          "score_u64": 11003442512703181380,
+          "sha256_hex": "98b414aaa41ad244736385589b8bec6894f1e6a11b4b13f02bab349f8e26f49a"
+        },
+        {
+          "gateway_id": "gw-ap-2",
+          "score_u64": 8229028329604964109,
+          "sha256_hex": "723361aaa0badf0d8b5f7405007bcb92c9c22d5935d44c61fa5783584ad308e7"
+        }
+      ]
+    },
+    {
+      "name": "dedup_and_trim_whitespace_and_9_gateways",
+      "issuer": "ctrl.middlescale.net",
+      "network_instance_id_hex": "11223344556677889900aabbccddeeff",
+      "input_gateway_ids": [
+        "gw-01",
+        " gw-02 ",
+        "gw-01",
+        "gw-03",
+        "gw-04",
+        "gw-05",
+        "gw-06",
+        "gw-07",
+        "gw-08",
+        "gw-09"
+      ],
+      "expected_order": [
+        "gw-09",
+        "gw-08",
+        "gw-06",
+        "gw-01",
+        "gw-02",
+        "gw-05",
+        "gw-04",
+        "gw-07",
+        "gw-03"
+      ],
+      "expected_entries": [
+        {
+          "gateway_id": "gw-09",
+          "score_u64": 18390134525762923639,
+          "sha256_hex": "ff36e1ea83beec77e6107cc0656eb53fe08d469994c3b3e0f42778bbb34d3ed3"
+        },
+        {
+          "gateway_id": "gw-08",
+          "score_u64": 17383131636132085880,
+          "sha256_hex": "f13d4a1f8f820078287f41659552115720363cb7db791a3e6182283ddbb0fc2a"
+        },
+        {
+          "gateway_id": "gw-06",
+          "score_u64": 16765541682935229596,
+          "sha256_hex": "e8ab2b553e5bec9cf610a9fa69dca634286035542d9955410688b40058143fc0"
+        },
+        {
+          "gateway_id": "gw-01",
+          "score_u64": 15928141445326465040,
+          "sha256_hex": "dd0c2040ecdc68101245eca049a760763f7afe87d8163cfcaa0fdaaf1bcb403d"
+        },
+        {
+          "gateway_id": "gw-02",
+          "score_u64": 14983817531116639003,
+          "sha256_hex": "cff136a8297a531b15a1f555e08ecbd8c8b4cc07ae1f97775799a893f5f4b347"
+        },
+        {
+          "gateway_id": "gw-05",
+          "score_u64": 10827408327216119827,
+          "sha256_hex": "9642ae81edd2c013b701e77cf2df77a6c9d607d9369ca96ad376057158feeaaf"
+        },
+        {
+          "gateway_id": "gw-04",
+          "score_u64": 8277836203187075169,
+          "sha256_hex": "72e0c82b3fd5786170036977fb752e665b5df60d0b26563aec3313cdb2cc0422"
+        },
+        {
+          "gateway_id": "gw-07",
+          "score_u64": 7574558645243964294,
+          "sha256_hex": "691e3cf4c4216b862ceabaa43427c7733f9900911366a6e1185967a192bec086"
+        },
+        {
+          "gateway_id": "gw-03",
+          "score_u64": 871732498492543323,
+          "sha256_hex": "0c190416b7cfd15b1f91defc03ae9ef3ede05b0a6479139087e19daebfeca1cd"
+        }
+      ]
+    }
+  ]
+}

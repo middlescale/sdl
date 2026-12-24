@@ -206,6 +206,26 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 self.runtime.force_apply_dns_profile(&self.callback);
             }
             self.set_device_info_list(device_list_update);
+            let (punch_cancels, cancelled_workers) = self
+                .runtime
+                .state
+                .autonomous_punch
+                .apply_control_schedule(
+                    true,
+                    response.punch_policy_epoch,
+                    response.punch_schedule_seq,
+                    response.default_punch_coordinator.enum_value_or_default(),
+                    &response.device_info_list,
+                );
+            for peer_vip in cancelled_workers {
+                self.runtime
+                    .data_plane
+                    .punch_coordinator
+                    .cancel_autonomous_peer(peer_vip);
+            }
+            if !punch_cancels.is_empty() {
+                self.runtime.send_autonomous_punch_packets(punch_cancels);
+            }
             if recovering_from_auth_pending {
                 self.runtime.finish_auth_pending_recovery();
             }

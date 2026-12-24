@@ -21,6 +21,7 @@ mod auth;
 mod endpoint;
 mod grants;
 mod health;
+pub(crate) mod hrw;
 mod maintenance;
 mod registry;
 mod relay;
@@ -161,6 +162,8 @@ struct GatewaySessionState {
     // Stream gateway authentication is bound to one transport connection on
     // the gateway. Never reuse an ACK after that connection has been replaced.
     authenticated_transport_generation: u64,
+    supports_observed_addr: bool,
+    connect_started_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +283,8 @@ pub struct GatewaySessions {
     worker_waker: Arc<Mutex<Option<mpsc::Sender<GatewayWorkerSignal>>>>,
     maintenance_lock: Arc<Mutex<()>>,
     device_signing_key: Arc<Mutex<Option<Arc<ed25519_dalek::SigningKey>>>>,
+    rendezvous_explorer: Arc<Mutex<hrw::RendezvousExplorer>>,
+    rendezvous_probe_cb: Arc<Mutex<Option<Arc<dyn Fn(Ipv4Addr, SocketAddr) + Send + Sync>>>>,
     debug_watch: DebugWatch,
     stats: DataPlaneStats,
 }
@@ -304,6 +309,8 @@ impl GatewaySessions {
             worker_waker: Arc::new(Mutex::new(None)),
             maintenance_lock: Arc::new(Mutex::new(())),
             device_signing_key: Arc::new(Mutex::new(None)),
+            rendezvous_explorer: Arc::new(Mutex::new(hrw::RendezvousExplorer::default())),
+            rendezvous_probe_cb: Arc::new(Mutex::new(None)),
             debug_watch,
             stats,
         }

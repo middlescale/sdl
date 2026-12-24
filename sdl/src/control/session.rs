@@ -96,6 +96,7 @@ pub struct ControlSession {
     last_device_auth_retry_at_ms: Arc<AtomicU64>,
     control_online: Arc<AtomicBool>,
     offline_data_plane_active: Arc<AtomicBool>,
+    autonomous_recovery_handler: Arc<RwLock<Option<Arc<dyn Fn(Ipv4Addr) -> bool + Send + Sync>>>>,
 }
 
 impl ControlSession {
@@ -159,7 +160,15 @@ impl ControlSession {
             last_device_auth_retry_at_ms: Arc::new(AtomicU64::new(0)),
             control_online: Arc::new(AtomicBool::new(false)),
             offline_data_plane_active: Arc::new(AtomicBool::new(false)),
+            autonomous_recovery_handler: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn set_autonomous_recovery_handler(
+        &self,
+        handler: Arc<dyn Fn(Ipv4Addr) -> bool + Send + Sync>,
+    ) {
+        *self.autonomous_recovery_handler.write() = Some(handler);
     }
 
     pub(crate) fn mark_control_online(&self) {
@@ -886,6 +895,11 @@ impl ControlSession {
     /// The target keeps control from selecting an unrelated online peer when
     /// several peers are present in the virtual network.
     pub fn request_direct_recovery_for(&self, target: std::net::Ipv4Addr) {
+        if let Some(handler) = self.autonomous_recovery_handler.read().clone() {
+            if handler(target) {
+                return;
+            }
+        }
         self.spawn_status_report_with_nat_ready_for_target(
             PunchTriggerReason::PunchTriggerManualRequest,
             Some(target),
@@ -1185,6 +1199,12 @@ fn handshake_request_packet() -> io::Result<NetPacket<Vec<u8>>> {
             .capabilities
             .push(crate::data_plane::peer_handshake::PEER_HANDSHAKE_NOISE_XX_CAPABILITY.into());
     }
+    request
+        .capabilities
+        .push(crate::data_plane::gateway_session::hrw::HRW_RENDEZVOUS_CAPABILITY.into());
+    request
+        .capabilities
+        .push(crate::data_plane::autonomous_punch::CAPABILITY_PEER_PUNCH_COORD_V1.into());
     request
         .capabilities
         .push(CAPABILITY_UDP_ENDPOINT_REPORT_V1.to_string());

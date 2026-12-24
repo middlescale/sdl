@@ -252,6 +252,9 @@ impl Sdl {
                             device_signing_key.clone(),
                         ),
                     ),
+                    autonomous_punch: Arc::new(
+                        crate::data_plane::autonomous_punch::AutonomousPunchManager::new(),
+                    ),
                     data_plane_stats: data_plane_stats.clone(),
                     debug_watch: debug_watch.clone(),
                     tun,
@@ -278,6 +281,26 @@ impl Sdl {
             runtime.state.tun.writer(),
             callback.clone(),
         );
+        {
+            let rt = runtime.clone();
+            runtime
+                .control_session
+                .set_autonomous_recovery_handler(Arc::new(move |peer_ip| {
+                    rt.try_handle_autonomous_direct_recovery(peer_ip)
+                }));
+        }
+        {
+            let rt = runtime.clone();
+            gateway_sessions.set_rendezvous_probe_callback(Arc::new(move |peer_vip, gw_endpoint| {
+                if let Some(offer_pkt) = rt.state.autonomous_punch.pending_offer_for_peer(peer_vip) {
+                    rt.send_autonomous_punch_packet(offer_pkt, Some(gw_endpoint));
+                } else if !rt.peer_has_business_session(peer_vip)
+                    && rt.state.manifest_authority.read().is_enabled()
+                {
+                    rt.initiate_peer_handshake_via(peer_vip, true, Some(gw_endpoint));
+                }
+            }));
+        }
         let control_handler = handler.clone();
         {
             let handler = handler.clone();
@@ -303,12 +326,140 @@ impl Sdl {
                             .peer_handshake
                             .poll_retransmits(std::time::Instant::now())
                         {
-                            runtime.send_outbound_handshake_packet(pkt);
+                            let dst_vip = match &pkt {
+                                crate::data_plane::peer_handshake::OutboundHandshakePacket::Init { dst_vip, .. }
+                                | crate::data_plane::peer_handshake::OutboundHandshakePacket::Resp { dst_vip, .. }
+                                | crate::data_plane::peer_handshake::OutboundHandshakePacket::Confirm { dst_vip, .. }
+                                | crate::data_plane::peer_handshake::OutboundHandshakePacket::Ack { dst_vip, .. }
+                                | crate::data_plane::peer_handshake::OutboundHandshakePacket::ManifestChunk { dst_vip, .. } => *dst_vip,
+                            };
+                            runtime
+                                .data_plane
+                                .gateway_sessions
+                                .register_rendezvous_discovery(dst_vip);
+                            runtime.send_outbound_handshake_packet_with_options(pkt, None, true);
                         }
                     }
                 })
             {
                 log::warn!("failed to start peer handshake retransmit worker: {err}");
+            }
+        }
+        {
+            let runtime = runtime.clone();
+            let stop = stop_manager.clone();
+            if let Err(err) = std::thread::Builder::new()
+                .name("phase3RendezvousPunch".into())
+                .spawn(move || {
+                    let mut last_observed_probe: Option<std::time::Instant> = None;
+                    let mut last_underlay_gen = runtime.nat_test.underlay_generation();
+                    let mut last_candidate_rev = runtime.nat_test.candidate_revision();
+                    let mut last_offline_repunch = std::time::Instant::now();
+                    let mut last_offline_repunch_target: Option<Ipv4Addr> = None;
+                    while !stop.is_stopping() {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if stop.is_stopping() {
+                            break;
+                        }
+                        let now = std::time::Instant::now();
+                        let current = runtime.state.current_device.load();
+                        if current.virtual_ip == Ipv4Addr::UNSPECIFIED
+                            || runtime.state.trusted_time.is_clock_untrusted()
+                        {
+                            continue;
+                        }
+                        // 1. P3-02 ObservedAddr aggregation flush & periodic probing over real UdpChannel.
+                        let direct_enabled = !runtime.routes().use_channel_type().is_only_relay();
+                        if direct_enabled {
+                            let cur_underlay_gen = runtime.nat_test.underlay_generation();
+                            let need_probe = cur_underlay_gen != last_underlay_gen
+                                || (!runtime.nat_test.has_public_udp_endpoints()
+                                    && last_observed_probe
+                                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3)))
+                                || last_observed_probe
+                                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(25));
+                            if need_probe {
+                                if runtime.trigger_observed_addr_probe() > 0 {
+                                    last_observed_probe = Some(now);
+                                    last_underlay_gen = cur_underlay_gen;
+                                }
+                            }
+                            let _ = runtime.nat_test.flush_candidate_aggregation();
+                            let cur_candidate_rev = runtime.nat_test.candidate_revision();
+                            if cur_candidate_rev != last_candidate_rev {
+                                last_candidate_rev = cur_candidate_rev;
+                                runtime
+                                    .state
+                                    .autonomous_punch
+                                    .on_local_candidate_revision_changed(cur_candidate_rev, now);
+                                // §3.4 trigger #3: revalidate existing direct P2P routes (2 s)
+                                // and immediately re-offer active peers without direct routes.
+                                let routes_to_probe = runtime
+                                    .routes()
+                                    .begin_underlay_revalidation(Duration::from_secs(2));
+                                for (peer_ip, route) in &routes_to_probe {
+                                    let _ = runtime.routes().send_immediate_heartbeat(
+                                        current,
+                                        *peer_ip,
+                                        route.endpoint,
+                                    );
+                                }
+                                let active_missing: Vec<Ipv4Addr> = runtime
+                                    .state
+                                    .peers
+                                    .list()
+                                    .into_iter()
+                                    .filter(|p| {
+                                        runtime.routes().is_peer_active(&p.virtual_ip)
+                                            && runtime.routes().direct_path_count(&p.virtual_ip) == 0
+                                    })
+                                    .map(|p| p.virtual_ip)
+                                    .collect();
+                                for peer_vip in active_missing {
+                                    let _ = runtime.try_handle_autonomous_direct_recovery(peer_vip);
+                                }
+                            }
+                        }
+
+                        // 2. P3-03 autonomous punch state machine tick (retransmits, timeouts, 2 s rendezvous fallback).
+                        let route_mgr = runtime.routes().clone();
+                        let actions = runtime
+                            .state
+                            .autonomous_punch
+                            .poll_tick(now, |vip| route_mgr.direct_path_count(&vip) > 0);
+                        runtime.execute_autonomous_punch_actions(actions);
+
+                        // 3. Offline periodic 60 s bounded recovery (when Control loop is disconnected).
+                        if direct_enabled
+                            && !runtime.control_session.is_control_online()
+                            && now.saturating_duration_since(last_offline_repunch)
+                                >= Duration::from_secs(60)
+                        {
+                            last_offline_repunch = now;
+                            let mut missing: Vec<Ipv4Addr> = runtime
+                                .state
+                                .peers
+                                .list()
+                                .into_iter()
+                                .filter(|p| {
+                                    runtime.routes().is_peer_active(&p.virtual_ip)
+                                        && runtime.routes().direct_path_count(&p.virtual_ip) == 0
+                                })
+                                .map(|p| p.virtual_ip)
+                                .collect();
+                            missing.sort_unstable();
+                            let next_target = last_offline_repunch_target
+                                .and_then(|last| missing.iter().copied().find(|ip| *ip > last))
+                                .or_else(|| missing.first().copied());
+                            if let Some(target) = next_target {
+                                last_offline_repunch_target = Some(target);
+                                let _ = runtime.try_handle_autonomous_direct_recovery(target);
+                            }
+                        }
+                    }
+                })
+            {
+                log::warn!("failed to start phase3 rendezvous/punch worker: {err}");
             }
         }
 
@@ -516,6 +667,23 @@ impl Sdl {
             .data_plane
             .gateway_sessions
             .peer_relay_health_summary(ip)
+    }
+
+    /// Local rendezvous state, independent of the peer's membership status.
+    pub fn peer_rendezvous_status(&self, ip: Ipv4Addr) -> &'static str {
+        self.runtime
+            .data_plane
+            .gateway_sessions
+            .rendezvous_peer_status(ip)
+            .as_str()
+    }
+
+    pub fn peer_rendezvous_unreachable(&self, ip: Ipv4Addr) -> bool {
+        is_peer_rendezvous_unreachable(
+            self.runtime.control_session.is_control_online(),
+            self.runtime.routes().direct_path_count(&ip),
+            self.peer_rendezvous_status(ip),
+        )
     }
     pub fn set_gateway_selection(&self, endpoint: Option<SocketAddr>) -> anyhow::Result<()> {
         self.runtime.set_gateway_selection(endpoint)
@@ -796,5 +964,49 @@ impl Sdl {
 impl Drop for Sdl {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+fn is_peer_rendezvous_unreachable(
+    control_online: bool,
+    direct_path_count: usize,
+    rendezvous_status: &str,
+) -> bool {
+    !control_online
+        && direct_path_count == 0
+        && matches!(
+            rendezvous_status,
+            "no_reachable_gateway" | "rendezvous_budget_exhausted"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_peer_rendezvous_unreachable;
+
+    #[test]
+    fn peer_rendezvous_unreachable_suppresses_online_for_both_no_gateway_and_budget_exhausted() {
+        assert!(is_peer_rendezvous_unreachable(
+            false,
+            0,
+            "no_reachable_gateway"
+        ));
+        assert!(is_peer_rendezvous_unreachable(
+            false,
+            0,
+            "rendezvous_budget_exhausted"
+        ));
+        assert!(!is_peer_rendezvous_unreachable(false, 0, "discovering"));
+        assert!(!is_peer_rendezvous_unreachable(false, 0, "ready"));
+        assert!(!is_peer_rendezvous_unreachable(
+            true,
+            0,
+            "rendezvous_budget_exhausted"
+        ));
+        assert!(!is_peer_rendezvous_unreachable(
+            false,
+            1,
+            "no_reachable_gateway"
+        ));
     }
 }

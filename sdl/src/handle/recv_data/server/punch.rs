@@ -168,6 +168,23 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         let punch_start = PunchStart::parse_from_bytes(net_packet.payload())
             .map_err(|e| io::Error::other(format!("PunchStart {:?}", e)))?;
         let (peer_ip, peer_nat_info) = build_peer_nat_info_from_punch_start(&punch_start);
+        // Phase 3 single-node mutual exclusion: ALWAYS invalidate any local
+        // autonomous session / ownership token and abort any autonomous worker
+        // task for this peer, WITHOUT disturbing an already-running Control task
+        // when this PunchStart is a duplicate coalescing onto it.
+        if let Some(cancel_pkt) = self
+            .runtime
+            .state
+            .autonomous_punch
+            .on_control_punch_start(peer_ip)
+        {
+            self.runtime
+                .send_autonomous_punch_packet(cancel_pkt, None);
+        }
+        self.runtime
+            .data_plane
+            .punch_coordinator
+            .cancel_autonomous_peer(peer_ip);
         let endpoint_fingerprint = punch_start_endpoint_fingerprint(&punch_start);
         log::info!(
             "PunchStart received peer={} session_id={} attempt={} endpoints={} public_ips={:?} public_ports={:?} local_ipv4={:?}",
@@ -253,7 +270,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     .runtime
                     .data_plane
                     .punch_coordinator
-                    .submit_local(peer_ip, peer_nat_info);
+                    .submit_control(peer_ip, punch_start.session_id, peer_nat_info);
                 if accepted && start.coalesced {
                     self.punch_sessions
                         .mark_endpoint_refresh_completed(peer_ip, endpoint_fingerprint);
@@ -306,9 +323,11 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         let bytes = ack
             .write_to_bytes()
             .map_err(|e| io::Error::other(format!("PunchAck {:?}", e)))?;
-        self.send_service_packet(current_device, service_packet::Protocol::PunchAck, &bytes)?;
         if !accepted {
             self.punch_sessions.remove(peer_ip);
+        }
+        self.send_service_packet(current_device, service_packet::Protocol::PunchAck, &bytes)?;
+        if !accepted {
             self.send_punch_result(
                 current_device,
                 punch_start.session_id,
@@ -1028,5 +1047,142 @@ mod tests {
         endpoint.ip = u32::from(Ipv4Addr::new(1, 2, 3, 4));
         endpoint.port = 51820;
         assert_eq!(format_punch_endpoint(Some(&endpoint)), "1.2.3.4:51820/udp");
+    }
+
+    #[test]
+    fn duplicate_punch_start_through_handler_preserves_running_control_worker() {
+        use crate::nat::punch::Punch;
+        use crate::nat::punch_workers::{spawn_punch_workers, PunchTaskOwner};
+
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-dup-punch-start-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handler = super::device_list::tests::build_test_handler(
+            "dev-self",
+            vec![0x11u8; 32],
+            &dir,
+            super::device_list::tests::TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        let current_device = CurrentDeviceInfo::new(
+            Ipv4Addr::new(10, 26, 0, 2),
+            Ipv4Addr::new(10, 26, 0, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+        );
+        handler.runtime.state.current_device.store(current_device);
+
+        let punch = Punch::new(
+            handler.runtime.data_plane.udp_channel.clone(),
+            handler.runtime.data_plane.route_manager.clone(),
+            PunchModel::IPv4Udp,
+            handler.runtime.nat_test.clone(),
+            handler.runtime.state.current_device.clone(),
+            handler.runtime.state.peers.probe_tracker.clone(),
+        );
+        spawn_punch_workers(
+            handler.runtime.state.current_device.clone(),
+            handler.runtime.state.peers.table.clone(),
+            handler.runtime.state.peers.crypto.clone(),
+            false,
+            handler.runtime.data_plane.punch_coordinator.clone(),
+            punch,
+        );
+
+        let peer_ip = Ipv4Addr::new(10, 26, 0, 6);
+        let make_punch_start_packet = |session_id: u64, attempt: u32| {
+            let mut start = PunchStart::new();
+            start.session_id = session_id;
+            start.attempt = attempt;
+            start.source = u32::from(current_device.virtual_ip);
+            start.target = u32::from(peer_ip);
+            start.timeout_ms = 5000;
+            // Two distinct global IPs + multiple ports triggers a multi-hundred-ms
+            // Symmetric scan so the Control worker stays deterministically in-flight
+            // while the duplicate PunchStart is processed.
+            for (idx, ip) in [
+                Ipv4Addr::new(198, 16, 250, 20),
+                Ipv4Addr::new(198, 16, 250, 21),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut pub_ep = PunchEndpoint::new();
+                pub_ep.ip = u32::from(ip);
+                pub_ep.port = 42000 + idx as u32;
+                start.peer_endpoints.push(pub_ep);
+            }
+            let payload = start.write_to_bytes().unwrap();
+            let mut buf = vec![0u8; 12 + payload.len()];
+            let mut pkt = NetPacket::new(buf.as_mut_slice()).unwrap();
+            pkt.set_default_version();
+            pkt.set_protocol(Protocol::Service);
+            pkt.set_transport_protocol(service_packet::Protocol::PunchStart.into());
+            pkt.set_payload(&payload).unwrap();
+            buf
+        };
+
+        // 1. First PunchStart starts a real Control worker (retry until worker enters recv()).
+        let mut buf1 = make_punch_start_packet(9001, 1);
+        let mut started = false;
+        for _ in 0..50 {
+            let pkt1 = NetPacket::new(buf1.as_mut_slice()).unwrap();
+            let _ = handler.handle_punch_start(&current_device, pkt1);
+            for _ in 0..10 {
+                if handler
+                    .runtime
+                    .data_plane
+                    .punch_coordinator
+                    .active_owner_and_running(peer_ip)
+                    == Some((PunchTaskOwner::Control(9001), true))
+                {
+                    started = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if started {
+                break;
+            }
+        }
+        assert!(started, "first PunchStart must start a running Control worker");
+
+        // 2. Duplicate PunchStart (same endpoints, coalesced) enters handle_punch_start.
+        let mut buf2 = make_punch_start_packet(9001, 1);
+        let pkt2 = NetPacket::new(buf2.as_mut_slice()).unwrap();
+        let _ = handler.handle_punch_start(&current_device, pkt2);
+
+        // The original Control(9001) worker MUST remain active and running both
+        // immediately and after a brief yield (i.e. was NOT cancelled by handle_punch_start).
+        assert_eq!(
+            handler
+                .runtime
+                .data_plane
+                .punch_coordinator
+                .active_owner_and_running(peer_ip),
+            Some((PunchTaskOwner::Control(9001), true)),
+            "duplicate PunchStart must coalesce WITHOUT cancelling its own Control worker"
+        );
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            handler
+                .runtime
+                .data_plane
+                .punch_coordinator
+                .active_owner_and_running(peer_ip),
+            Some((PunchTaskOwner::Control(9001), true)),
+            "original Control worker must continue executing after coalesced duplicate PunchStart"
+        );
+
+        handler
+            .runtime
+            .data_plane
+            .punch_coordinator
+            .cancel_peer(peer_ip);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

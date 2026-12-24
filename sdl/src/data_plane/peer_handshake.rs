@@ -22,6 +22,8 @@ use crate::data_plane::manifest_reassembly::{
 use crate::proto::message::ManifestMember;
 
 pub const PEER_HANDSHAKE_NOISE_XX_CAPABILITY: &str = "peer_handshake_noise_xx_v1";
+pub const PEER_CAP_PUNCH_COORD_V1: u32 = 1 << 0;
+const LOCAL_PEER_CAPABILITIES: u32 = PEER_CAP_PUNCH_COORD_V1;
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
 const HANDSHAKE_WIRE_VERSION: u8 = 1;
 const HANDSHAKE_DOMAIN: &[u8] = b"sdl-peer-noise-xx-v1\0";
@@ -124,6 +126,7 @@ pub struct EstablishedPeerSession {
     pub peer_identity: PeerIdentity,
     pub session_key: [u8; 32],
     pub hard_deadline_unix_ms: i64,
+    pub peer_capabilities: u32,
 }
 
 #[derive(Default, Debug)]
@@ -177,6 +180,7 @@ struct HandshakeInner {
     pending: HashMap<u64, PendingHandshake>,
     last_initiate: HashMap<Ipv4Addr, Instant>,
     inbound_rate: HashMap<Ipv4Addr, PeerRateWindow>,
+    peer_capabilities: HashMap<Ipv4Addr, u32>,
     reassembler: ManifestReassembler,
     next_transfer_id: u64,
 }
@@ -194,6 +198,7 @@ impl PeerHandshakeManager {
                 pending: HashMap::new(),
                 last_initiate: HashMap::new(),
                 inbound_rate: HashMap::new(),
+                peer_capabilities: HashMap::new(),
                 reassembler: ManifestReassembler::default(),
                 next_transfer_id: 1,
             }),
@@ -205,7 +210,16 @@ impl PeerHandshakeManager {
         guard.pending.clear();
         guard.last_initiate.clear();
         guard.inbound_rate.clear();
+        guard.peer_capabilities.clear();
         guard.reassembler = ManifestReassembler::default();
+    }
+
+    pub fn peer_supports_punch_coord(&self, peer_vip: Ipv4Addr) -> bool {
+        self.inner
+            .lock()
+            .peer_capabilities
+            .get(&peer_vip)
+            .is_some_and(|&caps| (caps & PEER_CAP_PUNCH_COORD_V1) != 0)
     }
 
     /// Initiates a standard `Noise_XX_25519_AESGCM_SHA256` handshake with `target_vip`.
@@ -728,6 +742,7 @@ impl PeerHandshakeManager {
                     peer_identity,
                     session_key,
                     hard_deadline_unix_ms,
+                    peer_capabilities: resp.peer_capabilities,
                 });
                 let pkt = OutboundHandshakePacket::Confirm {
                     dst_vip: src_vip,
@@ -799,7 +814,7 @@ impl PeerHandshakeManager {
             .ok_or("noise_missing_remote_static")?;
         let h_after_m2 = owned.h_after_m2.clone().ok_or("missing_h_after_m2")?;
         let final_h = hs.get_handshake_hash().to_vec();
-        let (seed_a, sig_a) = decode_confirm_inner(&plain_buf[..plain_len])?;
+        let (seed_a, sig_a, peer_capabilities) = decode_confirm_inner(&plain_buf[..plain_len])?;
 
         // If Responder is in NeedCatchup (old rev 10 waiting for newer rev 11 chunks),
         // transition to RestrictedCatchup TransportState to decrypt incoming chunks!
@@ -888,6 +903,7 @@ impl PeerHandshakeManager {
         owned.access_state = HandshakeAccessState::BusinessAuthorized;
         owned.cached_reply = Some(ack_pkt.clone());
         guard.pending.insert(handshake_id, owned);
+        guard.peer_capabilities.insert(src_vip, peer_capabilities);
 
         Ok(HandshakeStepOutcome {
             access_state: Some(HandshakeAccessState::BusinessAuthorized),
@@ -897,6 +913,7 @@ impl PeerHandshakeManager {
                 peer_identity,
                 session_key,
                 hard_deadline_unix_ms,
+                peer_capabilities,
             }),
             reassembled_manifest: None,
         })
@@ -942,6 +959,9 @@ impl PeerHandshakeManager {
         }
         let owned = guard.pending.remove(&handshake_id).unwrap();
         let established = owned.pending_session.ok_or("handshake_missing_pending_session")?;
+        guard
+            .peer_capabilities
+            .insert(established.peer_vip, established.peer_capabilities);
         Ok(HandshakeStepOutcome {
             access_state: Some(HandshakeAccessState::BusinessAuthorized),
             outbound: Vec::new(),
@@ -1254,6 +1274,7 @@ struct DecodedRespInner {
     sender_device_id: String,
     seed_b: [u8; 32],
     sig_b: [u8; 64],
+    peer_capabilities: u32,
 }
 
 fn encode_resp_inner(
@@ -1266,7 +1287,7 @@ fn encode_resp_inner(
     sig_b: &[u8; 64],
 ) -> Result<Vec<u8>, &'static str> {
     let dev_b = sender_device_id.as_bytes();
-    let mut out = Vec::with_capacity(1 + 8 + 8 + 4 + 2 + dev_b.len() + 32 + 64);
+    let mut out = Vec::with_capacity(1 + 8 + 8 + 4 + 2 + dev_b.len() + 32 + 64 + 4);
     out.push(status as u8);
     out.extend_from_slice(&rev.to_be_bytes());
     out.extend_from_slice(&seq.to_be_bytes());
@@ -1275,6 +1296,7 @@ fn encode_resp_inner(
     out.extend_from_slice(dev_b);
     out.extend_from_slice(seed_b);
     out.extend_from_slice(sig_b);
+    out.extend_from_slice(&LOCAL_PEER_CAPABILITIES.to_be_bytes());
     Ok(out)
 }
 
@@ -1288,33 +1310,44 @@ fn decode_resp_inner(bytes: &[u8]) -> Result<DecodedRespInner, &'static str> {
     let sender_device_id = read_str(bytes, &mut pos)?;
     let seed_b = read_arr::<32>(bytes, &mut pos)?;
     let sig_b = read_arr::<64>(bytes, &mut pos)?;
-    if pos != bytes.len() {
+    let peer_capabilities = if pos == bytes.len() {
+        0
+    } else if bytes.len() - pos == 4 {
+        u32::from_be_bytes(read_arr::<4>(bytes, &mut pos)?)
+    } else {
         return Err("handshake_resp_inner_trailing");
-    }
+    };
     Ok(DecodedRespInner {
         status,
         sender_vip,
         sender_device_id,
         seed_b,
         sig_b,
+        peer_capabilities,
     })
 }
 
 fn encode_confirm_inner(seed_a: &[u8; 32], sig_a: &[u8; 64]) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::with_capacity(96);
+    let mut out = Vec::with_capacity(100);
     out.extend_from_slice(seed_a);
     out.extend_from_slice(sig_a);
+    out.extend_from_slice(&LOCAL_PEER_CAPABILITIES.to_be_bytes());
     Ok(out)
 }
 
-fn decode_confirm_inner(bytes: &[u8]) -> Result<([u8; 32], [u8; 64]), &'static str> {
-    if bytes.len() != 96 {
+fn decode_confirm_inner(bytes: &[u8]) -> Result<([u8; 32], [u8; 64], u32), &'static str> {
+    if bytes.len() != 96 && bytes.len() != 100 {
         return Err("handshake_confirm_inner_bad_len");
     }
     let mut pos = 0usize;
     let seed_a = read_arr::<32>(bytes, &mut pos)?;
     let sig_a = read_arr::<64>(bytes, &mut pos)?;
-    Ok((seed_a, sig_a))
+    let peer_capabilities = if bytes.len() == 100 {
+        u32::from_be_bytes(read_arr::<4>(bytes, &mut pos)?)
+    } else {
+        0
+    };
+    Ok((seed_a, sig_a, peer_capabilities))
 }
 
 fn encode_outer_noise_frame(handshake_id: u64, noise_bytes: &[u8]) -> Result<Vec<u8>, &'static str> {

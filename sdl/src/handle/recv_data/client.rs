@@ -1,5 +1,5 @@
 use anyhow::anyhow;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,7 +16,7 @@ use crate::core::runtime::PendingDnsQuery;
 use crate::core::SdlRuntime;
 use crate::data_plane::route::Route;
 use crate::handle::extension::handle_extension_tail;
-use crate::handle::recv_data::PacketHandler;
+use crate::handle::recv_data::PacketIngress;
 use crate::handle::CurrentDeviceInfo;
 use crate::nat::punch::NatInfo;
 use crate::net::dns::forward::forward_dns_query_to_system_resolver;
@@ -303,13 +303,14 @@ fn handle_exit_node_dns_request(
     send_reply_by_route(runtime, &reply, request.endpoint)
 }
 
-impl PacketHandler for ClientPacketHandler {
-    fn handle(
+impl ClientPacketHandler {
+    pub(super) fn handle(
         &self,
         mut net_packet: NetPacket<&mut [u8]>,
         mut extend: NetPacket<&mut [u8]>,
         endpoint: TransportEndpoint,
         current_device: &CurrentDeviceInfo,
+        ingress: PacketIngress,
     ) -> anyhow::Result<()> {
         let source = net_packet.source();
         // Phase 2 restricted peer handshake entry (§6.2 & §6.3):
@@ -331,6 +332,8 @@ impl PacketHandler for ClientPacketHandler {
                     sub_proto,
                     source,
                     net_packet.payload(),
+                    ingress,
+                    endpoint.addr,
                 );
                 return Ok(());
             }
@@ -365,21 +368,26 @@ impl PacketHandler for ClientPacketHandler {
                 .data_plane_stats
                 .record_peer_down(source, packet_len);
         }
-        if self
-            .runtime
-            .data_plane
-            .gateway_sessions
-            .is_gateway_addr(endpoint.addr)
-        {
+        if ingress == PacketIngress::Gateway {
             self.runtime
                 .state
                 .data_plane_stats
                 .record_gateway_down(packet_len);
             if source != current_device.virtual_gateway {
+                if let Some(peer) = self.runtime.state.peers.identity_for_vip(&source) {
+                    self.runtime
+                        .data_plane
+                        .gateway_sessions
+                        .remember_peer_ingress_gateway(peer, endpoint.addr);
+                }
                 self.runtime
                     .data_plane
                     .gateway_sessions
                     .observe_peer_relay_receive(source, endpoint);
+                self.runtime
+                    .data_plane
+                    .gateway_sessions
+                    .mark_rendezvous_peer_discovered(source);
             }
         }
         if self.runtime.routes().has_direct_path(&source, &endpoint) {
@@ -422,6 +430,8 @@ impl ClientPacketHandler {
         sub_proto: control_packet::Protocol,
         source: Ipv4Addr,
         payload: &[u8],
+        ingress: PacketIngress,
+        gateway_addr: SocketAddr,
     ) {
         if current_device.virtual_ip == Ipv4Addr::UNSPECIFIED
             || source == current_device.virtual_ip
@@ -482,7 +492,7 @@ impl ClientPacketHandler {
                                 .peers
                                 .crypto
                                 .install_peer_session_cipher_with_deadline(
-                                    est.peer_identity,
+                                    est.peer_identity.clone(),
                                     cipher,
                                     Some(est.hard_deadline_unix_ms),
                                 );
@@ -492,11 +502,32 @@ impl ClientPacketHandler {
                                 .table
                                 .write()
                                 .mark_peer_online(&est.peer_vip);
+                            if ingress == PacketIngress::Gateway {
+                                self.runtime
+                                    .data_plane
+                                    .gateway_sessions
+                                    .remember_peer_ingress_gateway(
+                                        est.peer_identity,
+                                        gateway_addr,
+                                    );
+                                self.runtime
+                                    .data_plane
+                                    .gateway_sessions
+                                    .mark_rendezvous_peer_discovered(est.peer_vip);
+                            }
                             log::info!(
-                                "Noise_XX peer handshake established BusinessAuthorized session cipher for peer={} hard_deadline_ms={}",
+                                "Noise_XX peer handshake established BusinessAuthorized session cipher for peer={} hard_deadline_ms={} peer_caps=0x{:x}",
                                 est.peer_vip,
-                                est.hard_deadline_unix_ms
+                                est.hard_deadline_unix_ms,
+                                est.peer_capabilities
                             );
+                            if self.runtime.routes().is_peer_active(&est.peer_vip)
+                                && self.runtime.routes().direct_path_count(&est.peer_vip) == 0
+                            {
+                                let _ = self
+                                    .runtime
+                                    .try_handle_autonomous_direct_recovery(est.peer_vip);
+                            }
                         }
                         Err(err) => {
                             log::warn!(
@@ -841,6 +872,65 @@ impl ClientPacketHandler {
                 std::net::IpAddr::V6(_) => {}
             },
             ControlPacket::AddrResponse(_) => {}
+            ControlPacket::PeerPunchOffer(payload) => {
+                if self.runtime.state.trusted_time.is_clock_untrusted() {
+                    return Ok(());
+                }
+                let peer_info = self.runtime.state.peers.info(&source);
+                let peer_device_id = peer_info
+                    .as_ref()
+                    .map(|p| p.device_id.as_str())
+                    .unwrap_or("");
+                let peer_channel_mode = peer_info.as_ref().map(|p| p.preferred_channel_mode);
+                if !self.runtime.nat_test.has_public_udp_endpoints() {
+                    let _ = self.runtime.trigger_observed_addr_probe();
+                }
+                let local_nat = self.runtime.nat_test.nat_info();
+                let local_candidate_revision = self.runtime.nat_test.candidate_revision();
+                let actions = self.runtime.state.autonomous_punch.handle_offer(
+                    &self.runtime.config.device_id,
+                    current_device.virtual_ip,
+                    peer_device_id,
+                    source,
+                    payload,
+                    self.runtime.control_session.is_control_online(),
+                    self.runtime.peer_has_business_session(source),
+                    self.runtime
+                        .state
+                        .peer_handshake
+                        .peer_supports_punch_coord(source),
+                    self.runtime.routes().use_channel_type(),
+                    peer_channel_mode,
+                    &local_nat,
+                    local_candidate_revision,
+                    std::time::Instant::now(),
+                );
+                self.runtime.execute_autonomous_punch_actions(actions);
+            }
+            ControlPacket::PeerPunchAnswer(payload) => {
+                if self.runtime.state.trusted_time.is_clock_untrusted() {
+                    return Ok(());
+                }
+                let actions = self.runtime.state.autonomous_punch.handle_answer(
+                    source,
+                    payload,
+                    self.runtime.routes().use_channel_type(),
+                    std::time::Instant::now(),
+                );
+                self.runtime.execute_autonomous_punch_actions(actions);
+            }
+            ControlPacket::PeerPunchCancel(payload) => {
+                if let Some(session_id) = self.runtime.state.autonomous_punch.handle_cancel(
+                    source,
+                    payload,
+                    std::time::Instant::now(),
+                ) {
+                    self.runtime
+                        .data_plane
+                        .punch_coordinator
+                        .cancel_autonomous_session(source, session_id);
+                }
+            }
         }
         Ok(())
     }
@@ -1042,5 +1132,84 @@ impl ClientPacketHandler {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_plane::gateway_session::hrw::RendezvousPeerStatus;
+    use crate::transport::ConnectProtocol;
+
+    #[test]
+    fn unauthenticated_handshake_frame_does_not_mark_rendezvous_peer_discovered() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-unauth-hs-rendezvous-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server_handler = super::super::server::device_list::tests::build_test_handler(
+            "dev-self",
+            vec![0x11u8; 32],
+            &dir,
+            super::super::server::device_list::tests::TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        let runtime = server_handler.runtime_for_test();
+        let client_handler = ClientPacketHandler::new(runtime.clone(), runtime.state.tun.writer());
+        let current_device = CurrentDeviceInfo::new(
+            Ipv4Addr::new(10, 26, 0, 2),
+            Ipv4Addr::new(10, 26, 0, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+        );
+        let peer_vip = Ipv4Addr::new(10, 26, 0, 9);
+        let gw_addr: SocketAddr = "198.16.240.10:29872".parse().unwrap();
+
+        runtime
+            .data_plane
+            .gateway_sessions
+            .register_rendezvous_discovery(peer_vip);
+        assert_eq!(
+            runtime
+                .data_plane
+                .gateway_sessions
+                .rendezvous_peer_status(peer_vip),
+            RendezvousPeerStatus::Discovering
+        );
+
+        let fake_payload = b"forged-handshake-init-payload";
+        let mut pkt_buf = vec![0u8; 12 + fake_payload.len()];
+        let mut extend_buf = vec![0u8; 128];
+        let mut pkt = NetPacket::new(pkt_buf.as_mut_slice()).unwrap();
+        pkt.set_default_version();
+        pkt.set_protocol(Protocol::Control);
+        pkt.set_transport_protocol(control_packet::Protocol::PeerHandshakeInit.into());
+        pkt.set_source(peer_vip);
+        pkt.set_destination(current_device.virtual_ip);
+        pkt.set_payload(fake_payload).unwrap();
+        let extend = NetPacket::new(extend_buf.as_mut_slice()).unwrap();
+
+        client_handler
+            .handle(
+                pkt,
+                extend,
+                TransportEndpoint::new(ConnectProtocol::UDP, gw_addr),
+                &current_device,
+                PacketIngress::Gateway,
+            )
+            .unwrap();
+
+        assert_eq!(
+            runtime
+                .data_plane
+                .gateway_sessions
+                .rendezvous_peer_status(peer_vip),
+            RendezvousPeerStatus::Discovering,
+            "unauthenticated PeerHandshakeInit must NOT stop rendezvous discovery"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
