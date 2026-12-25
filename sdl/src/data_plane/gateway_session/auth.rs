@@ -213,6 +213,11 @@ impl GatewaySession {
         }
     }
 
+    pub(super) fn gateway_id_and_hard_expire(&self) -> (String, i64) {
+        let state = self.state.lock();
+        (state.gateway_id.clone(), state.hard_expire_unix_ms())
+    }
+
     pub(super) fn handle_connect_ack(&self, ack: &GatewayConnectAck) {
         let mut state = self.state.lock();
         if state.session_id != ack.session_id {
@@ -426,6 +431,7 @@ impl GatewaySession {
             reauth: state.reauth_required || !ticket_available,
             pop_alg,
             pop_signature,
+            capabilities: vec![crate::control::manifest_sync::MANIFEST_NOTIFY_CAPABILITY.to_string()],
             ..Default::default()
         };
         let payload = hello.write_to_bytes()?;

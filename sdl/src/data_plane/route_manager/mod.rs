@@ -44,6 +44,7 @@ pub struct RouteManager {
     stale_direct_timeout: Duration,
     maintenance: Arc<Mutex<RouteMaintenance>>,
     pub(crate) peer_table: Option<Arc<RwLock<crate::core::PeerTable>>>,
+    local_manifest_version: Arc<RwLock<Option<(u64, u64)>>>,
 }
 
 #[derive(Clone)]
@@ -68,7 +69,20 @@ impl RouteManager {
             stale_direct_timeout: Duration::from_secs(config.p2p_route_idle_timeout_sec),
             maintenance: Arc::new(Mutex::new(RouteMaintenance::default())),
             peer_table: Some(peers.table.clone()),
+            local_manifest_version: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn set_local_manifest_version(&self, revision: u64, issuance_seq: u64) {
+        if revision == 0 && issuance_seq == 0 {
+            *self.local_manifest_version.write() = None;
+        } else {
+            *self.local_manifest_version.write() = Some((revision, issuance_seq));
+        }
+    }
+
+    pub(crate) fn local_manifest_version(&self) -> Option<(u64, u64)> {
+        *self.local_manifest_version.read()
     }
 
     /// Start once, after installing route handlers. Clones share the claim.
@@ -108,6 +122,7 @@ impl RouteManager {
             stale_direct_timeout: Duration::from_secs(30),
             maintenance: Arc::new(Mutex::new(RouteMaintenance::default())),
             peer_table: None,
+            local_manifest_version: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -429,12 +444,14 @@ impl RouteManager {
                 return Ok(Vec::new());
             }
         };
+        let manifest_hint = self.local_manifest_version();
         match self.peer_crypto.current_cipher(&peer_identity) {
             Ok(cipher) => packets.push(heartbeat_packet_client(
                 Some(cipher),
                 src_ip,
                 dest_ip,
                 epoch,
+                manifest_hint,
             )?),
             Err(err) if !self.peer_crypto.is_grace_active() => {
                 log::debug!(
@@ -459,6 +476,7 @@ impl RouteManager {
                     src_ip,
                     dest_ip,
                     epoch,
+                    manifest_hint,
                 )?),
                 Err(err) if packets.is_empty() => {
                     log::debug!(
@@ -537,9 +555,16 @@ fn heartbeat_packet_client(
     src: Ipv4Addr,
     dest: Ipv4Addr,
     epoch: u16,
+    manifest_hint: Option<(u64, u64)>,
 ) -> anyhow::Result<NetPacket<Vec<u8>>> {
     let mut net_packet = if cipher.is_some() {
-        let mut net_packet = NetPacket::new_encrypt(vec![0u8; HEAD_LEN + 4 + ENCRYPTION_RESERVED])?;
+        let payload_len = if manifest_hint.is_some() {
+            4 + crate::protocol::control_packet::PING_MANIFEST_HINT_SUFFIX_LEN
+        } else {
+            4
+        };
+        let mut net_packet =
+            NetPacket::new_encrypt(vec![0u8; HEAD_LEN + payload_len + ENCRYPTION_RESERVED])?;
         net_packet.set_default_version();
         net_packet.set_protocol(Protocol::Control);
         net_packet.set_transport_protocol(crate::protocol::control_packet::Protocol::Ping.into());
@@ -549,6 +574,9 @@ fn heartbeat_packet_client(
         let mut ping = PingPacket::new(net_packet.payload_mut())?;
         ping.set_time(crate::handle::now_time() as u16);
         ping.set_epoch(epoch);
+        if let Some((rev, seq)) = manifest_hint {
+            ping.set_manifest_hint(rev, seq);
+        }
         net_packet
     } else {
         heartbeat_packet(src, dest, epoch)?
@@ -593,6 +621,7 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 1),
             Ipv4Addr::new(10, 0, 0, 2),
             7,
+            None,
         )
         .expect("heartbeat packet");
         assert!(packet.is_encrypt());
@@ -760,5 +789,54 @@ mod tests {
         // Try to add a relay route (metric = 2)
         manager.add_path(peer, route(2, 1011));
         assert!(table.get_first_route(&peer).is_some());
+    }
+
+    #[test]
+    fn heartbeat_targets_only_existing_p2p_routes_among_ten_members_and_piggybacks_mmh1() {
+        use crate::core::{PeerInfo, PeerTable};
+        let table = Arc::new(RouteTable::new(UseChannelType::Auto, false));
+        let mut manager = RouteManager::new_detached(table);
+        let mut devices = std::collections::HashMap::new();
+        for idx in 2u8..12u8 {
+            let ip = Ipv4Addr::new(10, 26, 0, idx);
+            devices.insert(
+                ip,
+                PeerInfo::new(
+                    ip,
+                    format!("peer-{idx}"),
+                    0,
+                    format!("dev-{idx}"),
+                    vec![idx; 32],
+                    vec![],
+                    crate::proto::message::ChannelMode::CHANNEL_MODE_AUTO,
+                    false,
+                    false,
+                    false,
+                ),
+            );
+        }
+        let p2p_peer = Ipv4Addr::new(10, 26, 0, 2);
+        let p2p_id = devices[&p2p_peer].identity();
+        manager.peer_table = Some(Arc::new(RwLock::new(PeerTable::new(1, devices))));
+        // Only peer 10.26.0.2 has an existing P2P route; the other 9 members have no direct route.
+        manager.add_path(p2p_peer, route(1, 41002));
+        let targets = manager.heartbeat_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].0, p2p_peer);
+
+        // Encrypted heartbeat carries 20-byte MMH1 (revision, issuance_seq) suffix.
+        let cipher = Cipher::new_key([0x77; 32]).unwrap();
+        manager
+            .peer_crypto
+            .install_peer_session_cipher_with_deadline(p2p_id, cipher.clone(), None);
+        manager.set_local_manifest_version(14, 29);
+        let mut pkts = manager
+            .heartbeat_packets_for_peer(Ipv4Addr::new(10, 26, 0, 100), p2p_peer, 42)
+            .unwrap();
+        assert_eq!(pkts.len(), 1);
+        cipher.decrypt_ipv4(&mut pkts[0]).unwrap();
+        let ping = crate::protocol::control_packet::PingPacket::new(pkts[0].payload()).unwrap();
+        assert_eq!(ping.epoch(), 42);
+        assert_eq!(ping.manifest_hint(), Some((14, 29)));
     }
 }

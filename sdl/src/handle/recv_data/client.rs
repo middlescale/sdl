@@ -149,7 +149,16 @@ impl ClientPacketHandler {
             return Ok(false);
         };
         match peers.crypto.decrypt_ipv4(&peer_identity, net_packet) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                // Phase 4 §8.1: any verified authenticated packet from this peer
+                // refreshes local reachability to `Online` (independent of business `idle`).
+                self.runtime
+                    .state
+                    .reachability
+                    .write()
+                    .record_authenticated_rx(*peer_ip, std::time::Instant::now());
+                Ok(true)
+            }
             Err(err) => {
                 log_sampled_drop(
                     &INVALID_CIPHER_DROP_COUNT,
@@ -502,6 +511,23 @@ impl ClientPacketHandler {
                                 .table
                                 .write()
                                 .mark_peer_online(&est.peer_vip);
+                            self.runtime
+                                .state
+                                .reachability
+                                .write()
+                                .record_authenticated_rx(est.peer_vip, now);
+                            if est.peer_manifest_revision > 0 || est.peer_manifest_issuance_seq > 0
+                            {
+                                let supports_sync = (est.peer_capabilities
+                                    & crate::data_plane::peer_handshake::PEER_CAP_MANIFEST_SYNC_V1)
+                                    != 0;
+                                self.runtime.handle_peer_manifest_summary(
+                                    est.peer_vip,
+                                    est.peer_manifest_revision,
+                                    est.peer_manifest_issuance_seq,
+                                    supports_sync,
+                                );
+                            }
                             if ingress == PacketIngress::Gateway {
                                 self.runtime
                                     .data_plane
@@ -746,15 +772,53 @@ impl ClientPacketHandler {
             RouteKind::Relay
         };
         match ControlPacket::new(net_packet.transport_protocol(), net_packet.payload())? {
-            ControlPacket::PingPacket(_) => {
-                net_packet.set_transport_protocol(control_packet::Protocol::Pong.into());
-                net_packet.set_source(current_device.virtual_ip);
-                net_packet.set_destination(source);
-                net_packet.set_initial_ttl(MAX_TTL);
-                encrypt_by_route(self.runtime.as_ref(), &source, &mut net_packet)?;
-                send_reply_by_route(self.runtime.as_ref(), &net_packet, endpoint)?;
+            ControlPacket::PingPacket(ping_packet) => {
+                if let Some((rev, seq)) = ping_packet.manifest_hint() {
+                    let supports_sync = self
+                        .runtime
+                        .state
+                        .peer_handshake
+                        .peer_supports_manifest_sync(source);
+                    self.runtime
+                        .handle_peer_manifest_summary(source, rev, seq, supports_sync);
+                }
+                let ping_time = ping_packet.time();
+                let ping_epoch = ping_packet.epoch();
+                let local_ver = self.runtime.routes().local_manifest_version();
+                let payload_len = if local_ver.is_some() {
+                    4 + control_packet::PING_MANIFEST_HINT_SUFFIX_LEN
+                } else {
+                    4
+                };
+                let mut reply = NetPacket::new_encrypt(vec![
+                    0u8;
+                    crate::protocol::HEAD_LEN + payload_len + ENCRYPTION_RESERVED
+                ])?;
+                reply.set_default_version();
+                reply.set_protocol(Protocol::Control);
+                reply.set_transport_protocol(control_packet::Protocol::Pong.into());
+                reply.set_source(current_device.virtual_ip);
+                reply.set_destination(source);
+                reply.set_initial_ttl(MAX_TTL);
+                let mut pong = control_packet::PongPacket::new(reply.payload_mut())?;
+                pong.set_time(ping_time);
+                pong.set_epoch(ping_epoch);
+                if let Some((rev, seq)) = local_ver {
+                    pong.set_manifest_hint(rev, seq);
+                }
+                encrypt_by_route(self.runtime.as_ref(), &source, &mut reply)?;
+                send_reply_by_route(self.runtime.as_ref(), &reply, endpoint)?;
             }
             ControlPacket::PongPacket(pong_packet) => {
+                if let Some((rev, seq)) = pong_packet.manifest_hint() {
+                    let supports_sync = self
+                        .runtime
+                        .state
+                        .peer_handshake
+                        .peer_supports_manifest_sync(source);
+                    self.runtime
+                        .handle_peer_manifest_summary(source, rev, seq, supports_sync);
+                }
                 if self
                     .runtime
                     .data_plane
@@ -876,6 +940,22 @@ impl ClientPacketHandler {
                 if self.runtime.state.trusted_time.is_clock_untrusted() {
                     return Ok(());
                 }
+                if let Ok(offer_msg) = crate::proto::message::PeerPunchOffer::parse_from_bytes(payload)
+                {
+                    if offer_msg.manifest_revision > 0 || offer_msg.manifest_issuance_seq > 0 {
+                        let supports_sync = self
+                            .runtime
+                            .state
+                            .peer_handshake
+                            .peer_supports_manifest_sync(source);
+                        self.runtime.handle_peer_manifest_summary(
+                            source,
+                            offer_msg.manifest_revision,
+                            offer_msg.manifest_issuance_seq,
+                            supports_sync,
+                        );
+                    }
+                }
                 let peer_info = self.runtime.state.peers.info(&source);
                 let peer_device_id = peer_info
                     .as_ref()
@@ -911,6 +991,23 @@ impl ClientPacketHandler {
                 if self.runtime.state.trusted_time.is_clock_untrusted() {
                     return Ok(());
                 }
+                if let Ok(answer_msg) =
+                    crate::proto::message::PeerPunchAnswer::parse_from_bytes(payload)
+                {
+                    if answer_msg.manifest_revision > 0 || answer_msg.manifest_issuance_seq > 0 {
+                        let supports_sync = self
+                            .runtime
+                            .state
+                            .peer_handshake
+                            .peer_supports_manifest_sync(source);
+                        self.runtime.handle_peer_manifest_summary(
+                            source,
+                            answer_msg.manifest_revision,
+                            answer_msg.manifest_issuance_seq,
+                            supports_sync,
+                        );
+                    }
+                }
                 let actions = self.runtime.state.autonomous_punch.handle_answer(
                     source,
                     payload,
@@ -929,6 +1026,106 @@ impl ClientPacketHandler {
                         .data_plane
                         .punch_coordinator
                         .cancel_autonomous_session(source, session_id);
+                }
+            }
+            ControlPacket::PeerManifestSyncRequest(payload) => {
+                if payload.len() > crate::control::manifest_sync::MAX_PEER_SYNC_REQUEST_BYTES
+                    || self.runtime.state.trusted_time.is_clock_untrusted()
+                {
+                    return Ok(());
+                }
+                let Ok(req) =
+                    crate::proto::message::PeerManifestSyncRequest::parse_from_bytes(payload)
+                else {
+                    return Ok(());
+                };
+                let now_ms = crate::handle::now_time() as i64;
+                // Only respond when local manifest is unexpired AND requester is
+                // an active authorized unexpired member in our verified manifest!
+                let raw_manifest = {
+                    let auth = self.runtime.state.manifest_authority.read();
+                    let ctx = auth
+                        .handshake_context(&self.runtime.config.device_id, current_device.virtual_ip);
+                    ctx.and_then(|c| {
+                        let src_u32 = u32::from(source);
+                        let member_valid = c.manifest_expires_at_unix_ms > now_ms
+                            && c.members.iter().any(|m| {
+                                m.virtual_ip == src_u32
+                                    && (m.authorized_until_unix_ms <= 0
+                                        || m.authorized_until_unix_ms > now_ms)
+                            });
+                        member_valid.then_some(c.raw_signed_manifest)
+                    })
+                };
+                let Some(raw_manifest) = raw_manifest else {
+                    return Ok(());
+                };
+                let chunks = self
+                    .runtime
+                    .state
+                    .manifest_sync
+                    .lock()
+                    .build_sync_response_chunks(
+                        source,
+                        &req,
+                        &raw_manifest,
+                        std::time::Instant::now(),
+                    );
+                for chunk in chunks {
+                    if let Ok(bytes) = chunk.write_to_bytes() {
+                        self.runtime.send_encrypted_peer_control_packet(
+                            source,
+                            control_packet::Protocol::PeerManifestSyncChunk,
+                            &bytes,
+                        );
+                    }
+                }
+            }
+            ControlPacket::PeerManifestSyncChunk(payload) => {
+                if payload.len() > crate::control::manifest_sync::MAX_PEER_SYNC_CHUNK_WIRE_BYTES
+                    || self.runtime.state.trusted_time.is_clock_untrusted()
+                {
+                    return Ok(());
+                }
+                let Ok(chunk) =
+                    crate::proto::message::PeerManifestSyncChunk::parse_from_bytes(payload)
+                else {
+                    return Ok(());
+                };
+                let now = std::time::Instant::now();
+                let res = self
+                    .runtime
+                    .state
+                    .manifest_sync
+                    .lock()
+                    .handle_incoming_sync_chunk(source, &chunk, now);
+                match res {
+                    Ok(Some((peer_vip, envelope_wire))) => {
+                        let runtime = self.runtime.clone();
+                        self.runtime.control_session.receive_peer_catchup_manifest(
+                            &envelope_wire,
+                            Box::new(move |outcome| {
+                                if outcome
+                                    != crate::control::manifest_shadow::VerifiedManifestApplyOutcome::Applied
+                                {
+                                    let actions = runtime
+                                        .state
+                                        .manifest_sync
+                                        .lock()
+                                        .on_peer_envelope_rejected(
+                                            peer_vip,
+                                            std::time::Instant::now(),
+                                            runtime.control_session.is_control_online(),
+                                        );
+                                    runtime.execute_manifest_sync_actions(actions);
+                                }
+                            }),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        log::debug!("PeerManifestSyncChunk from {} rejected: {}", source, reason);
+                    }
                 }
             }
         }

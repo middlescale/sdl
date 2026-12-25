@@ -37,6 +37,9 @@ pub enum Protocol {
     PeerPunchOffer,
     PeerPunchAnswer,
     PeerPunchCancel,
+    /// Phase 4 已认证 Peer 间按需签名快照同步（仅 BusinessAuthorized 会话解密后处理）
+    PeerManifestSyncRequest,
+    PeerManifestSyncChunk,
     Unknown(u8),
 }
 
@@ -57,6 +60,8 @@ impl From<u8> for Protocol {
             12 => Protocol::PeerPunchOffer,
             13 => Protocol::PeerPunchAnswer,
             14 => Protocol::PeerPunchCancel,
+            15 => Protocol::PeerManifestSyncRequest,
+            16 => Protocol::PeerManifestSyncChunk,
             val => Protocol::Unknown(val),
         }
     }
@@ -79,6 +84,8 @@ impl Into<u8> for Protocol {
             Protocol::PeerPunchOffer => 12,
             Protocol::PeerPunchAnswer => 13,
             Protocol::PeerPunchCancel => 14,
+            Protocol::PeerManifestSyncRequest => 15,
+            Protocol::PeerManifestSyncChunk => 16,
             Protocol::Unknown(val) => val,
         }
     }
@@ -94,6 +101,8 @@ pub enum ControlPacket<B> {
     PeerPunchOffer(B),
     PeerPunchAnswer(B),
     PeerPunchCancel(B),
+    PeerManifestSyncRequest(B),
+    PeerManifestSyncChunk(B),
 }
 
 impl<B: AsRef<[u8]>> ControlPacket<B> {
@@ -108,6 +117,8 @@ impl<B: AsRef<[u8]>> ControlPacket<B> {
             Protocol::PeerPunchOffer => Ok(ControlPacket::PeerPunchOffer(buffer)),
             Protocol::PeerPunchAnswer => Ok(ControlPacket::PeerPunchAnswer(buffer)),
             Protocol::PeerPunchCancel => Ok(ControlPacket::PeerPunchCancel(buffer)),
+            Protocol::PeerManifestSyncRequest => Ok(ControlPacket::PeerManifestSyncRequest(buffer)),
+            Protocol::PeerManifestSyncChunk => Ok(ControlPacket::PeerManifestSyncChunk(buffer)),
             Protocol::PeerHandshakeInit
             | Protocol::PeerHandshakeResp
             | Protocol::PeerHandshakeConfirm
@@ -117,6 +128,9 @@ impl<B: AsRef<[u8]>> ControlPacket<B> {
         }
     }
 }
+
+pub const PING_MANIFEST_HINT_MAGIC: &[u8; 4] = b"MMH1";
+pub const PING_MANIFEST_HINT_SUFFIX_LEN: usize = 20;
 
 /// 网络探针
 pub struct PingPacket<B> {
@@ -142,6 +156,20 @@ impl<B: AsRef<[u8]>> PingPacket<B> {
     pub fn epoch(&self) -> u16 {
         u16::from_be_bytes(self.buffer.as_ref()[2..4].try_into().unwrap())
     }
+    /// Reads the optional Phase 4 `MMH1` 20-byte `(revision, issuance_seq)`
+    /// manifest summary suffix appended after the legacy 4-byte ping header.
+    pub fn manifest_hint(&self) -> Option<(u64, u64)> {
+        let buf = self.buffer.as_ref();
+        if buf.len() < 4 + PING_MANIFEST_HINT_SUFFIX_LEN {
+            return None;
+        }
+        if &buf[4..8] != PING_MANIFEST_HINT_MAGIC {
+            return None;
+        }
+        let revision = u64::from_be_bytes(buf[8..16].try_into().ok()?);
+        let issuance_seq = u64::from_be_bytes(buf[16..24].try_into().ok()?);
+        Some((revision, issuance_seq))
+    }
 }
 
 impl<B: AsRef<[u8]> + AsMut<[u8]>> PingPacket<B> {
@@ -150,6 +178,15 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> PingPacket<B> {
     }
     pub fn set_epoch(&mut self, epoch: u16) {
         self.buffer.as_mut()[2..4].copy_from_slice(&epoch.to_be_bytes())
+    }
+    pub fn set_manifest_hint(&mut self, revision: u64, issuance_seq: u64) {
+        let buf = self.buffer.as_mut();
+        if buf.len() < 4 + PING_MANIFEST_HINT_SUFFIX_LEN {
+            return;
+        }
+        buf[4..8].copy_from_slice(PING_MANIFEST_HINT_MAGIC);
+        buf[8..16].copy_from_slice(&revision.to_be_bytes());
+        buf[16..24].copy_from_slice(&issuance_seq.to_be_bytes());
     }
 }
 

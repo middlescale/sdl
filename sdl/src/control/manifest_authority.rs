@@ -273,6 +273,7 @@ impl ManifestAuthorityState {
             }
         }
         if encoded_grants.is_empty() {
+            self.clear_persisted_v2_gateway_grants();
             return;
         }
         let doc = serde_json::json!({
@@ -288,6 +289,20 @@ impl ManifestAuthorityState {
         if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
             if let Err(err) = write_private_file_atomic(path, &bytes) {
                 log::warn!("failed to persist v2 gateway grants cache: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn clear_persisted_v2_gateway_grants(&self) {
+        let Some(path) = &self.grants_cache_path else {
+            return;
+        };
+        if let Err(err) = std::fs::remove_file(path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "failed to remove persisted v2 gateway grants cache {}: {err}",
+                    path.display()
+                );
             }
         }
     }

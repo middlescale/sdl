@@ -240,13 +240,46 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     .gateway_sessions
                     .trigger_connect_now();
             }
+            if !response.ondemand_control_effective {
+                self.runtime
+                    .control_session
+                    .request_punch_status_report_with_nat_ready(if was_control_offline {
+                        crate::proto::message::PunchTriggerReason::PunchTriggerReconnectRecovery
+                    } else {
+                        crate::proto::message::PunchTriggerReason::PunchTriggerStatusUpdate
+                    });
+            }
+            if response.sync_policy_epoch > 0 {
+                self.runtime.control_session.apply_sync_policy_update(
+                    crate::control::sync_scheduler::SchedulerPolicyUpdate {
+                        ondemand_control_effective: response.ondemand_control_effective,
+                        sync_policy_epoch: response.sync_policy_epoch,
+                        sync_min_interval_secs: response.sync_min_interval_secs,
+                        sync_max_interval_secs: response.sync_max_interval_secs,
+                        idle_disconnect_grace_secs: response.idle_disconnect_grace_secs,
+                    },
+                );
+                let mut sync_guard = self.runtime.state.manifest_sync.lock();
+                sync_guard.on_authoritative_policy_epoch(response.sync_policy_epoch);
+                if let Some(hint) = response.manifest_shadow_hint.as_ref() {
+                    if let Ok(inst_id) = <[u8; 16]>::try_from(hint.network_instance_id.as_slice()) {
+                        sync_guard.set_scope(&hint.issuer, inst_id);
+                        sync_guard.on_control_sync_completed(
+                            hint.revision,
+                            hint.issuance_seq,
+                            response.sync_policy_epoch,
+                            std::time::Instant::now(),
+                        );
+                    }
+                }
+            }
+            let manifest_advanced = response.manifest_shadow_hint.as_ref().is_some_and(|h| {
+                let (cur_rev, cur_seq) = self.runtime.state.manifest_sync.lock().local_version();
+                (h.revision, h.issuance_seq) > (cur_rev, cur_seq)
+            });
             self.runtime
                 .control_session
-                .request_punch_status_report_with_nat_ready(if was_control_offline {
-                    crate::proto::message::PunchTriggerReason::PunchTriggerReconnectRecovery
-                } else {
-                    crate::proto::message::PunchTriggerReason::PunchTriggerStatusUpdate
-                });
+                .on_checkin_completed(manifest_advanced);
             if should_refresh_gateway_grant_after_registration(
                 was_control_offline,
                 has_gateway_grants(

@@ -318,8 +318,12 @@ pub fn command_list(sdl: &Sdl) -> Vec<DeviceItem> {
             .is_some_and(|next_hop| info.is_gateway_vip(&next_hop));
         let last_path = route_path_label(route.as_ref(), next_hop_is_gateway).unwrap_or_default();
         let (nat_traversal_type, rt) = device_path_label(route, next_hop_is_gateway, peer_active);
-        let status = if sdl.peer_rendezvous_unreachable(peer_virtual_ip) {
-            "Unreachable".to_string()
+        let status = if sdl.is_manifest_authority_enabled() {
+            sdl.peer_local_reachability_status(peer_virtual_ip)
+                .as_str()
+                .to_string()
+        } else if sdl.peer_rendezvous_unreachable(peer_virtual_ip) {
+            "Unknown".to_string()
         } else {
             format!("{:?}", peer.status())
         };
@@ -478,9 +482,32 @@ pub(crate) fn command_info_from_state(
         .iter()
         .map(|port| format!("0.0.0.0:{}", port))
         .collect();
+    let sync_status = sdl.control_sync_status_snapshot();
+    let sync_stats = Some(sdl.manifest_sync_stats_snapshot().to_json_value());
+    let earliest_source = sync_status
+        .earliest_hard_deadline_source
+        .map(|s| s.as_str().to_string());
+    let earliest_impact = sync_status
+        .earliest_hard_deadline_impact
+        .map(|s| s.as_str().to_string());
     Info {
         control_traffic: Some(sdl.control_traffic_snapshot()),
         manifest_shadow: sdl.manifest_shadow_snapshot(),
+        control_sync_mode: Some(sync_status.control_sync_mode.to_string()),
+        control_connection_state: Some(sync_status.control_connection_state.to_string()),
+        last_control_sync_unix_ms: Some(sync_status.last_control_sync_unix_ms),
+        next_control_sync_unix_ms: Some(sync_status.next_control_sync_unix_ms),
+        control_checkins_total: Some(sync_status.control_checkins_total),
+        control_connected_ms_total: Some(sync_status.control_connected_ms_total),
+        manifest_expires_at_unix_ms: Some(sync_status.manifest_expires_at_unix_ms),
+        member_authorized_until_unix_ms: Some(sync_status.member_authorized_until_unix_ms),
+        earliest_gateway_ticket_hard_expire_unix_ms: Some(
+            sync_status.earliest_gateway_ticket_hard_expire_unix_ms,
+        ),
+        earliest_hard_deadline_unix_ms: Some(sync_status.earliest_hard_deadline_unix_ms),
+        earliest_hard_deadline_source: earliest_source,
+        earliest_hard_deadline_impact: earliest_impact,
+        manifest_sync_stats: sync_stats,
         name,
         runtime_name,
         runtime_status: runtime_status_label(&service_state),

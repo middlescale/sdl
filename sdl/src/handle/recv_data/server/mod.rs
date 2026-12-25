@@ -417,6 +417,23 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             service_packet::Protocol::GatewayConnectAck => {
                 self.handle_gateway_connect_ack(net_packet, endpoint)?
             }
+            service_packet::Protocol::GatewayManifestHint => {
+                if net_packet.source() != current_device.virtual_gateway {
+                    log::warn!(
+                        "rejecting GatewayManifestHint from non-gateway source={}",
+                        net_packet.source()
+                    );
+                    return Ok(());
+                }
+                if let Ok(hint) =
+                    crate::proto::message::GatewayManifestHint::parse_from_bytes(net_packet.payload())
+                {
+                    self.runtime.handle_gateway_manifest_hint(
+                        crate::control::manifest_sync::HintSource::GatewayPush,
+                        &hint,
+                    );
+                }
+            }
             _ => {
                 log::warn!(
                     "service_packet::Protocol::Unknown = {:?}",

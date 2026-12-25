@@ -38,10 +38,11 @@ fn permits_gateway_packet(
     authenticated: impl FnOnce() -> bool,
 ) -> bool {
     match protocol {
-        Protocol::Service => {
-            service_packet::Protocol::from(transport_protocol)
-                == service_packet::Protocol::GatewayConnectAck
-        }
+        Protocol::Service => match service_packet::Protocol::from(transport_protocol) {
+            service_packet::Protocol::GatewayConnectAck => true,
+            service_packet::Protocol::GatewayManifestHint => authenticated(),
+            _ => false,
+        },
         Protocol::Control | Protocol::IpTurn => authenticated(),
         _ => false,
     }
@@ -413,8 +414,11 @@ mod tests {
         use super::{permits_gateway_packet, service_packet, Protocol};
 
         let ack = service_packet::Protocol::GatewayConnectAck.into();
+        let hint = service_packet::Protocol::GatewayManifestHint.into();
         let registration = service_packet::Protocol::RegistrationResponse.into();
         assert!(permits_gateway_packet(Protocol::Service, ack, || false));
+        assert!(!permits_gateway_packet(Protocol::Service, hint, || false));
+        assert!(permits_gateway_packet(Protocol::Service, hint, || true));
         assert!(!permits_gateway_packet(Protocol::IpTurn, 0, || false));
         assert!(!permits_gateway_packet(Protocol::Control, 0, || false));
         assert!(permits_gateway_packet(Protocol::IpTurn, 0, || true));

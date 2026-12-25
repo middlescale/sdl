@@ -241,6 +241,8 @@ impl Sdl {
                         PENDING_REQUEST_TTL_MS,
                     )),
                     current_device: current_device.clone(),
+                    manifest_apply_lock: Arc::new(Mutex::new(())),
+                    gateway_grant_lifecycle_lock: Arc::new(Mutex::new(())),
                     manifest_authority: Arc::new(RwLock::new(
                         crate::control::manifest_authority::ManifestAuthorityState::load_from_env(),
                     )),
@@ -255,6 +257,12 @@ impl Sdl {
                     autonomous_punch: Arc::new(
                         crate::data_plane::autonomous_punch::AutonomousPunchManager::new(),
                     ),
+                    manifest_sync: Arc::new(Mutex::new(
+                        crate::control::manifest_sync::ManifestSyncCoordinator::new(),
+                    )),
+                    reachability: Arc::new(RwLock::new(
+                        crate::core::reachability::PeerReachabilityTracker::new(),
+                    )),
                     data_plane_stats: data_plane_stats.clone(),
                     debug_watch: debug_watch.clone(),
                     tun,
@@ -288,6 +296,22 @@ impl Sdl {
                 .set_autonomous_recovery_handler(Arc::new(move |peer_ip| {
                     rt.try_handle_autonomous_direct_recovery(peer_ip)
                 }));
+            let rt_guard = runtime.clone();
+            runtime
+                .control_session
+                .set_all_peers_autonomous_check(Arc::new(move || {
+                    rt_guard.state.autonomous_punch.all_peers_autonomous()
+                }));
+            let rt_fail = runtime.clone();
+            runtime
+                .control_session
+                .set_on_control_dial_failed(Arc::new(move || {
+                    rt_fail
+                        .state
+                        .manifest_sync
+                        .lock()
+                        .on_control_dial_failed(std::time::Instant::now());
+                }));
         }
         {
             let rt = runtime.clone();
@@ -310,6 +334,134 @@ impl Sdl {
             })?;
         }
         handler.start_offline_cold_start_if_pinned(stop_manager.clone());
+        {
+            let runtime = runtime.clone();
+            let stop = stop_manager.clone();
+            if let Err(err) = std::thread::Builder::new()
+                .name("phase4SyncWorker".into())
+                .spawn(move || {
+                    while !stop.is_stopping() {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if stop.is_stopping() {
+                            break;
+                        }
+                        let now = std::time::Instant::now();
+                        let now_ms = crate::handle::now_time() as i64;
+                        let control_online = runtime.control_session.is_control_online();
+                        // 1. Poll ManifestSyncCoordinator (peer 1.5s budget cutoff, 10s urgent bucket refill).
+                        let sync_actions = runtime
+                            .state
+                            .manifest_sync
+                            .lock()
+                            .poll(now, control_online);
+                        if !sync_actions.is_empty() {
+                            runtime.execute_manifest_sync_actions(sync_actions);
+                        }
+                        // 2. Proactive Noise_XX rekey for active peers approaching original session hard deadline.
+                        if runtime.state.manifest_authority.read().is_enabled()
+                            && !runtime.state.trusted_time.is_clock_untrusted()
+                        {
+                            let due_peers = runtime
+                                .state
+                                .peers
+                                .crypto
+                                .peers_needing_proactive_rekey(now_ms, now);
+                            for peer_id in due_peers {
+                                if let Some(peer_vip) =
+                                    runtime.state.peers.vip_for_identity(&peer_id)
+                                {
+                                    let is_active = runtime.routes().direct_path_count(&peer_vip) > 0
+                                        || runtime.state.reachability.read().evaluate(
+                                            peer_vip,
+                                            runtime.routes().use_channel_type(),
+                                            false,
+                                            now,
+                                        ) == crate::core::reachability::PeerReachabilityStatus::Online;
+                                    if is_active {
+                                        runtime.initiate_peer_handshake(peer_vip, false);
+                                    }
+                                }
+                            }
+                        }
+                        // 3. Independent Timer A: enforce exact credential hard deadlines decoupled from backoff.
+                        // 3a. Gateway tickets: serialize expiry detection + retirement with grant installation
+                        //     under `gateway_grant_lifecycle_lock` so there is zero window between filtering
+                        //     and installing a grant.
+                        {
+                            let _grant_guard =
+                                runtime.state.gateway_grant_lifecycle_lock.lock();
+                            let expired = runtime.control_session.poll_gateway_hard_deadlines();
+                            if !expired.is_empty() {
+                                let pairs: Vec<(String, i64)> = expired
+                                    .iter()
+                                    .map(|e| (e.gateway_id.clone(), e.hard_expire_unix_ms))
+                                    .collect();
+                                let retired = runtime
+                                    .data_plane
+                                    .gateway_sessions
+                                    .retire_expired_gateway_grants(&pairs);
+                                if runtime
+                                    .data_plane
+                                    .gateway_sessions
+                                    .current_grant_snapshot()
+                                    .is_none()
+                                {
+                                    runtime
+                                        .state
+                                        .manifest_authority
+                                        .read()
+                                        .clear_persisted_v2_gateway_grants();
+                                }
+                                log::warn!(
+                                    "hard_deadline_timer: gateway ticket(s) expired {:?}; retired {} expired grant(s) while preserving valid gateways",
+                                    expired,
+                                    retired
+                                );
+                            }
+                        }
+                        // 3b. Manifest/member hard deadline: re-verify under `manifest_apply_lock`
+                        //     so a concurrent renewal is never clobbered by a stale expiry event.
+                        if let Some(expired) = runtime.control_session.poll_manifest_hard_deadline()
+                        {
+                            let _manifest_guard = runtime.state.manifest_apply_lock.lock();
+                            if !runtime
+                                .control_session
+                                .is_manifest_deadline_still_expired(&expired)
+                            {
+                                log::info!(
+                                    "hard_deadline_timer: ignoring stale manifest expiry {:?} superseded by concurrent renewal",
+                                    expired
+                                );
+                            } else {
+                                log::warn!(
+                                    "hard_deadline_timer: manifest/member hard deadline reached {:?}; stopping data plane",
+                                    expired
+                                );
+                                runtime.state.peers.crypto.clear_all();
+                                runtime.state.peer_handshake.clear_all();
+                                {
+                                    let _grant_guard =
+                                        runtime.state.gateway_grant_lifecycle_lock.lock();
+                                    runtime.data_plane.gateway_sessions.clear_gateway_grant();
+                                    runtime
+                                        .control_session
+                                        .update_scheduler_gateway_grants(Vec::new());
+                                    runtime
+                                        .state
+                                        .manifest_authority
+                                        .read()
+                                        .clear_persisted_v2_gateway_grants();
+                                }
+                                runtime.state.exit_node.reset_for_auth_pending();
+                                runtime.control_session.trigger_ondemand_sync(true);
+                            }
+                        }
+                    }
+                })
+            {
+                log::warn!("failed to start phase4 sync worker: {err}");
+            }
+        }
         {
             let runtime = runtime.clone();
             let stop = stop_manager.clone();
@@ -393,7 +545,9 @@ impl Sdl {
                                     .autonomous_punch
                                     .on_local_candidate_revision_changed(cur_candidate_rev, now);
                                 // §3.4 trigger #3: revalidate existing direct P2P routes (2 s)
-                                // and immediately re-offer active peers without direct routes.
+                                // AND proactively re-announce our new candidate revision to ALL
+                                // active peers (even if our outbound direct route still works,
+                                // the peer's reverse direct route still points at our old IP).
                                 let routes_to_probe = runtime
                                     .routes()
                                     .begin_underlay_revalidation(Duration::from_secs(2));
@@ -404,19 +558,17 @@ impl Sdl {
                                         route.endpoint,
                                     );
                                 }
-                                let active_missing: Vec<Ipv4Addr> = runtime
+                                let active_peers: Vec<Ipv4Addr> = runtime
                                     .state
                                     .peers
                                     .list()
                                     .into_iter()
-                                    .filter(|p| {
-                                        runtime.routes().is_peer_active(&p.virtual_ip)
-                                            && runtime.routes().direct_path_count(&p.virtual_ip) == 0
-                                    })
+                                    .filter(|p| runtime.routes().is_peer_active(&p.virtual_ip))
                                     .map(|p| p.virtual_ip)
                                     .collect();
-                                for peer_vip in active_missing {
-                                    let _ = runtime.try_handle_autonomous_direct_recovery(peer_vip);
+                                for peer_vip in active_peers {
+                                    let _ = runtime
+                                        .try_handle_autonomous_candidate_reannounce(peer_vip);
                                 }
                             }
                         }
@@ -684,6 +836,40 @@ impl Sdl {
             self.runtime.routes().direct_path_count(&ip),
             self.peer_rendezvous_status(ip),
         )
+    }
+
+    pub fn is_manifest_authority_enabled(&self) -> bool {
+        self.runtime.state.manifest_authority.read().is_enabled()
+    }
+
+    /// Pure read-only local three-state reachability (`Online | Offline | Unknown`)
+    /// per Architecture §8.1. Sends ZERO network packets.
+    pub fn peer_local_reachability_status(
+        &self,
+        ip: Ipv4Addr,
+    ) -> crate::core::reachability::PeerReachabilityStatus {
+        let local_gw_unavailable = matches!(
+            self.peer_rendezvous_status(ip),
+            "no_reachable_gateway" | "rendezvous_budget_exhausted"
+        );
+        self.runtime.state.reachability.read().evaluate(
+            ip,
+            self.runtime.routes().use_channel_type(),
+            local_gw_unavailable,
+            std::time::Instant::now(),
+        )
+    }
+
+    pub fn control_sync_status_snapshot(
+        &self,
+    ) -> crate::control::sync_scheduler::ControlSyncStatusSnapshot {
+        self.runtime.control_session.control_sync_status_snapshot()
+    }
+
+    pub fn manifest_sync_stats_snapshot(
+        &self,
+    ) -> crate::control::manifest_sync::ManifestSyncStatsSnapshot {
+        self.runtime.state.manifest_sync.lock().stats()
     }
     pub fn set_gateway_selection(&self, endpoint: Option<SocketAddr>) -> anyhow::Result<()> {
         self.runtime.set_gateway_selection(endpoint)

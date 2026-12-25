@@ -31,7 +31,12 @@ use crate::transport::control_addr::parse_control_address;
 use crate::transport::http3_channel::Http3Channel;
 use crate::util::{address_choose, dns_query_all, sign_device_payload, StopManager};
 use crate::{ErrorInfo, SdlCallback};
-use parking_lot::RwLock;
+use crate::control::sync_scheduler::{
+    ControlConnectionState, ControlSyncMode, ControlSyncScheduler, ControlSyncStatusSnapshot,
+    GrantScheduleEntry, InteractiveDispatch, SchedulerPolicyUpdate, SyncClock,
+    SystemSyncClock,
+};
+use parking_lot::{Mutex, RwLock};
 
 const CAPABILITY_UDP_ENDPOINT_REPORT_V1: &str = "udp_endpoint_report_v1";
 const CAPABILITY_PUNCH_COORD_V1: &str = "punch_coord_v1";
@@ -97,6 +102,13 @@ pub struct ControlSession {
     control_online: Arc<AtomicBool>,
     offline_data_plane_active: Arc<AtomicBool>,
     autonomous_recovery_handler: Arc<RwLock<Option<Arc<dyn Fn(Ipv4Addr) -> bool + Send + Sync>>>>,
+    sync_clock: Arc<SystemSyncClock>,
+    sync_scheduler: Arc<Mutex<ControlSyncScheduler>>,
+    dormant_queue: Arc<Mutex<Vec<Vec<u8>>>>,
+    all_peers_autonomous_check: Arc<RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
+    on_control_dial_failed: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    wake_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    pending_manifest_pull_after_connect: Arc<AtomicBool>,
 }
 
 impl ControlSession {
@@ -141,6 +153,18 @@ impl ControlSession {
                 ok
             }),
         );
+        let sync_clock = Arc::new(SystemSyncClock::new());
+        let sync_state_path = std::env::var("SDL_MANIFEST_CACHE_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|dir| {
+                super::sync_scheduler::default_sync_state_path(std::path::Path::new(dir.trim()))
+            });
+        let sync_scheduler = Arc::new(Mutex::new(ControlSyncScheduler::new(
+            sync_state_path,
+            &config.device_id,
+            sync_clock.now_mono_ms(),
+        )));
         Self {
             channel,
             shadow,
@@ -161,7 +185,238 @@ impl ControlSession {
             control_online: Arc::new(AtomicBool::new(false)),
             offline_data_plane_active: Arc::new(AtomicBool::new(false)),
             autonomous_recovery_handler: Arc::new(RwLock::new(None)),
+            sync_clock,
+            sync_scheduler,
+            dormant_queue: Arc::new(Mutex::new(Vec::new())),
+            all_peers_autonomous_check: Arc::new(RwLock::new(None)),
+            on_control_dial_failed: Arc::new(RwLock::new(None)),
+            wake_tx: Arc::new(Mutex::new(None)),
+            pending_manifest_pull_after_connect: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn set_all_peers_autonomous_check(
+        &self,
+        check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        *self.all_peers_autonomous_check.write() = Some(check);
+    }
+
+    pub(crate) fn set_on_control_dial_failed(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_control_dial_failed.write() = Some(cb);
+    }
+
+    pub(crate) fn wake_scheduler(&self) {
+        if let Some(tx) = self.wake_tx.lock().as_ref() {
+            let _ = tx.send(());
+        }
+    }
+
+    pub(crate) fn is_dormant(&self) -> bool {
+        self.sync_scheduler.lock().is_dormant()
+    }
+
+    pub(crate) fn apply_sync_policy_update(&self, update: SchedulerPolicyUpdate) {
+        let now_mono = self.sync_clock.now_mono_ms();
+        let should_wake = {
+            let mut sched = self.sync_scheduler.lock();
+            sched.apply_policy_update(update, now_mono);
+            sched.mode() == ControlSyncMode::Persistent && sched.is_dormant()
+        };
+        if should_wake {
+            self.wake_scheduler();
+        }
+    }
+
+    pub(crate) fn on_verified_manifest_window(
+        &self,
+        revision: u64,
+        issuance_seq: u64,
+        issued_at_unix_ms: i64,
+        expires_at_unix_ms: i64,
+        member_authorized_until_unix_ms: i64,
+    ) {
+        let now_unix = self.sync_clock.now_unix_ms();
+        let now_mono = self.sync_clock.now_mono_ms();
+        self.sync_scheduler.lock().on_verified_manifest_window(
+            revision,
+            issuance_seq,
+            issued_at_unix_ms,
+            expires_at_unix_ms,
+            member_authorized_until_unix_ms,
+            now_unix,
+            now_mono,
+        );
+    }
+
+    pub(crate) fn filter_non_expired_gateway_grants(
+        &self,
+        grants: Vec<crate::proto::message::GatewayAccessGrant>,
+    ) -> Vec<crate::proto::message::GatewayAccessGrant> {
+        let sched = self.sync_scheduler.lock();
+        grants
+            .into_iter()
+            .filter(|g| {
+                let hard_exp = if g.hard_expire_unix_ms > 0 {
+                    g.hard_expire_unix_ms
+                } else {
+                    g.ticket_expire_unix_ms
+                };
+                if sched.is_gateway_grant_stale_expired(&g.gateway_id, hard_exp) {
+                    log::warn!(
+                        "rejecting stale already-expired gateway grant gateway_id={} hard_expire_unix_ms={}",
+                        g.gateway_id,
+                        hard_exp
+                    );
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn update_scheduler_gateway_grants(&self, grants: Vec<GrantScheduleEntry>) {
+        let now_unix = self.sync_clock.now_unix_ms();
+        let now_mono = self.sync_clock.now_mono_ms();
+        self.sync_scheduler
+            .lock()
+            .update_gateway_grants(grants, now_unix, now_mono);
+    }
+
+    pub(crate) fn on_checkin_completed(&self, manifest_expiry_advanced: bool) {
+        let now_unix = self.sync_clock.now_unix_ms();
+        let now_mono = self.sync_clock.now_mono_ms();
+        self.sync_scheduler
+            .lock()
+            .on_checkin_completed(now_unix, now_mono, manifest_expiry_advanced);
+    }
+
+    pub(crate) fn trigger_ondemand_sync(&self, pull_manifest: bool) {
+        let now_mono = self.sync_clock.now_mono_ms();
+        if pull_manifest {
+            self.pending_manifest_pull_after_connect
+                .store(true, Ordering::SeqCst);
+        }
+        let connected = {
+            let mut sched = self.sync_scheduler.lock();
+            sched.request_urgent_wakeup(now_mono);
+            sched.connection_state() == ControlConnectionState::Connected && self.is_control_online()
+        };
+        if connected && pull_manifest {
+            self.pending_manifest_pull_after_connect
+                .store(false, Ordering::SeqCst);
+            let _ = self.send_service_header_only(service_packet::Protocol::ManifestShadowPull);
+        } else {
+            self.wake_scheduler();
+        }
+    }
+
+    pub(crate) fn poll_gateway_hard_deadlines(
+        &self,
+    ) -> Vec<crate::control::sync_scheduler::ExpiredGatewayTicket> {
+        let now_unix = self.sync_clock.now_unix_ms();
+        let now_mono = self.sync_clock.now_mono_ms();
+        self.sync_scheduler
+            .lock()
+            .check_gateway_hard_deadlines(now_unix, now_mono)
+    }
+
+    pub(crate) fn poll_manifest_hard_deadline(
+        &self,
+    ) -> Option<crate::control::sync_scheduler::ExpiredManifestWindow> {
+        let now_unix = self.sync_clock.now_unix_ms();
+        let now_mono = self.sync_clock.now_mono_ms();
+        self.sync_scheduler
+            .lock()
+            .check_manifest_hard_deadline(now_unix, now_mono)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_hard_deadlines_at(
+        &self,
+        now_unix_ms: i64,
+        now_mono_ms: u64,
+    ) -> Vec<crate::control::sync_scheduler::HardDeadlineEvent> {
+        self.sync_scheduler
+            .lock()
+            .check_hard_deadlines(now_unix_ms, now_mono_ms)
+    }
+
+    pub(crate) fn is_manifest_deadline_still_expired(
+        &self,
+        expired: &crate::control::sync_scheduler::ExpiredManifestWindow,
+    ) -> bool {
+        let now_unix = self.sync_clock.now_unix_ms();
+        let now_mono = self.sync_clock.now_mono_ms();
+        self.sync_scheduler
+            .lock()
+            .is_manifest_deadline_still_expired(expired, now_unix, now_mono)
+    }
+
+    pub fn control_sync_status_snapshot(&self) -> ControlSyncStatusSnapshot {
+        let now_unix = self.sync_clock.now_unix_ms();
+        let now_mono = self.sync_clock.now_mono_ms();
+        self.sync_scheduler
+            .lock()
+            .status_snapshot(now_unix, now_mono)
+    }
+
+    fn flush_dormant_queue(&self) {
+        let queued: Vec<Vec<u8>> = {
+            let mut q = self.dormant_queue.lock();
+            std::mem::take(&mut *q)
+        };
+        for raw in queued {
+            if let Ok(pkt) = NetPacket::new(raw) {
+                let _ = self.send_packet_direct(&pkt);
+            }
+            self.sync_scheduler
+                .lock()
+                .on_interactive_request_done(self.sync_clock.now_mono_ms());
+        }
+        if self
+            .pending_manifest_pull_after_connect
+            .swap(false, Ordering::SeqCst)
+        {
+            let _ = self.send_service_header_only(service_packet::Protocol::ManifestShadowPull);
+        }
+        let now_unix = self.sync_clock.now_unix_ms();
+        if self
+            .sync_scheduler
+            .lock()
+            .should_coalesce_grant_refresh(now_unix)
+        {
+            let _ = self.send_refresh_gateway_grant_request(&self.data_plane.gateway_sessions, false);
+        }
+    }
+
+    fn try_enter_dormant_atomic(&self) -> bool {
+        let all_autonomous = self
+            .all_peers_autonomous_check
+            .read()
+            .as_ref()
+            .map_or(false, |f| f());
+        let now_mono = self.sync_clock.now_mono_ms();
+        let mut sched = self.sync_scheduler.lock();
+        if !sched.try_enter_dormant(now_mono, all_autonomous) {
+            return false;
+        }
+        // Atomic state transition under sync_scheduler lock:
+        // mark transport unavailable, close HTTP/3 stream, clear CONTROL_VIP route
+        // and old in-flight state, NEVER emit ErrorType::Disconnect, keep full data plane!
+        self.control_online.store(false, Ordering::SeqCst);
+        self.offline_data_plane_active.store(true, Ordering::SeqCst);
+        self.last_control_packet_at_ms.store(0, Ordering::Relaxed);
+        self.unanswered_heartbeats.store(0, Ordering::Relaxed);
+        self.channel.reset_connection();
+        self.clear_negotiated_capabilities();
+        self.data_plane.route_manager.clear_peer(&CONTROL_VIP);
+        drop(sched);
+        log::info!(
+            "control session entered Dormant mode (HTTP/3 closed; verified authority and data plane preserved)"
+        );
+        true
     }
 
     pub(crate) fn set_autonomous_recovery_handler(
@@ -172,9 +427,15 @@ impl ControlSession {
     }
 
     pub(crate) fn mark_control_online(&self) {
-        self.control_online.store(true, Ordering::Relaxed);
+        self.control_online.store(true, Ordering::SeqCst);
         self.offline_data_plane_active
             .store(false, Ordering::Relaxed);
+        let now_unix = self.sync_clock.now_unix_ms();
+        let now_mono = self.sync_clock.now_mono_ms();
+        self.sync_scheduler
+            .lock()
+            .on_control_connected(now_unix, now_mono);
+        self.flush_dormant_queue();
     }
 
     pub(crate) fn mark_control_offline(&self) {
@@ -200,6 +461,53 @@ impl ControlSession {
     }
 
     pub fn send_packet<B: AsRef<[u8]>>(&self, packet: &NetPacket<B>) -> io::Result<()> {
+        let is_bootstrap = packet.protocol() == Protocol::Service
+            && matches!(
+                service_packet::Protocol::from(packet.transport_protocol()),
+                service_packet::Protocol::HandshakeRequest
+                    | service_packet::Protocol::RegistrationRequest
+                    | service_packet::Protocol::DeviceAuthRequest
+                    | service_packet::Protocol::DeviceAuthProof
+            );
+        if !is_bootstrap {
+            let is_interactive = packet.protocol() == Protocol::Service
+                && matches!(
+                    service_packet::Protocol::from(packet.transport_protocol()),
+                    service_packet::Protocol::DeviceRenameRequest
+                        | service_packet::Protocol::DnsQueryRequest
+                        | service_packet::Protocol::ManifestShadowPull
+                        | service_packet::Protocol::RefreshGatewayGrantRequest
+                        | service_packet::Protocol::DebugCollectResponse
+                        | service_packet::Protocol::DebugWatchStartResponse
+                        | service_packet::Protocol::DebugWatchStopResponse
+                        | service_packet::Protocol::DebugWatchEvent
+                );
+            let now_mono = self.sync_clock.now_mono_ms();
+            let mut sched = self.sync_scheduler.lock();
+            if sched.is_dormant() {
+                if !is_interactive {
+                    // Never wake Dormant or write to closed stream for background status/ping.
+                    return Ok(());
+                }
+                let dispatch = sched.on_interactive_request(now_mono);
+                if dispatch == InteractiveDispatch::WakeAndQueue {
+                    let mut q = self.dormant_queue.lock();
+                    if q.len() < 32 {
+                        q.push(packet.buffer().as_ref().to_vec());
+                    }
+                    drop(q);
+                    drop(sched);
+                    self.wake_scheduler();
+                    return Ok(());
+                }
+            } else if is_interactive {
+                sched.touch_activity(now_mono);
+            }
+        }
+        self.send_packet_direct(packet)
+    }
+
+    fn send_packet_direct<B: AsRef<[u8]>>(&self, packet: &NetPacket<B>) -> io::Result<()> {
         if let Ok(control_addr) = parse_control_address(&self.config.server_addr) {
             self.channel
                 .update_server_name(control_addr.server_name().to_string());
@@ -331,18 +639,25 @@ impl ControlSession {
         let control_session = self.clone();
         self.channel
             .start(stop_manager.clone(), wrapped, move |reason| {
+                if control_session.is_dormant() {
+                    // Expected clean HTTP/3 close after entering Dormant mode.
+                    return;
+                }
                 control_session.record_reconnect_failure();
                 control_session.force_reconnect_without_callback(reason);
             })?;
         let (stop_sender, stop_receiver) = mpsc::channel::<()>();
+        let (wake_sender, wake_receiver) = mpsc::channel::<()>();
+        *self.wake_tx.lock() = Some(wake_sender.clone());
         let worker = stop_manager.add_listener("controlSession".into(), move || {
             let _ = stop_sender.send(());
+            let _ = wake_sender.send(());
         })?;
         let control_session = self.clone();
         thread::Builder::new()
             .name("controlSession".into())
             .spawn(move || {
-                control_session.run(call, stop_receiver);
+                control_session.run(call, stop_receiver, wake_receiver);
                 drop(worker);
             })?;
         Ok(())
@@ -427,7 +742,12 @@ impl ControlSession {
         true
     }
 
-    fn run<Call: SdlCallback>(&self, call: Call, stop_receiver: mpsc::Receiver<()>) {
+    fn run<Call: SdlCallback>(
+        &self,
+        call: Call,
+        stop_receiver: mpsc::Receiver<()>,
+        wake_receiver: mpsc::Receiver<()>,
+    ) {
         let mut connect_count = 0usize;
         let mut last_connect_at = Instant::now()
             .checked_sub(CONTROL_RECONNECT_INITIAL_DELAY)
@@ -445,11 +765,43 @@ impl ControlSession {
         let mut last_periodic_repunch_target = None;
         let mut last_mapping_report_at: Option<Instant> = None;
         loop {
+            if stop_receiver.try_recv().is_ok() {
+                break;
+            }
             if !self.is_control_online() {
+                // Dormant mode: sleep silently without dialing Control until
+                // scheduled Check-in, urgent wakeup, or interactive request.
+                if self.is_dormant() {
+                    let now_unix = self.sync_clock.now_unix_ms();
+                    let (due, wait_ms) = {
+                        let sched = self.sync_scheduler.lock();
+                        let next_at = sched.next_checkin_at_unix_ms(now_unix);
+                        let due = sched.is_checkin_due(now_unix);
+                        (due, (next_at - now_unix).max(0) as u64)
+                    };
+                    if !due {
+                        let sleep_dur = Duration::from_millis(wait_ms.min(500));
+                        let _ = wake_receiver.recv_timeout(sleep_dur);
+                        continue;
+                    }
+                    // Wake up for Check-in!
+                    last_connect_at = Instant::now()
+                        .checked_sub(CONTROL_RECONNECT_INITIAL_DELAY)
+                        .unwrap_or_else(Instant::now);
+                }
+
                 let reconnect_delay = self.reconnect_delay();
                 if last_connect_at.elapsed() >= reconnect_delay {
                     last_connect_at = Instant::now();
                     if let Err(e) = self.maintain_connection(&call, &mut connect_count) {
+                        let now_unix = self.sync_clock.now_unix_ms();
+                        let now_mono = self.sync_clock.now_mono_ms();
+                        self.sync_scheduler
+                            .lock()
+                            .on_control_attempt_failed(now_unix, now_mono);
+                        if let Some(cb) = self.on_control_dial_failed.read().clone() {
+                            cb();
+                        }
                         if !self.offline_data_plane_active.load(Ordering::Relaxed) {
                             call.error(ErrorInfo::new_msg(
                                 ErrorType::Disconnect,
@@ -457,18 +809,25 @@ impl ControlSession {
                             ));
                         } else {
                             log::debug!(
-                                "control reconnect deferred during offline cold start: {:?}",
+                                "control reconnect deferred during offline/dormant data plane: {:?}",
                                 e
                             );
                         }
                     }
                 }
-                if stop_receiver
-                    .recv_timeout(remaining_interval(last_connect_at, reconnect_delay))
-                    .is_ok()
-                {
-                    break;
+                let sleep_dur = remaining_interval(last_connect_at, reconnect_delay)
+                    .min(Duration::from_millis(500));
+                let _ = wake_receiver.recv_timeout(sleep_dur);
+                continue;
+            }
+            let ondemand_mode = self.sync_scheduler.lock().mode() == ControlSyncMode::OnDemand;
+            if ondemand_mode {
+                if self.try_enter_dormant_atomic() {
+                    continue;
                 }
+                // In OnDemand mode, suppress 10s Control heartbeats and periodic
+                // ClientStatusInfo reports while waiting for the short 5s grace window.
+                let _ = wake_receiver.recv_timeout(Duration::from_millis(250));
                 continue;
             }
             let unanswered = self.unanswered_heartbeats.load(Ordering::Relaxed);
@@ -1199,12 +1558,30 @@ fn handshake_request_packet() -> io::Result<NetPacket<Vec<u8>>> {
             .capabilities
             .push(crate::data_plane::peer_handshake::PEER_HANDSHAKE_NOISE_XX_CAPABILITY.into());
     }
+    let legacy_caps_override = std::env::var("SDL_TEST_DISABLE_ONDEMAND_CAP")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let legacy_punch_override = std::env::var("SDL_TEST_DISABLE_AUTONOMOUS_PUNCH_CAP")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
     request
         .capabilities
         .push(crate::data_plane::gateway_session::hrw::HRW_RENDEZVOUS_CAPABILITY.into());
-    request
-        .capabilities
-        .push(crate::data_plane::autonomous_punch::CAPABILITY_PEER_PUNCH_COORD_V1.into());
+    if !legacy_punch_override {
+        request
+            .capabilities
+            .push(crate::data_plane::autonomous_punch::CAPABILITY_PEER_PUNCH_COORD_V1.into());
+    }
+    if super::manifest_shadow::pilot_enabled() {
+        request
+            .capabilities
+            .push(super::manifest_sync::PEER_MANIFEST_SYNC_CAPABILITY.into());
+        if !legacy_caps_override && !legacy_punch_override {
+            request
+                .capabilities
+                .push(super::manifest_sync::ONDEMAND_CONTROL_CAPABILITY.into());
+        }
+    }
     request
         .capabilities
         .push(CAPABILITY_UDP_ENDPOINT_REPORT_V1.to_string());

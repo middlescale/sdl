@@ -61,6 +61,22 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         if !punch_cancels.is_empty() {
             self.runtime.send_autonomous_punch_packets(punch_cancels);
         }
+        if response.sync_policy_epoch > 0 {
+            self.runtime.control_session.apply_sync_policy_update(
+                crate::control::sync_scheduler::SchedulerPolicyUpdate {
+                    ondemand_control_effective: response.ondemand_control_effective,
+                    sync_policy_epoch: response.sync_policy_epoch,
+                    sync_min_interval_secs: response.sync_min_interval_secs,
+                    sync_max_interval_secs: response.sync_max_interval_secs,
+                    idle_disconnect_grace_secs: response.idle_disconnect_grace_secs,
+                },
+            );
+            self.runtime
+                .state
+                .manifest_sync
+                .lock()
+                .on_authoritative_policy_epoch(response.sync_policy_epoch);
+        }
         let device_list_update =
             self.prepare_device_list_update(response.device_info_list, response.epoch as _);
         self.apply_gateway_grants(
@@ -79,7 +95,9 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             return Ok(());
         };
         self.set_device_info_list(device_list_update);
-        self.runtime.control_session.report_client_status();
+        if !response.ondemand_control_effective {
+            self.runtime.control_session.report_client_status();
+        }
         drop(_device_list_update_guard);
         if let Some(obs) = shadow_observation {
             self.runtime.control_session.observe_shadow_legacy(obs);
@@ -207,10 +225,18 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
     pub(crate) fn enforce_clock_untrusted_isolation(&self) {
         self.runtime.state.peers.crypto.clear_all();
         self.runtime.state.peer_handshake.clear_all();
-        self.runtime
-            .data_plane
-            .gateway_sessions
-            .clear_gateway_grant();
+        {
+            let _grant_guard = self.runtime.state.gateway_grant_lifecycle_lock.lock();
+            self.runtime
+                .data_plane
+                .gateway_sessions
+                .clear_gateway_grant();
+            self.runtime
+                .control_session
+                .update_scheduler_gateway_grants(Vec::new());
+            // Intentionally preserve persisted v2 gateway grants on disk so
+            // offline recovery can restore them once local clock trust recovers.
+        }
         self.runtime.state.exit_node.reset_for_auth_pending();
         self.runtime
             .control_session
@@ -337,41 +363,91 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 .mark_offline_cold_start_active();
         }
 
-        // Restore valid non-expired v2 GatewayAccessGrants if present on disk.
-        let restored_grants = self
-            .runtime
-            .state
-            .manifest_authority
-            .read()
-            .load_valid_v2_gateway_grants(
-                &self.runtime.config.device_id,
-                current.virtual_ip,
-                now_ms,
-            );
-        if let Some((grants, policy_rev)) = restored_grants {
-            log::info!(
-                "offline cold start: restored {} valid v2 gateway grant(s) for vip={} policy_rev={}",
-                grants.len(),
-                current.virtual_ip,
-                policy_rev
-            );
-            self.runtime.data_plane.gateway_sessions.set_gateway_grants(
-                &grants,
-                current.virtual_ip,
-                self.runtime.config.device_id.clone(),
-            );
-            self.runtime
+        // Restore valid non-expired v2 GatewayAccessGrants if present on disk,
+        // holding `gateway_grant_lifecycle_lock` across disk read, policy_rev check,
+        // expiry filtering, and session/scheduler installation so a concurrent
+        // Control update or revocation can never be overwritten by an older cache.
+        {
+            let _grant_guard = self.runtime.state.gateway_grant_lifecycle_lock.lock();
+            let restored_grants = self
+                .runtime
                 .state
-                .gateway_grant_policy_rev
-                .store(policy_rev, Ordering::Relaxed);
-            self.runtime
-                .data_plane
-                .gateway_sessions
-                .trigger_connect_now();
-        } else {
-            log::info!(
-                "offline cold start: no valid non-expired v2 gateway grants on disk; relay disabled until Control refreshes grants"
-            );
+                .manifest_authority
+                .read()
+                .load_valid_v2_gateway_grants(
+                    &self.runtime.config.device_id,
+                    current.virtual_ip,
+                    now_ms,
+                );
+            if let Some((grants, policy_rev)) = restored_grants {
+                let current_policy_rev = self
+                    .runtime
+                    .state
+                    .gateway_grant_policy_rev
+                    .load(Ordering::Relaxed);
+                if current_policy_rev > 0 && policy_rev < current_policy_rev {
+                    log::info!(
+                        "offline cold start: ignoring stale persisted gateway grants policy_rev={} < current_policy_rev={}",
+                        policy_rev,
+                        current_policy_rev
+                    );
+                } else {
+                    let admitted_grants = self
+                        .runtime
+                        .control_session
+                        .filter_non_expired_gateway_grants(grants);
+                    if admitted_grants.is_empty() {
+                        self.runtime
+                            .state
+                            .manifest_authority
+                            .read()
+                            .clear_persisted_v2_gateway_grants();
+                        log::info!(
+                            "offline cold start: all persisted v2 gateway grants were already retired as expired"
+                        );
+                    } else {
+                        log::info!(
+                            "offline cold start: restored {} valid v2 gateway grant(s) for vip={} policy_rev={}",
+                            admitted_grants.len(),
+                            current.virtual_ip,
+                            policy_rev
+                        );
+                        self.runtime.data_plane.gateway_sessions.set_gateway_grants(
+                            &admitted_grants,
+                            current.virtual_ip,
+                            self.runtime.config.device_id.clone(),
+                        );
+                        let sched_grants: Vec<crate::control::sync_scheduler::GrantScheduleEntry> =
+                            admitted_grants
+                                .iter()
+                                .map(|g| crate::control::sync_scheduler::GrantScheduleEntry {
+                                    gateway_id: g.gateway_id.clone(),
+                                    soft_refresh_after_unix_ms: g.soft_refresh_after_unix_ms,
+                                    hard_expire_unix_ms: if g.hard_expire_unix_ms > 0 {
+                                        g.hard_expire_unix_ms
+                                    } else {
+                                        g.ticket_expire_unix_ms
+                                    },
+                                })
+                                .collect();
+                        self.runtime
+                            .control_session
+                            .update_scheduler_gateway_grants(sched_grants);
+                        self.runtime
+                            .state
+                            .gateway_grant_policy_rev
+                            .store(policy_rev, Ordering::Relaxed);
+                        self.runtime
+                            .data_plane
+                            .gateway_sessions
+                            .trigger_connect_now();
+                    }
+                }
+            } else {
+                log::info!(
+                    "offline cold start: no valid non-expired v2 gateway grants on disk; relay disabled until Control refreshes grants"
+                );
+            }
         }
         true
     }
@@ -384,6 +460,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         use crate::control::manifest_shadow::{
             ManifestEnvelopeSource, VerifiedManifestApplyOutcome, VerifiedManifestApplyResult,
         };
+        let _manifest_guard = self.runtime.state.manifest_apply_lock.lock();
         let _guard = self.device_list_update_lock.lock();
         let now_ms = crate::handle::now_time() as i64;
         let plan = self
@@ -483,6 +560,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 issuance_seq,
             } => {
                 let trusted_time_reconciled = update_trusted_time(true);
+                self.notify_phase4_manifest_applied(staged, source);
                 log::info!(
                     "authoritative manifest pure renewal applied rev={} seq={} (TUN and peer sessions preserved)",
                     revision,
@@ -510,10 +588,21 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     previous_peers,
                     ip_list: Vec::new(),
                 });
-                self.runtime
-                    .data_plane
-                    .gateway_sessions
-                    .clear_gateway_grant();
+                {
+                    let _grant_guard = self.runtime.state.gateway_grant_lifecycle_lock.lock();
+                    self.runtime
+                        .data_plane
+                        .gateway_sessions
+                        .clear_gateway_grant();
+                    self.runtime
+                        .control_session
+                        .update_scheduler_gateway_grants(Vec::new());
+                    self.runtime
+                        .state
+                        .manifest_authority
+                        .read()
+                        .clear_persisted_v2_gateway_grants();
+                }
                 self.runtime.state.exit_node.reset_for_auth_pending();
                 crate::handle::change_status(
                     &self.runtime.state.current_device,
@@ -533,8 +622,15 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 force_system_config_sync,
             } => {
                 let trusted_time_reconciled = update_trusted_time(true);
+                self.notify_phase4_manifest_applied(staged, source);
                 // Phase 1B invariant: FIRST stop/clear removed or rebound peer sessions
                 // and routes, THEN apply local system config (TUN / DNS).
+                let allowed_vips: HashSet<Ipv4Addr> = peers.keys().copied().collect();
+                self.runtime
+                    .state
+                    .reachability
+                    .write()
+                    .retain_peers(&allowed_vips);
                 let ip_list: Vec<PeerInfo> = peers.values().cloned().collect();
                 let previous_peers = self
                     .runtime
@@ -573,6 +669,40 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 VerifiedManifestApplyResult::new(outcome, trusted_time_reconciled)
             }
         }
+    }
+
+    fn notify_phase4_manifest_applied(
+        &self,
+        staged: &crate::control::manifest_shadow::StagedShadowManifest,
+        source: crate::control::manifest_shadow::ManifestEnvelopeSource,
+    ) {
+        let rev = staged.manifest.revision;
+        let seq = staged.manifest.issuance_seq;
+        self.runtime.routes().set_local_manifest_version(rev, seq);
+        if let Ok(inst_id) = <[u8; 16]>::try_from(staged.manifest.network_instance_id.as_slice()) {
+            let from_peer = (source
+                == crate::control::manifest_shadow::ManifestEnvelopeSource::PeerCatchup)
+                .then_some(Ipv4Addr::UNSPECIFIED);
+            self.runtime
+                .state
+                .manifest_sync
+                .lock()
+                .on_verified_manifest_applied(&staged.manifest.issuer, inst_id, rev, seq, from_peer);
+        }
+        let self_auth_until = staged
+            .config
+            .members
+            .iter()
+            .find(|m| m.device_id == self.runtime.config.device_id)
+            .map(|m| m.authorized_until_unix_ms)
+            .unwrap_or(0);
+        self.runtime.control_session.on_verified_manifest_window(
+            rev,
+            seq,
+            staged.manifest.issued_at_unix_ms,
+            staged.manifest.expires_at_unix_ms,
+            self_auth_until,
+        );
     }
 
     fn sync_authoritative_system_config(
@@ -1045,6 +1175,8 @@ pub(in crate::handle::recv_data) mod tests {
                         PENDING_REQUEST_TTL_MS,
                     )),
                     current_device: current_device.clone(),
+                    manifest_apply_lock: Arc::new(Mutex::new(())),
+                    gateway_grant_lifecycle_lock: Arc::new(Mutex::new(())),
                     manifest_authority: Arc::new(RwLock::new(
                         crate::control::manifest_authority::ManifestAuthorityState::load_from_path(
                             pin_dir.join("manifest-authority-state.json"),
@@ -1061,6 +1193,12 @@ pub(in crate::handle::recv_data) mod tests {
                     autonomous_punch: Arc::new(
                         crate::data_plane::autonomous_punch::AutonomousPunchManager::new(),
                     ),
+                    manifest_sync: Arc::new(Mutex::new(
+                        crate::control::manifest_sync::ManifestSyncCoordinator::new(),
+                    )),
+                    reachability: Arc::new(RwLock::new(
+                        crate::core::reachability::PeerReachabilityTracker::new(),
+                    )),
                     data_plane_stats: stats.clone(),
                     debug_watch: debug_watch.clone(),
                     tun,
@@ -1726,6 +1864,422 @@ pub(in crate::handle::recv_data) mod tests {
                 .poll_retransmits(std::time::Instant::now() + std::time::Duration::from_secs(1))
                 .is_empty(),
             "peer handshake must proceed automatically after clock sync without restart or new manifest"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_gateway_grants_blocks_stale_expired_reinstall_across_session_scheduler_and_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-stale-gw-reinstall-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let issuer = "itest-stale-gw.ms.net";
+        let inst_id = [0x44u8; 16];
+        let inst_hex = "44444444444444444444444444444444";
+        let self_pub = vec![0x11u8; 32];
+        let pin = serde_json::json!({
+            "version": 1,
+            "enabled": true,
+            "issuer": issuer,
+            "network_key": "sales.ms.net",
+            "network_instance_id_hex": inst_hex,
+            "revision_floor": 1,
+            "issuance_seq_floor": 1,
+        });
+        crate::util::private_files::write_private(
+            &dir.join("manifest-authority-state.json"),
+            &serde_json::to_vec(&pin).unwrap(),
+        )
+        .unwrap();
+
+        let handler = build_test_handler(
+            "dev-self",
+            self_pub,
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        let vip = Ipv4Addr::new(10, 26, 0, 3);
+        let now_ms = crate::handle::now_time() as i64;
+        let gw1_exp = now_ms + 30_000;
+        let gw2_exp = now_ms + 3_600_000;
+        let ep1: std::net::SocketAddr = "127.0.0.1:29971".parse().unwrap();
+        let ep2: std::net::SocketAddr = "127.0.0.1:29972".parse().unwrap();
+
+        let make_v2_grant = |gw_id: &str, ep: std::net::SocketAddr, hard_exp: i64, rev: u64| {
+            let mut claims = crate::proto::message::GatewayTicketClaims::new();
+            claims.issuer = issuer.into();
+            claims.network_instance_id = inst_id.to_vec();
+            claims.device_id = "dev-self".into();
+            claims.virtual_ip = u32::from(vip);
+            claims.gateway_ids.push(gw_id.into());
+            claims.expire_unix_ms = hard_exp;
+
+            let mut signed = crate::proto::message::SignedGatewayTicket::new();
+            signed.alg = "ed25519-gateway-ticket-v1".into();
+            signed.key_id = "tkt-k1".into();
+            signed.claims = claims.write_to_bytes().unwrap();
+            signed.signature = vec![0x77u8; 64];
+
+            let mut g = crate::proto::message::GatewayAccessGrant::new();
+            g.gateway_id = gw_id.into();
+            g.ticket = signed.write_to_bytes().unwrap();
+            g.session_id = if gw_id == "gw-1" { 11 } else { 22 };
+            g.policy_rev = rev;
+            g.soft_refresh_after_unix_ms = hard_exp - 10_000;
+            g.hard_expire_unix_ms = hard_exp;
+            g.ticket_expire_unix_ms = hard_exp;
+            g.lease_secs = 30;
+            g.grace_secs = 60;
+            let mut ch = crate::proto::message::GatewayChannel::new();
+            ch.kind =
+                protobuf::EnumOrUnknown::new(crate::proto::message::GatewayChannelKind::GATEWAY_CHANNEL_QUIC);
+            ch.addr = format!("quic://{ep}");
+            g.gateway_channel = protobuf::MessageField::some(ch);
+            g
+        };
+
+        let has_ep = |ep: std::net::SocketAddr| {
+            handler
+                .runtime
+                .data_plane
+                .gateway_sessions
+                .session_summaries()
+                .iter()
+                .any(|s| s.endpoint == Some(ep))
+        };
+
+        // 1. Install both gw-1 and gw-2 via real ServerPacketHandler::apply_gateway_grants.
+        handler.apply_gateway_grants(
+            &[
+                make_v2_grant("gw-1", ep1, gw1_exp, 1),
+                make_v2_grant("gw-2", ep2, gw2_exp, 1),
+            ],
+            None,
+            1,
+            vip,
+        );
+        assert!(has_ep(ep1));
+        assert!(has_ep(ep2));
+        assert_eq!(
+            handler
+                .runtime
+                .control_session
+                .control_sync_status_snapshot()
+                .earliest_gateway_ticket_hard_expire_unix_ms,
+            gw1_exp
+        );
+
+        // 2. Naturally expire gw-1 at gw1_exp (30s mono) while gw-2 (3600s) remains valid,
+        // and retire gw-1 from real GatewaySessions.
+        let events = handler
+            .runtime
+            .control_session
+            .check_hard_deadlines_at(gw1_exp, 35_000);
+        let expired_pairs: Vec<(String, i64)> = events
+            .into_iter()
+            .flat_map(|ev| match ev {
+                crate::control::sync_scheduler::HardDeadlineEvent::GatewayTicketsExpired(v) => v,
+                _ => Vec::new(),
+            })
+            .map(|e| (e.gateway_id, e.hard_expire_unix_ms))
+            .collect();
+        assert_eq!(expired_pairs, vec![("gw-1".to_string(), gw1_exp)]);
+        assert_eq!(
+            handler
+                .runtime
+                .data_plane
+                .gateway_sessions
+                .retire_expired_gateway_grants(&expired_pairs),
+            1
+        );
+        assert!(!has_ep(ep1));
+        assert!(has_ep(ep2));
+
+        // 3. Re-deliver the EXACT same stale expired gw-1 alongside valid gw-2 (e.g. after wall rollback).
+        // ALL THREE (GatewaySessions, ControlSyncScheduler, and disk persistence) MUST exclude stale gw-1!
+        handler.apply_gateway_grants(
+            &[
+                make_v2_grant("gw-1", ep1, gw1_exp, 2),
+                make_v2_grant("gw-2", ep2, gw2_exp, 2),
+            ],
+            None,
+            2,
+            vip,
+        );
+        assert!(
+            !has_ep(ep1),
+            "stale expired gw-1 must NOT be reinstalled into GatewaySessions"
+        );
+        assert!(has_ep(ep2));
+        assert_eq!(
+            handler
+                .runtime
+                .control_session
+                .control_sync_status_snapshot()
+                .earliest_gateway_ticket_hard_expire_unix_ms,
+            gw2_exp
+        );
+        let persisted = handler
+            .runtime
+            .state
+            .manifest_authority
+            .read()
+            .load_valid_v2_gateway_grants(&handler.runtime.config.device_id, vip, now_ms)
+            .expect("valid gw-2 must remain persisted");
+        let persisted_ids: Vec<String> = persisted.0.into_iter().map(|g| g.gateway_id).collect();
+        assert_eq!(persisted_ids, vec!["gw-2".to_string()]);
+
+        // 4. When ALL incoming grants are already retired as expired, GatewaySessions,
+        // Scheduler, AND the persisted grants cache file on disk MUST all be cleared!
+        handler.apply_gateway_grants(
+            &[make_v2_grant("gw-1", ep1, gw1_exp, 3)],
+            None,
+            3,
+            vip,
+        );
+        assert!(!has_ep(ep1));
+        assert!(!has_ep(ep2));
+        assert_eq!(
+            handler
+                .runtime
+                .control_session
+                .control_sync_status_snapshot()
+                .earliest_gateway_ticket_hard_expire_unix_ms,
+            0
+        );
+        assert!(
+            handler
+                .runtime
+                .state
+                .manifest_authority
+                .read()
+                .load_valid_v2_gateway_grants(&handler.runtime.config.device_id, vip, now_ms)
+                .is_none(),
+            "persisted v2 gateway grants cache must be removed when all incoming grants are expired"
+        );
+        assert!(
+            !dir.join("gateway-grants.json").exists(),
+            "gateway-grants.json file must be deleted on disk"
+        );
+
+        // 5. Delivering a genuinely renewed gw-1 with a strictly later expiry IS admitted everywhere.
+        let gw1_renewed_exp = now_ms + 7_200_000;
+        handler.apply_gateway_grants(
+            &[
+                make_v2_grant("gw-1", ep1, gw1_renewed_exp, 4),
+                make_v2_grant("gw-2", ep2, gw2_exp, 4),
+            ],
+            None,
+            4,
+            vip,
+        );
+        assert!(has_ep(ep1));
+        assert!(has_ep(ep2));
+        let persisted_after = handler
+            .runtime
+            .state
+            .manifest_authority
+            .read()
+            .load_valid_v2_gateway_grants(&handler.runtime.config.device_id, vip, now_ms)
+            .expect("both renewed gw-1 and gw-2 must be persisted");
+        assert_eq!(persisted_after.0.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_cold_start_ignores_stale_persisted_gateway_grants_after_clock_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-offline-stale-grant-policy-rev-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pub_key = vec![0x66u8; 32];
+        let vip = Ipv4Addr::new(10, 26, 0, 2);
+        let now_ms = crate::handle::now_time() as i64;
+        let inst = [0x66u8; 16];
+        let pin = serde_json::json!({
+            "version": 1,
+            "enabled": true,
+            "issuer": "ctrl-test",
+            "network_key": "sales.ms.net",
+            "network_instance_id_hex": "66666666666666666666666666666666",
+            "revision_floor": 1,
+            "issuance_seq_floor": 1,
+        });
+        crate::util::private_files::write_private(
+            &dir.join("manifest-authority-state.json"),
+            &serde_json::to_vec(&pin).unwrap(),
+        )
+        .unwrap();
+
+        let handler = build_test_handler(
+            "dev-self",
+            pub_key.clone(),
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        // Pre-populate matching local VIP/mask/gw so system config sync does not need a real TUN.
+        let mut dev = CurrentDeviceInfo::new0();
+        dev.update(
+            vip,
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(10, 26, 0, 1),
+        );
+        dev.virtual_ip = vip;
+        dev.virtual_netmask = Ipv4Addr::new(255, 255, 255, 0);
+        dev.virtual_gateway = Ipv4Addr::new(10, 26, 0, 1);
+        handler.runtime.state.current_device.store(dev);
+
+        let make_v2_grant = |gw_id: &str, ep: std::net::SocketAddr, exp_ms: i64, policy_rev: u64| {
+            let mut claims = crate::proto::message::GatewayTicketClaims::new();
+            claims.issuer = "ctrl-test".into();
+            claims.network_instance_id = inst.to_vec();
+            claims.device_id = "dev-self".into();
+            claims.virtual_ip = u32::from(vip);
+            claims.gateway_ids.push(gw_id.into());
+            claims.not_before_unix_ms = now_ms - 60_000;
+            claims.expire_unix_ms = exp_ms;
+            let mut signed = crate::proto::message::SignedGatewayTicket::new();
+            signed.alg = "ed25519-gateway-ticket-v1".into();
+            signed.key_id = "tkt-k1".into();
+            signed.claims = claims.write_to_bytes().unwrap();
+            signed.signature = vec![0x77u8; 64];
+            let mut grant = crate::proto::message::GatewayAccessGrant::new();
+            grant.gateway_id = gw_id.into();
+            grant.ticket = signed.write_to_bytes().unwrap();
+            grant.session_id = if gw_id == "gw-old" { 101 } else { 102 };
+            grant.ticket_expire_unix_ms = exp_ms;
+            grant.hard_expire_unix_ms = exp_ms;
+            grant.soft_refresh_after_unix_ms = now_ms + 1_800_000;
+            grant.lease_secs = 30;
+            grant.grace_secs = 60;
+            grant.policy_rev = policy_rev;
+            let mut ch = crate::proto::message::GatewayChannel::new();
+            ch.kind = protobuf::EnumOrUnknown::new(
+                crate::proto::message::GatewayChannelKind::GATEWAY_CHANNEL_QUIC,
+            );
+            ch.addr = format!("quic://{ep}");
+            grant.gateway_channel = protobuf::MessageField::some(ch);
+            grant
+        };
+
+        let ep_old: std::net::SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let ep_new: std::net::SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let exp_ms = now_ms + 3_600_000;
+        let has_ep = |ep: std::net::SocketAddr| {
+            handler
+                .runtime
+                .data_plane
+                .gateway_sessions
+                .session_summaries()
+                .iter()
+                .any(|s| s.endpoint == Some(ep))
+        };
+
+        let mut cfg = crate::proto::message::ManifestNetworkConfig::new();
+        cfg.virtual_gateway = u32::from(Ipv4Addr::new(10, 26, 0, 1));
+        cfg.virtual_netmask = u32::from(Ipv4Addr::new(255, 255, 255, 0));
+        let mut self_m = crate::proto::message::ManifestMember::new();
+        self_m.device_id = "dev-self".into();
+        self_m.device_pub_key = pub_key;
+        self_m.virtual_ip = u32::from(vip);
+        self_m.name = "node-1".into();
+        self_m.authorized_until_unix_ms = exp_ms;
+        cfg.members.push(self_m);
+
+        let mut manifest = crate::proto::message::NetworkManifest::new();
+        manifest.issuer = "ctrl-test".into();
+        manifest.network_key = "sales.ms.net".into();
+        manifest.network_instance_id = inst.to_vec();
+        manifest.revision = 1;
+        manifest.issuance_seq = 1;
+        manifest.issued_at_unix_ms = now_ms;
+        manifest.expires_at_unix_ms = exp_ms;
+        manifest.config_payload = cfg.write_to_bytes().unwrap();
+        let staged = crate::control::manifest_shadow::StagedShadowManifest {
+            manifest,
+            config: cfg,
+            wire: vec![1, 2, 3],
+            signed_payload: vec![],
+        };
+
+        // 1. Apply policy_rev=1 (gw-old) and isolate for clock-untrusted:
+        //    runtime sessions & scheduler are cleared, while disk cache is preserved.
+        handler.apply_gateway_grants(&[make_v2_grant("gw-old", ep_old, exp_ms, 1)], None, 1, vip);
+        assert!(has_ep(ep_old));
+        handler.enforce_clock_untrusted_isolation();
+        assert!(!has_ep(ep_old));
+        assert_eq!(
+            handler
+                .runtime
+                .control_session
+                .control_sync_status_snapshot()
+                .earliest_gateway_ticket_hard_expire_unix_ms,
+            0
+        );
+        assert!(
+            dir.join("gateway-grants.json").exists(),
+            "clock-untrusted isolation must preserve persisted grants cache for offline recovery"
+        );
+
+        // 2. Offline recovery restores policy_rev=1 when no newer Control policy arrived.
+        assert!(handler.apply_offline_cold_start_staged(&staged, inst, now_ms));
+        assert!(has_ep(ep_old));
+        assert_eq!(
+            handler
+                .runtime
+                .state
+                .gateway_grant_policy_rev
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // 3. Control delivers newer policy_rev=5 (gw-new), and suppose disk still had an
+        //    older policy_rev=1 cache (e.g. raced or reverted on disk before recovery).
+        //    Offline recovery MUST NOT let stale policy_rev=1 overwrite policy_rev=5!
+        handler.apply_gateway_grants(&[make_v2_grant("gw-new", ep_new, exp_ms, 5)], None, 5, vip);
+        assert!(!has_ep(ep_old));
+        assert!(has_ep(ep_new));
+        handler
+            .runtime
+            .state
+            .manifest_authority
+            .read()
+            .persist_v2_gateway_grants(
+                "dev-self",
+                vip,
+                &[make_v2_grant("gw-old", ep_old, exp_ms, 1)],
+                1,
+                now_ms,
+            );
+        assert!(handler.apply_offline_cold_start_staged(&staged, inst, now_ms));
+        assert!(
+            !has_ep(ep_old),
+            "stale persisted policy_rev=1 must NOT overwrite runtime policy_rev=5"
+        );
+        assert!(has_ep(ep_new));
+        assert_eq!(
+            handler
+                .runtime
+                .state
+                .gateway_grant_policy_rev
+                .load(Ordering::Relaxed),
+            5
         );
 
         let _ = std::fs::remove_dir_all(&dir);

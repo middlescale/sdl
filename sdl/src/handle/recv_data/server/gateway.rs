@@ -8,10 +8,19 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         let response = RefreshGatewayGrantResponse::parse_from_bytes(net_packet.payload())
             .map_err(|e| io::Error::other(format!("RefreshGatewayGrantResponse {:?}", e)))?;
         if should_clear_gateway_grants_from_refresh_response(&response) {
+            let _grant_guard = self.runtime.state.gateway_grant_lifecycle_lock.lock();
             self.runtime
                 .data_plane
                 .gateway_sessions
                 .clear_gateway_grant();
+            self.runtime
+                .control_session
+                .update_scheduler_gateway_grants(Vec::new());
+            self.runtime
+                .state
+                .manifest_authority
+                .read()
+                .clear_persisted_v2_gateway_grants();
             self.runtime
                 .state
                 .gateway_grant_policy_rev
@@ -67,6 +76,14 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             .data_plane
             .gateway_sessions
             .handle_connect_ack(endpoint.addr, &ack);
+        if ack.ok {
+            if let Some(hint) = ack.manifest_hint.as_ref() {
+                self.runtime.handle_gateway_manifest_hint(
+                    crate::control::manifest_sync::HintSource::GatewayConnectAck,
+                    hint,
+                );
+            }
+        }
         Ok(())
     }
 
@@ -80,6 +97,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         let effective_grants = collect_gateway_grants(grants, legacy_grant);
         let incoming_policy_rev =
             effective_gateway_policy_rev(gateway_policy_rev, &effective_grants, legacy_grant);
+        let _grant_guard = self.runtime.state.gateway_grant_lifecycle_lock.lock();
         let current_policy_rev = self
             .runtime
             .state
@@ -116,17 +134,67 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 .gateway_sessions
                 .clear_gateway_grant();
             self.runtime
+                .control_session
+                .update_scheduler_gateway_grants(Vec::new());
+            self.runtime
+                .state
+                .manifest_authority
+                .read()
+                .clear_persisted_v2_gateway_grants();
+            self.runtime
                 .state
                 .gateway_grant_policy_rev
                 .store(incoming_policy_rev, Ordering::Relaxed);
             log::info!("gateway grant cleared");
             return;
         }
+        let admitted_grants = self
+            .runtime
+            .control_session
+            .filter_non_expired_gateway_grants(effective_grants);
+        if admitted_grants.is_empty() {
+            self.runtime
+                .data_plane
+                .gateway_sessions
+                .clear_gateway_grant();
+            self.runtime
+                .control_session
+                .update_scheduler_gateway_grants(Vec::new());
+            self.runtime
+                .state
+                .manifest_authority
+                .read()
+                .clear_persisted_v2_gateway_grants();
+            self.runtime
+                .state
+                .gateway_grant_policy_rev
+                .store(incoming_policy_rev, Ordering::Relaxed);
+            log::warn!(
+                "all incoming gateway grants were already retired as expired; gateway sessions and persisted cache cleared policy_rev={}",
+                incoming_policy_rev
+            );
+            return;
+        }
         self.runtime.data_plane.gateway_sessions.set_gateway_grants(
-            &effective_grants,
+            &admitted_grants,
             virtual_ip,
             self.runtime.config.device_id.clone(),
         );
+        let sched_grants: Vec<crate::control::sync_scheduler::GrantScheduleEntry> = admitted_grants
+            .iter()
+            .map(|g| crate::control::sync_scheduler::GrantScheduleEntry {
+                gateway_id: g.gateway_id.clone(),
+                soft_refresh_after_unix_ms: g.soft_refresh_after_unix_ms,
+                hard_expire_unix_ms: if g.hard_expire_unix_ms > 0 {
+                    g.hard_expire_unix_ms
+                } else {
+                    g.ticket_expire_unix_ms
+                },
+            })
+            .collect();
+        self.runtime
+            .control_session
+            .update_scheduler_gateway_grants(sched_grants);
         let now_ms = crate::handle::now_time() as i64;
         self.runtime.state.trusted_time.advance(now_ms, false);
         self.runtime
@@ -136,7 +204,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             .persist_v2_gateway_grants(
                 &self.runtime.config.device_id,
                 virtual_ip,
-                &effective_grants,
+                &admitted_grants,
                 incoming_policy_rev,
                 now_ms,
             );
@@ -147,8 +215,8 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         log::info!(
             "gateway grants applied policy_rev={} count={} gateways={:?}",
             incoming_policy_rev,
-            effective_grants.len(),
-            effective_grants
+            admitted_grants.len(),
+            admitted_grants
                 .iter()
                 .map(|grant| grant.gateway_id.clone())
                 .collect::<Vec<_>>()

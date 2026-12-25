@@ -7,6 +7,32 @@ pub struct Info {
     pub control_traffic: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_shadow: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_sync_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_connection_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_control_sync_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_control_sync_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_checkins_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_connected_ms_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_expires_at_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_authorized_until_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_gateway_ticket_hard_expire_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_hard_deadline_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_hard_deadline_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_hard_deadline_impact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sync_stats: Option<serde_json::Value>,
     pub name: String,
     pub runtime_name: String,
     pub runtime_status: String,

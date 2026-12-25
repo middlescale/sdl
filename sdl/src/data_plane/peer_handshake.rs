@@ -23,7 +23,8 @@ use crate::proto::message::ManifestMember;
 
 pub const PEER_HANDSHAKE_NOISE_XX_CAPABILITY: &str = "peer_handshake_noise_xx_v1";
 pub const PEER_CAP_PUNCH_COORD_V1: u32 = 1 << 0;
-const LOCAL_PEER_CAPABILITIES: u32 = PEER_CAP_PUNCH_COORD_V1;
+pub const PEER_CAP_MANIFEST_SYNC_V1: u32 = 1 << 1;
+const LOCAL_PEER_CAPABILITIES: u32 = PEER_CAP_PUNCH_COORD_V1 | PEER_CAP_MANIFEST_SYNC_V1;
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
 const HANDSHAKE_WIRE_VERSION: u8 = 1;
 const HANDSHAKE_DOMAIN: &[u8] = b"sdl-peer-noise-xx-v1\0";
@@ -127,6 +128,8 @@ pub struct EstablishedPeerSession {
     pub session_key: [u8; 32],
     pub hard_deadline_unix_ms: i64,
     pub peer_capabilities: u32,
+    pub peer_manifest_revision: u64,
+    pub peer_manifest_issuance_seq: u64,
 }
 
 #[derive(Default, Debug)]
@@ -155,6 +158,8 @@ struct PendingHandshake {
     network_instance_id: [u8; 16],
     peer_vip: Ipv4Addr,
     peer_device_id: String,
+    peer_manifest_revision: u64,
+    peer_manifest_issuance_seq: u64,
     local_noise_static_pub: [u8; 32],
     h_after_m1: Option<Vec<u8>>,
     h_after_m2: Option<Vec<u8>>,
@@ -222,6 +227,14 @@ impl PeerHandshakeManager {
             .is_some_and(|&caps| (caps & PEER_CAP_PUNCH_COORD_V1) != 0)
     }
 
+    pub fn peer_supports_manifest_sync(&self, peer_vip: Ipv4Addr) -> bool {
+        self.inner
+            .lock()
+            .peer_capabilities
+            .get(&peer_vip)
+            .is_some_and(|&caps| (caps & PEER_CAP_MANIFEST_SYNC_V1) != 0)
+    }
+
     /// Initiates a standard `Noise_XX_25519_AESGCM_SHA256` handshake with `target_vip`.
     pub fn initiate(
         &self,
@@ -287,6 +300,8 @@ impl PeerHandshakeManager {
                 network_instance_id: ctx.network_instance_id,
                 peer_vip: target_vip,
                 peer_device_id: String::new(),
+                peer_manifest_revision: 0,
+                peer_manifest_issuance_seq: 0,
                 local_noise_static_pub: local_static_pub,
                 h_after_m1: Some(h_after_m1),
                 h_after_m2: None,
@@ -487,6 +502,8 @@ impl PeerHandshakeManager {
                 network_instance_id: ctx.network_instance_id,
                 peer_vip: src_vip,
                 peer_device_id: init.sender_device_id,
+                peer_manifest_revision: init.manifest_revision,
+                peer_manifest_issuance_seq: init.manifest_issuance_seq,
                 local_noise_static_pub: local_static_pub,
                 h_after_m1: Some(h_after_m1),
                 h_after_m2: Some(h_after_m2),
@@ -743,6 +760,8 @@ impl PeerHandshakeManager {
                     session_key,
                     hard_deadline_unix_ms,
                     peer_capabilities: resp.peer_capabilities,
+                    peer_manifest_revision: resp.manifest_revision,
+                    peer_manifest_issuance_seq: resp.manifest_issuance_seq,
                 });
                 let pkt = OutboundHandshakePacket::Confirm {
                     dst_vip: src_vip,
@@ -897,6 +916,8 @@ impl PeerHandshakeManager {
             payload: ack_wire,
         };
 
+        let peer_manifest_revision = owned.peer_manifest_revision;
+        let peer_manifest_issuance_seq = owned.peer_manifest_issuance_seq;
         // Keep TransportState + cached Ack briefly (until TTL) so retransmitted Confirm
         // gets an idempotent Ack reply!
         owned.noise = NoiseChannel::Transport(Box::new(transport));
@@ -914,6 +935,8 @@ impl PeerHandshakeManager {
                 session_key,
                 hard_deadline_unix_ms,
                 peer_capabilities,
+                peer_manifest_revision,
+                peer_manifest_issuance_seq,
             }),
             reassembled_manifest: None,
         })
@@ -1270,6 +1293,8 @@ fn decode_init_msg(bytes: &[u8]) -> Result<DecodedInit, &'static str> {
 
 struct DecodedRespInner {
     status: HandshakeRespStatus,
+    manifest_revision: u64,
+    manifest_issuance_seq: u64,
     sender_vip: Ipv4Addr,
     sender_device_id: String,
     seed_b: [u8; 32],
@@ -1304,8 +1329,8 @@ fn decode_resp_inner(bytes: &[u8]) -> Result<DecodedRespInner, &'static str> {
     let mut pos = 0usize;
     let status = HandshakeRespStatus::from_u8(read_u8(bytes, &mut pos)?)
         .ok_or("handshake_resp_bad_status")?;
-    let _rev = read_u64(bytes, &mut pos)?;
-    let _seq = read_u64(bytes, &mut pos)?;
+    let manifest_revision = read_u64(bytes, &mut pos)?;
+    let manifest_issuance_seq = read_u64(bytes, &mut pos)?;
     let sender_vip = Ipv4Addr::from(read_arr::<4>(bytes, &mut pos)?);
     let sender_device_id = read_str(bytes, &mut pos)?;
     let seed_b = read_arr::<32>(bytes, &mut pos)?;
@@ -1319,6 +1344,8 @@ fn decode_resp_inner(bytes: &[u8]) -> Result<DecodedRespInner, &'static str> {
     };
     Ok(DecodedRespInner {
         status,
+        manifest_revision,
+        manifest_issuance_seq,
         sender_vip,
         sender_device_id,
         seed_b,

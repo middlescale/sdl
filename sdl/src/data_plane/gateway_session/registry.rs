@@ -262,6 +262,27 @@ impl GatewaySessionRegistry {
             .collect()
     }
 
+    /// Returns endpoints whose current gateway grant matches an expired
+    /// `(gateway_id, hard_expire_unix_ms)` entry AND has NOT been concurrently
+    /// renewed to a later `hard_expire_unix_ms`.
+    pub(super) fn expired_endpoints_for_grants(
+        &self,
+        expired: &[(String, i64)],
+    ) -> Vec<SocketAddr> {
+        self.entries
+            .iter()
+            .filter_map(|(endpoint, session)| {
+                let (gw_id, current_hard_exp) = session.gateway_id_and_hard_expire();
+                let still_expired = expired.iter().any(|(exp_gw_id, exp_hard_ms)| {
+                    *exp_gw_id == gw_id
+                        && current_hard_exp > 0
+                        && current_hard_exp <= *exp_hard_ms
+                });
+                still_expired.then_some(*endpoint)
+            })
+            .collect()
+    }
+
     /// Lifecycle orchestration holds the registry lock across each grant batch.
     pub(super) fn install_session(&mut self, session: GatewaySession) {
         self.entries.insert(session.endpoint, session);

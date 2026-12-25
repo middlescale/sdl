@@ -40,11 +40,18 @@ impl PacketIngress {
         let gateway_ack = protocol == Protocol::Service
             && service_packet::Protocol::from(transport_protocol)
                 == service_packet::Protocol::GatewayConnectAck;
+        let gateway_manifest_hint = protocol == Protocol::Service
+            && service_packet::Protocol::from(transport_protocol)
+                == service_packet::Protocol::GatewayManifestHint;
         match self {
-            Self::DirectUdp => !gateway_source && !server_packet,
-            Self::Control => server_packet && !gateway_ack,
+            Self::DirectUdp => {
+                !gateway_source && !server_packet && !gateway_ack && !gateway_manifest_hint
+            }
+            Self::Control => server_packet && !gateway_ack && !gateway_manifest_hint,
             Self::Gateway => {
-                gateway_ack || matches!(protocol, Protocol::Control | Protocol::IpTurn)
+                gateway_ack
+                    || (gateway_manifest_hint && gateway_source)
+                    || matches!(protocol, Protocol::Control | Protocol::IpTurn)
             }
         }
     }
@@ -237,6 +244,20 @@ mod tests {
         assert!(!PacketIngress::Gateway.permits(Protocol::Service, registration, true, true));
         assert!(!PacketIngress::DirectUdp.permits(Protocol::Service, registration, false, true));
         assert!(PacketIngress::Control.permits(Protocol::Service, registration, false, true));
+    }
+
+    #[test]
+    fn gateway_manifest_hint_strictly_requires_gateway_ingress_and_gateway_source() {
+        let hint = service_packet::Protocol::GatewayManifestHint.into();
+        // Accepted ONLY when ingress == Gateway AND source == virtual_gateway.
+        assert!(PacketIngress::Gateway.permits(Protocol::Service, hint, true, true));
+        // Rejected from DirectUdp, Control, or non-virtual_gateway Peer VIP!
+        assert!(!PacketIngress::Gateway.permits(Protocol::Service, hint, false, true));
+        assert!(!PacketIngress::Gateway.permits(Protocol::Service, hint, false, false));
+        assert!(!PacketIngress::DirectUdp.permits(Protocol::Service, hint, true, true));
+        assert!(!PacketIngress::DirectUdp.permits(Protocol::Service, hint, false, false));
+        assert!(!PacketIngress::Control.permits(Protocol::Service, hint, true, true));
+        assert!(!PacketIngress::Control.permits(Protocol::Service, hint, false, true));
     }
 }
 

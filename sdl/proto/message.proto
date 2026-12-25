@@ -74,6 +74,11 @@ message RegistrationResponse {
     uint64 punch_policy_epoch = 20;
     uint64 punch_schedule_seq = 21;
     PunchCoordinatorMode default_punch_coordinator = 22;
+    bool ondemand_control_effective = 23;
+    uint64 sync_policy_epoch = 24;
+    uint32 sync_min_interval_secs = 25;
+    uint32 sync_max_interval_secs = 26;
+    uint32 idle_disconnect_grace_secs = 27;
 }
 enum GatewayChannelKind {
     GATEWAY_CHANNEL_UNKNOWN = 0;
@@ -180,6 +185,7 @@ message GatewayConnectHello {
     bool reauth = 10;
     string pop_alg = 11;
     bytes pop_signature = 12;
+    repeated string capabilities = 13;
 }
 message GatewayConnectPopProof {
     string issuer = 1;
@@ -194,6 +200,16 @@ message GatewayConnectPopProof {
     int64 client_time_unix_ms = 10;
     bytes udp_client_public_key = 11;
 }
+message GatewayManifestHint {
+    string issuer = 1;
+    bytes network_instance_id = 2;
+    uint64 revision = 3;
+    uint64 issuance_seq = 4;
+    uint64 policy_epoch = 5;
+}
+message GatewayMgmtManifestHintBatch {
+    repeated GatewayManifestHint hints = 1;
+}
 message GatewayConnectAck {
     bool ok = 1;
     string reason = 2;
@@ -203,6 +219,7 @@ message GatewayConnectAck {
     int64 lease_expire_unix_ms = 6;
     int64 grace_expire_unix_ms = 7;
     bool reauth_required = 8;
+    GatewayManifestHint manifest_hint = 9;
 }
 message DeviceAuthRequest {
     string user_id = 1;
@@ -391,6 +408,11 @@ message DeviceList {
     uint64 punch_policy_epoch = 6;
     uint64 punch_schedule_seq = 7;
     PunchCoordinatorMode default_punch_coordinator = 8;
+    bool ondemand_control_effective = 9;
+    uint64 sync_policy_epoch = 10;
+    uint32 sync_min_interval_secs = 11;
+    uint32 sync_max_interval_secs = 12;
+    uint32 idle_disconnect_grace_secs = 13;
 }
 
 message PunchInfo {
@@ -533,6 +555,8 @@ message PeerPunchOffer {
     repeated PunchEndpoint public_udp_endpoints = 9;
     repeated PunchEndpoint local_udp_endpoints = 10;
     uint64 candidate_revision = 11;
+    uint64 manifest_revision = 12;
+    uint64 manifest_issuance_seq = 13;
 }
 
 message PeerPunchAnswer {
@@ -548,9 +572,29 @@ message PeerPunchAnswer {
     repeated PunchEndpoint public_udp_endpoints = 10;
     repeated PunchEndpoint local_udp_endpoints = 11;
     uint64 candidate_revision = 12;
+    uint64 manifest_revision = 13;
+    uint64 manifest_issuance_seq = 14;
 }
 
 message PeerPunchCancel {
     uint64 session_id = 1;
     string reason = 2;
+}
+
+message PeerManifestSyncRequest {
+    uint64 transfer_id = 1;
+    string issuer = 2;
+    bytes network_instance_id = 3;
+    uint64 known_revision = 4;
+    uint64 known_issuance_seq = 5;
+}
+
+message PeerManifestSyncChunk {
+    uint64 transfer_id = 1;
+    string issuer = 2;
+    bytes network_instance_id = 3;
+    uint32 chunk_index = 4;
+    uint32 total_chunks = 5;
+    uint32 total_bytes = 6;
+    bytes data = 7;
 }

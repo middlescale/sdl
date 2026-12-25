@@ -13,6 +13,7 @@ const PEER_SESSION_CIPHER_GRACE_WINDOW: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
 struct SessionHardDeadline {
+    established_at_ms: i64,
     wall_unix_ms: i64,
     monotonic: Instant,
 }
@@ -21,6 +22,7 @@ impl SessionHardDeadline {
     fn from_wall_deadline(wall_unix_ms: i64, now_ms: i64, now_instant: Instant) -> Self {
         let remaining_ms = wall_unix_ms.saturating_sub(now_ms).max(0) as u64;
         Self {
+            established_at_ms: now_ms,
             wall_unix_ms,
             monotonic: now_instant + Duration::from_millis(remaining_ms),
         }
@@ -28,6 +30,17 @@ impl SessionHardDeadline {
 
     fn is_expired(&self, now_ms: i64, now_instant: Instant) -> bool {
         now_ms >= self.wall_unix_ms || now_instant >= self.monotonic
+    }
+
+    fn needs_proactive_rekey(&self, now_ms: i64, now_instant: Instant) -> bool {
+        if self.is_expired(now_ms, now_instant) {
+            return false;
+        }
+        let trigger_ms = crate::control::sync_scheduler::proactive_rekey_trigger_ms(
+            self.established_at_ms,
+            self.wall_unix_ms,
+        );
+        now_ms >= trigger_ms
     }
 }
 
@@ -207,6 +220,21 @@ impl PeerCryptoManager {
             );
         }
         *current = next;
+    }
+
+    /// Returns peers whose current session cipher has entered the proactive
+    /// rekey lead window (`min(5 min, 10% * lifetime)` before original
+    /// `hard_deadline_unix_ms`) without extending the old key's hard deadline.
+    pub fn peers_needing_proactive_rekey(
+        &self,
+        now_ms: i64,
+        now_instant: Instant,
+    ) -> Vec<PeerIdentity> {
+        self.current_hard_deadlines
+            .read()
+            .iter()
+            .filter_map(|(id, dl)| dl.needs_proactive_rekey(now_ms, now_instant).then_some(id.clone()))
+            .collect()
     }
 
     pub fn install_peer_session_cipher_with_deadline(
@@ -577,5 +605,81 @@ mod tests {
             .decrypt_ipv4_at(&peer_b, &mut pkt_b, t35_wall, t35_mono)
             .unwrap();
         assert_eq!(pkt_b.payload(), b"in-flight-from-b1");
+    }
+
+    #[test]
+    fn pure_renewal_does_not_extend_old_session_key_and_proactive_rekey_crosses_original_deadline()
+    {
+        let manager = PeerCryptoManager::new(4);
+        let peer_rekeyed = PeerIdentity::from_device_public_key(&[10u8; 32]);
+        let peer_unrekeyed = PeerIdentity::from_device_public_key(&[11u8; 32]);
+        let t0_wall: i64 = 1_760_000_000_000;
+        let t0_mono = Instant::now();
+        let orig_deadline = t0_wall + 100_000; // 100s lifetime -> 10% = 10s proactive lead (t + 90s)
+
+        let k_old = test_cipher(10);
+        let k_new = test_cipher(11);
+        let k_unrekeyed = test_cipher(12);
+
+        manager.install_peer_session_cipher_with_deadline_at(
+            peer_rekeyed.clone(),
+            k_old.clone(),
+            Some(orig_deadline),
+            t0_wall,
+            t0_mono,
+        );
+        manager.install_peer_session_cipher_with_deadline_at(
+            peer_unrekeyed.clone(),
+            k_unrekeyed.clone(),
+            Some(orig_deadline),
+            t0_wall,
+            t0_mono,
+        );
+
+        // At t + 85s (before proactive lead window): neither peer is due for rekey yet.
+        assert!(manager
+            .peers_needing_proactive_rekey(t0_wall + 85_000, t0_mono + Duration::from_secs(85))
+            .is_empty());
+
+        // At t + 91s (inside proactive lead window): both peers enter proactive rekey window.
+        let due =
+            manager.peers_needing_proactive_rekey(t0_wall + 91_000, t0_mono + Duration::from_secs(91));
+        assert!(due.contains(&peer_rekeyed));
+        assert!(due.contains(&peer_unrekeyed));
+
+        // Active peer completes Noise_XX rekey under renewed manifest (new deadline = t0 + 700s).
+        let renewed_deadline = t0_wall + 700_000;
+        manager.install_peer_session_cipher_with_deadline_at(
+            peer_rekeyed.clone(),
+            k_new.clone(),
+            Some(renewed_deadline),
+            t0_wall + 91_000,
+            t0_mono + Duration::from_secs(91),
+        );
+
+        // Cross original deadline (t + 105s):
+        // - Rekeyed peer smoothly continues encrypted business traffic on k_new!
+        // - Unrekeyed peer's old cipher STRICTLY FAILS past original hard deadline!
+        let t_past_wall = orig_deadline + 5_000;
+        let t_past_mono = t0_mono + Duration::from_secs(105);
+        assert!(manager
+            .current_cipher_at(&peer_rekeyed, t_past_wall, t_past_mono)
+            .is_ok());
+        let mut pkt_new = encrypted_packet(&k_new, b"sustained-traffic");
+        manager
+            .decrypt_ipv4_at(&peer_rekeyed, &mut pkt_new, t_past_wall, t_past_mono)
+            .expect("rekeyed peer must cross original hard deadline seamlessly");
+        assert_eq!(pkt_new.payload(), b"sustained-traffic");
+
+        // Old key of rekeyed peer also cannot decrypt past its original hard deadline even inside 30s grace!
+        let mut pkt_old = encrypted_packet(&k_old, b"expired-old-key");
+        assert!(manager
+            .decrypt_ipv4_at(&peer_rekeyed, &mut pkt_old, t_past_wall, t_past_mono)
+            .is_err());
+
+        // Unrekeyed peer is strictly blocked past original hard deadline.
+        assert!(manager
+            .current_cipher_at(&peer_unrekeyed, t_past_wall, t_past_mono)
+            .is_err());
     }
 }

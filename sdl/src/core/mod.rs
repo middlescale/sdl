@@ -19,6 +19,7 @@ mod bootstrap;
 mod exit_node_route;
 mod identity;
 mod peer;
+pub mod reachability;
 pub(crate) mod runtime;
 
 pub const PUB_STUN: [&str; 4] = [

@@ -50,6 +50,8 @@ pub enum Protocol {
     GatewayMgmtRevocationBatch,
     GatewayMgmtRevocationAck,
     GatewayMgmtManifestHint,
+    GatewayManifestHint,
+    GatewayMgmtManifestHintBatch,
     Unknown(u8),
 }
 
@@ -100,6 +102,8 @@ impl From<u8> for Protocol {
             44 => Self::GatewayMgmtRevocationBatch,
             45 => Self::GatewayMgmtRevocationAck,
             46 => Self::GatewayMgmtManifestHint,
+            47 => Self::GatewayManifestHint,
+            48 => Self::GatewayMgmtManifestHintBatch,
             val => Self::Unknown(val),
         }
     }
@@ -152,6 +156,8 @@ impl Into<u8> for Protocol {
             Self::GatewayMgmtRevocationBatch => 44,
             Self::GatewayMgmtRevocationAck => 45,
             Self::GatewayMgmtManifestHint => 46,
+            Self::GatewayManifestHint => 47,
+            Self::GatewayMgmtManifestHintBatch => 48,
             Self::Unknown(val) => val,
         }
     }

@@ -241,6 +241,51 @@ impl GatewaySessions {
         self.wake_maintenance();
     }
 
+    /// Precisely retires only the Gateway sessions whose tickets expired,
+    /// leaving all other valid backup Gateways active and routable. Under the
+    /// same `registry` lock used by `set_gateway_grants`, verifies each
+    /// session's current `hard_expire_unix_ms <= expired_hard_ms` so a
+    /// concurrent renewal is never clobbered by a stale expiry event.
+    pub fn retire_expired_gateway_grants(&self, expired: &[(String, i64)]) -> usize {
+        if expired.is_empty() {
+            return 0;
+        }
+        let mut registry = self.registry.lock();
+        let to_retire = registry.expired_endpoints_for_grants(expired);
+        if to_retire.is_empty() {
+            return 0;
+        }
+        let mut dormant = self.dormant_stream_sessions.lock();
+        let mut retired_endpoints = HashSet::with_capacity(to_retire.len());
+        for endpoint in to_retire {
+            self.udp_rebuild_backoff.lock().remove(&endpoint);
+            let Some(session) = registry.remove_session(endpoint) else {
+                continue;
+            };
+            retired_endpoints.insert(endpoint);
+            session.retire();
+            if session.is_udp() {
+                if !session.stop_udp_runtime() {
+                    log::warn!(
+                        "udp gateway session stop timed out while retiring expired grant; detaching endpoint={}",
+                        endpoint
+                    );
+                }
+            } else {
+                dormant.insert(endpoint, session);
+            }
+        }
+        drop(dormant);
+        registry.reset_selection_if_missing();
+        registry.refresh_selection();
+        drop(registry);
+        self.peer_ingress_gateways
+            .lock()
+            .retain(|_, ingress| !retired_endpoints.contains(&ingress.endpoint));
+        self.wake_maintenance();
+        retired_endpoints.len()
+    }
+
     pub fn clear_gateway_grant(&self) {
         let mut registry = self.registry.lock();
         let mut dormant = self.dormant_stream_sessions.lock();
@@ -585,5 +630,91 @@ mod tests {
         sessions.clear_gateway_grant();
 
         assert!(sessions.peer_ingress_gateways.lock().is_empty());
+    }
+
+    #[test]
+    fn retire_expired_gateway_grants_keeps_unexpired_peer_and_respects_concurrent_renewal() {
+        let sessions = GatewaySessions::default();
+        let now_ms = now_time() as i64;
+        let gw1_exp = now_ms + 30_000;
+        let gw2_exp = now_ms + 600_000;
+        let ep1: std::net::SocketAddr = "127.0.0.1:29961".parse().unwrap();
+        let ep2: std::net::SocketAddr = "127.0.0.1:29962".parse().unwrap();
+
+        let make_grant = |gw_id: &str, ep: std::net::SocketAddr, hard_exp: i64| GatewayAccessGrant {
+            gateway_id: gw_id.into(),
+            ticket: vec![1, 2, 3, 4],
+            session_id: if gw_id == "gw-1" { 101 } else { 202 },
+            policy_rev: 1,
+            soft_refresh_after_unix_ms: hard_exp - 10_000,
+            hard_expire_unix_ms: hard_exp,
+            ticket_expire_unix_ms: hard_exp,
+            lease_secs: 30,
+            grace_secs: 60,
+            gateway_channel: Some(GatewayChannel {
+                kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_QUIC),
+                addr: format!("quic://{ep}"),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+
+        sessions.set_gateway_grants(
+            &[
+                make_grant("gw-1", ep1, gw1_exp),
+                make_grant("gw-2", ep2, gw2_exp),
+            ],
+            Ipv4Addr::new(10, 26, 0, 3),
+            "device-1".into(),
+        );
+        assert!(sessions.contains_endpoint(ep1));
+        assert!(sessions.contains_endpoint(ep2));
+        sessions.peer_ingress_gateways.lock().insert(
+            PeerIdentity::from_device_public_key(b"peer-a"),
+            PeerIngressGateway {
+                endpoint: ep1,
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        sessions.peer_ingress_gateways.lock().insert(
+            PeerIdentity::from_device_public_key(b"peer-b"),
+            PeerIngressGateway {
+                endpoint: ep2,
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+
+        // Concurrent renewal check: renew gw-1 to a later deadline, then fire a stale
+        // expiry event for gw1_exp -> MUST NOT retire gw-1 or gw-2!
+        let gw1_renewed_exp = now_ms + 300_000;
+        sessions.set_gateway_grants(
+            &[
+                make_grant("gw-1", ep1, gw1_renewed_exp),
+                make_grant("gw-2", ep2, gw2_exp),
+            ],
+            Ipv4Addr::new(10, 26, 0, 3),
+            "device-1".into(),
+        );
+        assert_eq!(
+            sessions.retire_expired_gateway_grants(&[("gw-1".into(), gw1_exp)]),
+            0,
+            "stale expiry event must not retire a concurrently renewed gateway grant"
+        );
+        assert!(sessions.contains_endpoint(ep1));
+        assert!(sessions.contains_endpoint(ep2));
+
+        // Now retire gw-1 at its current expiry (gw1_renewed_exp): ONLY gw-1 is retired,
+        // gw-2 stays installed and becomes the selected gateway, and peer-b's ingress stays intact!
+        assert_eq!(
+            sessions.retire_expired_gateway_grants(&[("gw-1".into(), gw1_renewed_exp)]),
+            1
+        );
+        assert!(!sessions.contains_endpoint(ep1));
+        assert!(sessions.contains_endpoint(ep2));
+        assert_eq!(sessions.registry.lock().active_endpoint(), Some(ep2));
+        let ingress = sessions.peer_ingress_gateways.lock();
+        assert!(!ingress.contains_key(&PeerIdentity::from_device_public_key(b"peer-a")));
+        assert!(ingress.contains_key(&PeerIdentity::from_device_public_key(b"peer-b")));
     }
 }

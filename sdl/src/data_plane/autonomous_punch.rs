@@ -123,6 +123,7 @@ enum PeerPunchState {
         retransmit_count: u32,
         offer_payload: Vec<u8>,
         rendezvous_fallback_triggered: bool,
+        force_reannounce: bool,
     },
     Punching {
         session_id: u64,
@@ -244,6 +245,19 @@ impl AutonomousPunchManager {
     /// Returns `(outbound_cancels, cancelled_worker_peers)` for any peers that
     /// transition out of `PEER` mode so callers both notify the peer and abort any
     /// queued/in-flight autonomous punch worker task.
+    /// Client-side double guard for Phase 4 Dormant mode: returns true ONLY if
+    /// default coordinator is PEER and NO peer in the authoritative schedule is
+    /// assigned to CONTROL.
+    pub fn all_peers_autonomous(&self) -> bool {
+        let guard = self.inner.lock();
+        guard.schedule.default_mode == PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
+            && !guard
+                .schedule
+                .per_peer_mode
+                .values()
+                .any(|&mode| mode != PunchCoordinatorMode::PUNCH_COORDINATOR_PEER)
+    }
+
     pub fn apply_control_schedule(
         &self,
         is_registration: bool,
@@ -384,8 +398,10 @@ impl AutonomousPunchManager {
         cancel_peer_in_flight_locked(&mut guard.peers, peer_vip, "control_superseded")
     }
 
-    /// Clears backoff cooldowns when local `candidate_revision` advances, while
-    /// preserving any active peer rollback hint pause.
+    /// Clears backoff cooldowns and abandons stale in-flight Offering/Punching
+    /// sessions when local `candidate_revision` advances so the node immediately
+    /// re-announces its newest candidate set, while preserving any active peer
+    /// rollback hint pause.
     pub fn on_local_candidate_revision_changed(&self, new_revision: u64, now: Instant) -> bool {
         let mut guard = self.inner.lock();
         if new_revision == 0 || new_revision <= guard.last_local_candidate_revision {
@@ -393,14 +409,24 @@ impl AutonomousPunchManager {
         }
         guard.last_local_candidate_revision = new_revision;
         let paused: HashMap<Ipv4Addr, Instant> = guard.peer_hint_pause_until.clone();
-        for (vip, slot) in guard.peers.iter_mut() {
-            if paused.get(vip).is_some_and(|&until| now < until) {
+        let mut bumped_peers = Vec::new();
+        for (&vip, slot) in guard.peers.iter_mut() {
+            if paused.get(&vip).is_some_and(|&until| now < until) {
                 continue;
             }
             slot.consecutive_failures = 0;
-            if matches!(slot.state, PeerPunchState::Cooldown { .. }) {
+            if matches!(
+                slot.state,
+                PeerPunchState::Offering { .. }
+                    | PeerPunchState::Cooldown { .. }
+                    | PeerPunchState::Punching { .. }
+            ) {
                 slot.state = PeerPunchState::Idle;
+                bumped_peers.push(vip);
             }
+        }
+        for vip in bumped_peers {
+            self.bump_ownership_token(&mut guard, vip);
         }
         true
     }
@@ -420,6 +446,36 @@ impl AutonomousPunchManager {
         candidate_revision: u64,
         now_ms: i64,
         now: Instant,
+    ) -> Option<OutboundAutonomousPunch> {
+        self.maybe_initiate_offer_with_options(
+            peer_vip,
+            control_online,
+            peer_has_business_session,
+            peer_supports_punch_coord,
+            local_channel_type,
+            peer_channel_mode,
+            local_nat,
+            candidate_revision,
+            now_ms,
+            now,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn maybe_initiate_offer_with_options(
+        &self,
+        peer_vip: Ipv4Addr,
+        control_online: bool,
+        peer_has_business_session: bool,
+        peer_supports_punch_coord: bool,
+        local_channel_type: UseChannelType,
+        peer_channel_mode: Option<ChannelMode>,
+        local_nat: &NatInfo,
+        candidate_revision: u64,
+        now_ms: i64,
+        now: Instant,
+        force_reannounce: bool,
     ) -> Option<OutboundAutonomousPunch> {
         if local_channel_type.is_only_relay()
             || peer_channel_mode == Some(ChannelMode::CHANNEL_MODE_RELAY)
@@ -471,6 +527,7 @@ impl AutonomousPunchManager {
             retransmit_count: 0,
             offer_payload: payload.clone(),
             rendezvous_fallback_triggered: false,
+            force_reannounce,
         };
         Some(OutboundAutonomousPunch::Offer {
             dst_vip: peer_vip,
@@ -825,8 +882,9 @@ impl AutonomousPunchManager {
                     retransmit_count,
                     offer_payload,
                     rendezvous_fallback_triggered,
+                    force_reannounce,
                 } => {
-                    if has_direct_route(peer_vip) {
+                    if !*force_reannounce && has_direct_route(peer_vip) {
                         slot.state = PeerPunchState::Idle;
                         slot.consecutive_failures = 0;
                         continue;
@@ -1820,5 +1878,190 @@ mod tests {
         );
         assert!(!mgr.has_in_flight_session(peer_b));
         assert!(mgr.is_peer_hint_paused(peer_b, now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn candidate_reannounce_offer_survives_local_direct_route_and_retransmits_via_gateway() {
+        let mgr = AutonomousPunchManager::new();
+        let now = Instant::now();
+        let peer_b = Ipv4Addr::new(10, 26, 0, 3);
+        let nat = sample_nat(29873, 29873);
+
+        mgr.apply_control_schedule(
+            true,
+            2,
+            1,
+            PunchCoordinatorMode::PUNCH_COORDINATOR_PEER,
+            &[],
+        );
+
+        // Initiate force_reannounce offer after local IP/candidate change even though
+        // local outbound direct route to peer_b still looks valid.
+        let offer = mgr
+            .maybe_initiate_offer_with_options(
+                peer_b,
+                false,
+                true,
+                true,
+                UseChannelType::Auto,
+                None,
+                &nat,
+                2,
+                1_760_000_000_000,
+                now,
+                true,
+            )
+            .expect("reannounce offer must be emitted");
+        assert!(matches!(
+            offer,
+            OutboundAutonomousPunch::Offer {
+                bypass_ingress_hint: false,
+                ..
+            }
+        ));
+
+        // On poll_tick with has_direct_route(peer_b) == true: MUST NOT abort early;
+        // at retransmit interval it MUST retransmit with bypass_ingress_hint=true (via Gateway)!
+        let tick1 = mgr.poll_tick(now + Duration::from_millis(250), |_| true);
+        assert!(tick1.outbound.is_empty());
+        assert!(mgr.has_in_flight_session(peer_b));
+
+        let tick2 = mgr.poll_tick(now + OFFER_RETRANSMIT_INTERVAL + Duration::from_millis(10), |_| {
+            true
+        });
+        assert!(
+            tick2.outbound.iter().any(|p| matches!(
+                p,
+                OutboundAutonomousPunch::Offer {
+                    dst_vip,
+                    bypass_ingress_hint: true,
+                    ..
+                } if *dst_vip == peer_b
+            )),
+            "reannounce offer must retransmit via Gateway while local outbound direct route still exists"
+        );
+    }
+
+    #[test]
+    fn candidate_revision_change_aborts_in_flight_offering_and_reoffers_with_new_candidates() {
+        let mgr = AutonomousPunchManager::new();
+        let now = Instant::now();
+        let peer_b = Ipv4Addr::new(10, 26, 0, 3);
+        let nat_old = NatInfo::new(
+            vec![Ipv4Addr::new(198, 16, 240, 10)],
+            vec![29873],
+            vec![SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(198, 16, 240, 10),
+                29873,
+            ))],
+            0,
+            Some(Ipv4Addr::new(192, 168, 1, 10)),
+            None,
+            vec![29873],
+            NatType::Cone,
+            PunchModel::All,
+        );
+        let nat_new = NatInfo::new(
+            vec![Ipv4Addr::new(198, 16, 240, 250)],
+            vec![41234],
+            vec![SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(198, 16, 240, 250),
+                41234,
+            ))],
+            0,
+            Some(Ipv4Addr::new(192, 168, 1, 250)),
+            None,
+            vec![41234],
+            NatType::Cone,
+            PunchModel::All,
+        );
+
+        mgr.apply_control_schedule(
+            true,
+            2,
+            1,
+            PunchCoordinatorMode::PUNCH_COORDINATOR_PEER,
+            &[],
+        );
+
+        // Start an Offering session with old candidate_revision=1 (port 29873).
+        let OutboundAutonomousPunch::Offer {
+            payload: old_payload,
+            ..
+        } = mgr
+            .maybe_initiate_offer(
+                peer_b,
+                false,
+                true,
+                true,
+                UseChannelType::Auto,
+                None,
+                &nat_old,
+                1,
+                1_760_000_000_000,
+                now,
+            )
+            .expect("initial offer must be emitted")
+        else {
+            panic!("expected Offer");
+        };
+        let old_offer = PeerPunchOffer::parse_from_bytes(&old_payload).unwrap();
+        assert_eq!(old_offer.candidate_revision, 1);
+
+        // Before Answer arrives (and right before retransmit fires), local candidate
+        // revision advances to 2 -> in-flight Offering MUST be abandoned immediately!
+        let t_change = now + Duration::from_millis(300);
+        assert!(mgr.on_local_candidate_revision_changed(2, t_change));
+        assert!(!mgr.has_in_flight_session(peer_b));
+
+        // Even past the old retransmit interval, the abandoned rev=1 Offer MUST NOT retransmit!
+        let stale_tick = mgr.poll_tick(now + OFFER_RETRANSMIT_INTERVAL + Duration::from_millis(50), |_| {
+            false
+        });
+        assert!(stale_tick.outbound.is_empty());
+
+        // Immediately re-offering with rev=2 MUST succeed with a fresh session_id & new port 41234.
+        let OutboundAutonomousPunch::Offer {
+            payload: new_payload,
+            ..
+        } = mgr
+            .maybe_initiate_offer_with_options(
+                peer_b,
+                false,
+                true,
+                true,
+                UseChannelType::Auto,
+                None,
+                &nat_new,
+                2,
+                1_760_000_000_300,
+                t_change,
+                true,
+            )
+            .expect("new rev=2 offer must not be blocked by abandoned rev=1 Offering")
+        else {
+            panic!("expected new Offer");
+        };
+        let new_offer = PeerPunchOffer::parse_from_bytes(&new_payload).unwrap();
+        assert_ne!(new_offer.session_id, old_offer.session_id);
+        assert_eq!(new_offer.candidate_revision, 2);
+        assert!(new_offer
+            .public_udp_endpoints
+            .iter()
+            .any(|ep| ep.port == 41234));
+
+        // A late Answer for the abandoned rev=1 session MUST NOT disrupt the new rev=2 Offering.
+        let mut late_ans = PeerPunchAnswer::new();
+        late_ans.session_id = old_offer.session_id;
+        late_ans.attempt = 1;
+        late_ans.accepted = true;
+        let act = mgr.handle_answer(
+            peer_b,
+            &late_ans.write_to_bytes().unwrap(),
+            UseChannelType::Auto,
+            t_change + Duration::from_millis(20),
+        );
+        assert!(act.submit_punch.is_empty());
+        assert!(mgr.has_in_flight_session(peer_b));
     }
 }

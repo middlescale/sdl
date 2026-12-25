@@ -420,10 +420,14 @@ pub(crate) struct SdlNodeState {
     pub(crate) auth_pending_block_applied: Arc<AtomicBool>,
     pub(crate) pending_rename_requests: Arc<PendingRequestTable<PendingRenameRequest>>,
     pub(crate) current_device: Arc<AtomicCell<CurrentDeviceInfo>>,
+    pub(crate) manifest_apply_lock: Arc<Mutex<()>>,
+    pub(crate) gateway_grant_lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) manifest_authority: Arc<RwLock<crate::control::manifest_authority::ManifestAuthorityState>>,
     pub(crate) trusted_time: Arc<crate::control::trusted_time::TrustedTimeState>,
     pub(crate) peer_handshake: Arc<crate::data_plane::peer_handshake::PeerHandshakeManager>,
     pub(crate) autonomous_punch: Arc<crate::data_plane::autonomous_punch::AutonomousPunchManager>,
+    pub(crate) manifest_sync: Arc<Mutex<crate::control::manifest_sync::ManifestSyncCoordinator>>,
+    pub(crate) reachability: Arc<RwLock<crate::core::reachability::PeerReachabilityTracker>>,
     pub(crate) data_plane_stats: DataPlaneStats,
     pub(crate) debug_watch: DebugWatch,
     pub(crate) tun: TunSubsystem,
@@ -587,7 +591,7 @@ impl SdlRuntime {
         if current.virtual_ip == Ipv4Addr::UNSPECIFIED {
             return;
         }
-        let (dst_vip, sub_proto, payload, bypass_ingress_hint) = match pkt {
+        let (dst_vip, sub_proto, mut payload, bypass_ingress_hint) = match pkt {
             OutboundAutonomousPunch::Offer {
                 dst_vip,
                 payload,
@@ -611,6 +615,34 @@ impl SdlRuntime {
                 false,
             ),
         };
+        if let Some((rev, seq)) = self.routes().local_manifest_version() {
+            use protobuf::Message;
+            match sub_proto {
+                control_packet::Protocol::PeerPunchOffer => {
+                    if let Ok(mut msg) =
+                        crate::proto::message::PeerPunchOffer::parse_from_bytes(&payload)
+                    {
+                        msg.manifest_revision = rev;
+                        msg.manifest_issuance_seq = seq;
+                        if let Ok(bytes) = msg.write_to_bytes() {
+                            payload = bytes;
+                        }
+                    }
+                }
+                control_packet::Protocol::PeerPunchAnswer => {
+                    if let Ok(mut msg) =
+                        crate::proto::message::PeerPunchAnswer::parse_from_bytes(&payload)
+                    {
+                        msg.manifest_revision = rev;
+                        msg.manifest_issuance_seq = seq;
+                        if let Ok(bytes) = msg.write_to_bytes() {
+                            payload = bytes;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let Some(peer_identity) = self.state.peers.identity_for_vip(&dst_vip) else {
             return;
         };
@@ -656,6 +688,148 @@ impl SdlRuntime {
                 err
             );
         }
+    }
+
+    pub(crate) fn send_encrypted_peer_control_packet(
+        &self,
+        dst_vip: Ipv4Addr,
+        sub_proto: crate::protocol::control_packet::Protocol,
+        payload: &[u8],
+    ) {
+        use crate::protocol::body::ENCRYPTION_RESERVED;
+        use crate::protocol::{NetPacket, Protocol, HEAD_LEN, MAX_TTL};
+        let current = self.state.current_device.load();
+        if current.virtual_ip == Ipv4Addr::UNSPECIFIED {
+            return;
+        }
+        let Some(peer_identity) = self.state.peers.identity_for_vip(&dst_vip) else {
+            return;
+        };
+        let Ok(cipher) = self.state.peers.crypto.current_cipher(&peer_identity) else {
+            return;
+        };
+        let Ok(mut net_packet) =
+            NetPacket::new_encrypt(vec![0u8; HEAD_LEN + payload.len() + ENCRYPTION_RESERVED])
+        else {
+            return;
+        };
+        net_packet.set_default_version();
+        net_packet.set_protocol(Protocol::Control);
+        net_packet.set_transport_protocol(sub_proto.into());
+        net_packet.set_initial_ttl(MAX_TTL);
+        net_packet.set_source(current.virtual_ip);
+        net_packet.set_destination(dst_vip);
+        if net_packet.set_payload(payload).is_err() {
+            return;
+        }
+        if cipher.encrypt_ipv4(&mut net_packet).is_err() {
+            return;
+        }
+        // Prefer existing P2P direct route if present, otherwise send via Rendezvous/Relay Gateway.
+        if let Some(route) = self.routes().best_route(&dst_vip) {
+            if route.is_p2p() {
+                if self
+                    .data_plane
+                    .udp_channel
+                    .send_to_endpoint(net_packet.buffer(), route.endpoint)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        }
+        let _ = self.send_rendezvous_to_peer(&net_packet, &dst_vip, false);
+    }
+
+    pub(crate) fn execute_manifest_sync_actions(
+        &self,
+        actions: Vec<crate::control::manifest_sync::ManifestSyncAction>,
+    ) {
+        use crate::control::manifest_sync::ManifestSyncAction;
+        use protobuf::Message;
+        for action in actions {
+            match action {
+                ManifestSyncAction::SendPeerSyncRequest {
+                    peer_vip,
+                    transfer_id,
+                    issuer,
+                    network_instance_id,
+                    known_revision,
+                    known_issuance_seq,
+                } => {
+                    let mut req = crate::proto::message::PeerManifestSyncRequest::new();
+                    req.transfer_id = transfer_id;
+                    req.issuer = issuer;
+                    req.network_instance_id = network_instance_id.to_vec();
+                    req.known_revision = known_revision;
+                    req.known_issuance_seq = known_issuance_seq;
+                    if let Ok(bytes) = req.write_to_bytes() {
+                        self.send_encrypted_peer_control_packet(
+                            peer_vip,
+                            crate::protocol::control_packet::Protocol::PeerManifestSyncRequest,
+                            &bytes,
+                        );
+                    }
+                }
+                ManifestSyncAction::TriggerControlSync {
+                    urgent,
+                    policy_wakeup,
+                    target_revision,
+                    target_issuance_seq,
+                    target_policy_epoch,
+                } => {
+                    log::info!(
+                        "manifest sync coordinator triggering Control sync urgent={} policy_wakeup={} target=({},{}) policy_epoch={}",
+                        urgent,
+                        policy_wakeup,
+                        target_revision,
+                        target_issuance_seq,
+                        target_policy_epoch
+                    );
+                    let need_pull = target_revision > 0 || target_issuance_seq > 0;
+                    self.control_session.trigger_ondemand_sync(need_pull);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_gateway_manifest_hint(
+        &self,
+        source: crate::control::manifest_sync::HintSource,
+        hint: &crate::proto::message::GatewayManifestHint,
+    ) {
+        let now = std::time::Instant::now();
+        let actions = self.state.manifest_sync.lock().observe_hint(
+            source,
+            &hint.issuer,
+            &hint.network_instance_id,
+            hint.revision,
+            hint.issuance_seq,
+            hint.policy_epoch,
+            now,
+        );
+        self.execute_manifest_sync_actions(actions);
+    }
+
+    pub(crate) fn handle_peer_manifest_summary(
+        &self,
+        peer_vip: Ipv4Addr,
+        revision: u64,
+        issuance_seq: u64,
+        supports_sync: bool,
+    ) {
+        if revision == 0 && issuance_seq == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let actions = self.state.manifest_sync.lock().record_peer_summary(
+            peer_vip,
+            revision,
+            issuance_seq,
+            supports_sync,
+            now,
+        );
+        self.execute_manifest_sync_actions(actions);
     }
 
     pub(crate) fn execute_autonomous_punch_actions(
@@ -730,6 +904,21 @@ impl SdlRuntime {
     /// currently scheduled in `PEER` mode. Returns `true` if autonomous punch owns
     /// this recovery (so Control `PunchTriggerManualRequest` must NOT be sent).
     pub(crate) fn try_handle_autonomous_direct_recovery(&self, peer_vip: Ipv4Addr) -> bool {
+        self.try_handle_autonomous_direct_recovery_inner(peer_vip, false)
+    }
+
+    /// Re-announces our updated local candidate set (`candidate_revision` bump)
+    /// to an active peer even if our outbound direct route still looks valid,
+    /// because the peer's reverse direct route may still point at our old IP.
+    pub(crate) fn try_handle_autonomous_candidate_reannounce(&self, peer_vip: Ipv4Addr) -> bool {
+        self.try_handle_autonomous_direct_recovery_inner(peer_vip, true)
+    }
+
+    fn try_handle_autonomous_direct_recovery_inner(
+        &self,
+        peer_vip: Ipv4Addr,
+        force_reannounce: bool,
+    ) -> bool {
         if self.state.trusted_time.is_clock_untrusted() {
             return false;
         }
@@ -776,18 +965,23 @@ impl SdlRuntime {
         let candidate_revision = self.nat_test.candidate_revision();
         let local_channel_type = self.data_plane.route_manager.use_channel_type();
         let peer_channel_mode = self.state.peers.preferred_channel_mode(&peer_vip);
-        if let Some(offer_pkt) = self.state.autonomous_punch.maybe_initiate_offer(
-            peer_vip,
-            control_online,
-            has_session,
-            peer_supports,
-            local_channel_type,
-            peer_channel_mode,
-            &local_nat,
-            candidate_revision,
-            crate::handle::now_time() as i64,
-            std::time::Instant::now(),
-        ) {
+        if let Some(offer_pkt) = self
+            .state
+            .autonomous_punch
+            .maybe_initiate_offer_with_options(
+                peer_vip,
+                control_online,
+                has_session,
+                peer_supports,
+                local_channel_type,
+                peer_channel_mode,
+                &local_nat,
+                candidate_revision,
+                crate::handle::now_time() as i64,
+                std::time::Instant::now(),
+                force_reannounce,
+            )
+        {
             self.send_autonomous_punch_packet(offer_pkt, None);
         }
         true
@@ -804,10 +998,12 @@ impl SdlRuntime {
         bypass_ingress_hint: bool,
     ) -> io::Result<RouteKind> {
         let peer_identity = self.state.peers.identity_for_vip(vip);
-        let (direct_route, _) = self.data_plane.route_manager.payload_route_read(vip);
-        if let Some(route) = direct_route {
-            if self.data_plane.send_p2p(packet, route.endpoint).is_ok() {
-                return Ok(RouteKind::P2p);
+        if !bypass_ingress_hint {
+            let (direct_route, _) = self.data_plane.route_manager.payload_route_read(vip);
+            if let Some(route) = direct_route {
+                if self.data_plane.send_p2p(packet, route.endpoint).is_ok() {
+                    return Ok(RouteKind::P2p);
+                }
             }
         }
         self.data_plane.gateway_sessions.send_rendezvous_for_peer(
@@ -943,10 +1139,19 @@ impl SdlRuntime {
         }
         self.state.peers.reset_for_auth_pending();
         self.routes().clear_all_paths();
-        self.data_plane.gateway_sessions.clear_gateway_grant();
-        self.state
-            .gateway_grant_policy_rev
-            .store(0, Ordering::Relaxed);
+        {
+            let _grant_guard = self.state.gateway_grant_lifecycle_lock.lock();
+            self.data_plane.gateway_sessions.clear_gateway_grant();
+            self.control_session
+                .update_scheduler_gateway_grants(Vec::new());
+            self.state
+                .manifest_authority
+                .read()
+                .clear_persisted_v2_gateway_grants();
+            self.state
+                .gateway_grant_policy_rev
+                .store(0, Ordering::Relaxed);
+        }
         self.state.dns.reset_for_auth_pending();
         self.state.pending_rename_requests.clear();
         self.state.exit_node.reset_for_auth_pending();
