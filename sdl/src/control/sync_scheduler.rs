@@ -26,6 +26,7 @@ pub trait SyncClock: Send + Sync {
     fn now_mono_ms(&self) -> u64;
 }
 
+#[allow(dead_code)]
 pub struct SystemSyncClock {
     boot: Instant,
 }
@@ -36,6 +37,7 @@ impl Default for SystemSyncClock {
     }
 }
 
+#[allow(dead_code)]
 impl SystemSyncClock {
     pub fn new() -> Self {
         Self {
@@ -50,6 +52,35 @@ impl SyncClock for SystemSyncClock {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
+    }
+
+    fn now_mono_ms(&self) -> u64 {
+        self.boot.elapsed().as_millis() as u64
+    }
+}
+
+/// Production `SyncClock` backed by SDL's authenticated logical clock
+/// (`TrustedTimeState`) for Unix deadlines and platform sleep-inclusive
+/// `ContinuousInstant` for monotonic timers.
+pub(crate) struct TrustedSyncClock {
+    trusted_time: std::sync::Arc<crate::control::trusted_time::TrustedTimeState>,
+    boot: crate::control::trusted_time::ContinuousInstant,
+}
+
+impl TrustedSyncClock {
+    pub(crate) fn new(
+        trusted_time: std::sync::Arc<crate::control::trusted_time::TrustedTimeState>,
+    ) -> Self {
+        Self {
+            trusted_time,
+            boot: crate::control::trusted_time::ContinuousInstant::now(),
+        }
+    }
+}
+
+impl SyncClock for TrustedSyncClock {
+    fn now_unix_ms(&self) -> i64 {
+        self.trusted_time.now_unix_ms()
     }
 
     fn now_mono_ms(&self) -> u64 {

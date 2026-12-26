@@ -88,6 +88,11 @@ pub fn console_info(status: Info) {
     } else {
         println!("Control session: {}", style(status.connect_status).red());
     }
+    print_clock_status(
+        status.clock_status.as_deref(),
+        status.clock_offset_ms,
+        status.clock_source.as_deref(),
+    );
     if status
         .data_plane_status
         .eq_ignore_ascii_case("gateway-available")
@@ -565,4 +570,85 @@ pub fn console_traffic(mut summary: TrafficSummary) {
         ("".to_string(), Style::new().yellow()),
     ]);
     table::println_table(transport_list)
+}
+
+pub(crate) fn format_clock_status_lines(
+    clock_status: Option<&str>,
+    clock_offset_ms: Option<i64>,
+    clock_source: Option<&str>,
+) -> Vec<String> {
+    let Some(clock_status) = clock_status else {
+        return Vec::new();
+    };
+    if clock_status.eq_ignore_ascii_case("normal") {
+        return Vec::new();
+    }
+    let offset_secs = clock_offset_ms.unwrap_or(0) / 1_000;
+    let source = clock_source.unwrap_or("system");
+    vec![
+        format!("Clock status: {clock_status}"),
+        format!("Clock offset: {:+}s", offset_secs),
+        format!("Clock source: {source}"),
+    ]
+}
+
+fn print_clock_status(
+    clock_status: Option<&str>,
+    clock_offset_ms: Option<i64>,
+    clock_source: Option<&str>,
+) {
+    let lines = format_clock_status_lines(clock_status, clock_offset_ms, clock_source);
+    if lines.is_empty() {
+        return;
+    }
+    let is_untrusted = clock_status.is_some_and(|s| s.eq_ignore_ascii_case("untrusted"));
+    for line in lines {
+        if let Some((label, value)) = line.split_once(": ") {
+            if is_untrusted {
+                println!("{label}: {}", style(value).red());
+            } else {
+                println!("{label}: {}", style(value).yellow());
+            }
+        } else {
+            println!("{line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_status_output_hidden_when_normal_and_shown_when_adjusted_or_untrusted() {
+        assert!(format_clock_status_lines(Some("normal"), Some(12_000), Some("control")).is_empty());
+        assert!(format_clock_status_lines(None, None, None).is_empty());
+
+        assert_eq!(
+            format_clock_status_lines(Some("adjusted"), Some(183_000), Some("control")),
+            vec![
+                "Clock status: adjusted",
+                "Clock offset: +183s",
+                "Clock source: control",
+            ]
+        );
+
+        assert_eq!(
+            format_clock_status_lines(Some("adjusted"), Some(-600_000), Some("control")),
+            vec![
+                "Clock status: adjusted",
+                "Clock offset: -600s",
+                "Clock source: control",
+            ]
+        );
+
+        assert_eq!(
+            format_clock_status_lines(Some("untrusted"), Some(0), Some("system")),
+            vec![
+                "Clock status: untrusted",
+                "Clock offset: +0s",
+                "Clock source: system",
+            ]
+        );
+    }
 }

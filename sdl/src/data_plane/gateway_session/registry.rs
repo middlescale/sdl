@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
-use crate::handle::now_time;
+use crate::control::trusted_time::ContinuousInstant;
 use crate::transport::quic_channel::PacketCallback;
 use crate::transport::TransportEndpoint;
 use crate::util::StopManager;
@@ -23,7 +24,7 @@ pub(super) struct GatewaySessionRegistry {
     /// Current choice maintained by runtime refreshes or explicit pin changes.
     /// This is selection state, not proof that the transport is healthy.
     selected_endpoint: Option<SocketAddr>,
-    last_switch_unix_ms: i64,
+    last_switch_at: Option<ContinuousInstant>,
 }
 
 /// A selected endpoint and cloned handles from one locked session-table view.
@@ -75,9 +76,9 @@ impl GatewaySessionRegistry {
             self.selected_endpoint = Some(endpoint);
             return Some(endpoint);
         }
-        let now_ms = now_time() as i64;
+        let now = ContinuousInstant::now();
         let summaries = self.sample_summaries();
-        self.refresh_automatic_selection(summaries.iter(), now_ms)
+        self.refresh_automatic_selection(summaries.iter(), now)
     }
 
     pub(super) fn refresh_relay_snapshot(&mut self) -> GatewayRelaySnapshot {
@@ -89,11 +90,11 @@ impl GatewaySessionRegistry {
             self.selected_endpoint = Some(session.endpoint);
             return GatewayRelaySnapshot::Pinned(session);
         }
-        let now_ms = now_time() as i64;
+        let now = ContinuousInstant::now();
         let candidates = self.sample_candidates();
         let active_endpoint = self.refresh_automatic_selection(
             candidates.iter().map(|candidate| &candidate.summary),
-            now_ms,
+            now,
         );
         GatewayRelaySnapshot::Automatic {
             active_endpoint,
@@ -108,7 +109,7 @@ impl GatewaySessionRegistry {
     fn refresh_automatic_selection<'a>(
         &mut self,
         summaries: impl Iterator<Item = &'a GatewaySessionSummary> + Clone,
-        now_ms: i64,
+        now: ContinuousInstant,
     ) -> Option<SocketAddr> {
         debug_assert!(self.manual_endpoint.is_none());
         let mut summaries = summaries.filter(|summary| summary.endpoint.is_some());
@@ -122,6 +123,10 @@ impl GatewaySessionRegistry {
                 .filter(|endpoint| Some(*endpoint) == self.selected_endpoint)
                 .map(|endpoint| (endpoint, summary))
         });
+        let cooldown_elapsed = self.last_switch_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev)
+                >= Duration::from_millis(GATEWAY_SWITCH_COOLDOWN_MS as u64)
+        });
         let chosen = match current {
             Some((current_endpoint, current_summary)) => {
                 if current_endpoint == best_endpoint {
@@ -129,7 +134,7 @@ impl GatewaySessionRegistry {
                 } else if !current_summary.authenticated
                     || (best_summary.authenticated
                         && gateway_summary_is_clearly_better(best_summary, current_summary)
-                        && now_ms - self.last_switch_unix_ms >= GATEWAY_SWITCH_COOLDOWN_MS)
+                        && cooldown_elapsed)
                 {
                     best_endpoint
                 } else {
@@ -140,7 +145,7 @@ impl GatewaySessionRegistry {
         };
         if self.selected_endpoint != Some(chosen) {
             self.selected_endpoint = Some(chosen);
-            self.last_switch_unix_ms = now_ms;
+            self.last_switch_at = Some(now);
         }
         Some(chosen)
     }
@@ -158,7 +163,7 @@ impl GatewaySessionRegistry {
             .is_some_and(|endpoint| !self.entries.contains_key(&endpoint))
         {
             self.selected_endpoint = None;
-            self.last_switch_unix_ms = 0;
+            self.last_switch_at = None;
         }
     }
 }
@@ -250,7 +255,7 @@ impl GatewaySessionRegistry {
         }
         self.manual_endpoint = endpoint;
         self.selected_endpoint = endpoint;
-        self.last_switch_unix_ms = now_time() as i64;
+        self.last_switch_at = Some(ContinuousInstant::now());
         Ok(())
     }
 
@@ -302,7 +307,7 @@ impl GatewaySessionRegistry {
     pub(super) fn clear_selection(&mut self) {
         self.manual_endpoint = None;
         self.selected_endpoint = None;
-        self.last_switch_unix_ms = 0;
+        self.last_switch_at = None;
     }
 
     /// Startup and probe handling deliberately remain under the registry lock,
@@ -333,6 +338,7 @@ impl GatewaySessionRegistry {
 #[cfg(test)]
 mod tests {
     use super::{GatewayRelaySnapshot, GatewaySessionRegistry};
+    use crate::control::trusted_time::ContinuousInstant;
     use crate::data_plane::gateway_session::{GatewaySession, GatewaySessions};
     use crate::data_plane::stats::DataPlaneStats;
 
@@ -398,7 +404,7 @@ mod tests {
         let endpoint = session.endpoint;
         registry.install_session(session);
         registry.set_manual_endpoint(Some(endpoint)).unwrap();
-        assert!(registry.last_switch_unix_ms > 0);
+        assert!(registry.last_switch_at.is_some());
 
         registry.remove_session(endpoint).unwrap();
         registry.reset_selection_if_missing();
@@ -407,7 +413,7 @@ mod tests {
         assert!(registry.session_at(endpoint).is_none());
         assert!(registry.manual_endpoint.is_none());
         assert!(registry.selected_endpoint.is_none());
-        assert_eq!(registry.last_switch_unix_ms, 0);
+        assert!(registry.last_switch_at.is_none());
     }
 
     #[test]
@@ -430,15 +436,24 @@ mod tests {
         let samples = [current_summary, challenger_summary];
 
         assert_eq!(
-            registry.refresh_automatic_selection(samples[..1].iter(), 1_000),
+            registry.refresh_automatic_selection(
+                samples[..1].iter(),
+                ContinuousInstant::from_millis_for_test(1_000),
+            ),
             Some(current.endpoint)
         );
         assert_eq!(
-            registry.refresh_automatic_selection(samples.iter(), 1_050),
+            registry.refresh_automatic_selection(
+                samples.iter(),
+                ContinuousInstant::from_millis_for_test(1_050),
+            ),
             Some(current.endpoint)
         );
         assert_eq!(
-            registry.refresh_automatic_selection(samples.iter(), 11_000),
+            registry.refresh_automatic_selection(
+                samples.iter(),
+                ContinuousInstant::from_millis_for_test(11_000),
+            ),
             Some(challenger.endpoint)
         );
     }
@@ -506,11 +521,12 @@ mod tests {
         {
             let registry = gateways.registry.lock();
             assert!(registry.selected_endpoint.is_none());
-            assert_eq!(registry.last_switch_unix_ms, 0);
+            assert!(registry.last_switch_at.is_none());
         }
 
         gateways.refresh_selection();
-        let switched_at = gateways.registry.lock().last_switch_unix_ms;
+        let switched_at = gateways.registry.lock().last_switch_at;
+        assert!(switched_at.is_some());
         first.state.lock().last_rtt_ms = Some(50);
         second.state.lock().last_rtt_ms = Some(5);
         for _ in 0..10 {
@@ -534,7 +550,7 @@ mod tests {
         {
             let registry = gateways.registry.lock();
             assert_eq!(registry.selected_endpoint, Some(first.endpoint));
-            assert_eq!(registry.last_switch_unix_ms, switched_at);
+            assert_eq!(registry.last_switch_at, switched_at);
         }
         // The next runtime refresh, not a query, responds to changed health.
         gateways.refresh_selection();

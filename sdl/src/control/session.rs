@@ -33,9 +33,9 @@ use crate::util::{address_choose, dns_query_all, sign_device_payload, StopManage
 use crate::{ErrorInfo, SdlCallback};
 use crate::control::sync_scheduler::{
     ControlConnectionState, ControlSyncMode, ControlSyncScheduler, ControlSyncStatusSnapshot,
-    GrantScheduleEntry, InteractiveDispatch, SchedulerPolicyUpdate, SyncClock,
-    SystemSyncClock,
+    GrantScheduleEntry, InteractiveDispatch, SchedulerPolicyUpdate, SyncClock, TrustedSyncClock,
 };
+use crate::control::trusted_time::{ContinuousInstant, TrustedTimeState};
 use parking_lot::{Mutex, RwLock};
 
 const CAPABILITY_UDP_ENDPOINT_REPORT_V1: &str = "udp_endpoint_report_v1";
@@ -81,6 +81,109 @@ impl SharedDataPlane {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlClockSampleKind {
+    Handshake,
+    Registration,
+    RefreshGatewayGrant,
+    PullDeviceList,
+}
+
+const PENDING_CLOCK_RTT_STALE_MS: u64 =
+    crate::control::trusted_time::MAX_CLOCK_SAMPLE_RTT_MS * 2;
+
+#[derive(Default)]
+struct PendingClockRttSlot {
+    in_flight: u32,
+    sent_at: Option<ContinuousInstant>,
+    last_sent_at: Option<ContinuousInstant>,
+}
+
+impl PendingClockRttSlot {
+    fn on_send(&mut self, now: ContinuousInstant) {
+        if self.in_flight > 0 {
+            let stale = self.last_sent_at.is_some_and(|prev| {
+                now.saturating_duration_since(prev)
+                    >= Duration::from_millis(PENDING_CLOCK_RTT_STALE_MS)
+            });
+            if stale {
+                self.in_flight = 1;
+                self.sent_at = Some(now);
+                self.last_sent_at = Some(now);
+                return;
+            }
+            // Overlapping same-kind request in flight: invalidate RTT sampling
+            // for this entire overlapping batch until in_flight drains back to 0.
+            self.in_flight = self.in_flight.saturating_add(1);
+            self.sent_at = None;
+            self.last_sent_at = Some(now);
+        } else {
+            self.in_flight = 1;
+            self.sent_at = Some(now);
+            self.last_sent_at = Some(now);
+        }
+    }
+
+    fn on_send_failed(&mut self) {
+        if self.in_flight > 0 {
+            self.in_flight -= 1;
+        }
+        if self.in_flight == 0 {
+            self.sent_at = None;
+            self.last_sent_at = None;
+        }
+    }
+
+    fn on_response(&mut self) -> Option<ContinuousInstant> {
+        if self.in_flight == 0 {
+            self.sent_at = None;
+            self.last_sent_at = None;
+            return None;
+        }
+        self.in_flight -= 1;
+        if self.in_flight == 0 {
+            self.last_sent_at = None;
+            self.sent_at.take()
+        } else {
+            // Still draining an ambiguous overlapping batch: discard sample.
+            self.sent_at = None;
+            None
+        }
+    }
+
+    fn clear(&mut self) {
+        self.in_flight = 0;
+        self.sent_at = None;
+        self.last_sent_at = None;
+    }
+}
+
+#[derive(Default)]
+struct PendingControlClockRtt {
+    handshake: PendingClockRttSlot,
+    registration: PendingClockRttSlot,
+    refresh_grant: PendingClockRttSlot,
+    pull_device_list: PendingClockRttSlot,
+}
+
+impl PendingControlClockRtt {
+    fn clear(&mut self) {
+        self.handshake.clear();
+        self.registration.clear();
+        self.refresh_grant.clear();
+        self.pull_device_list.clear();
+    }
+
+    fn slot_mut(&mut self, kind: ControlClockSampleKind) -> &mut PendingClockRttSlot {
+        match kind {
+            ControlClockSampleKind::Handshake => &mut self.handshake,
+            ControlClockSampleKind::Registration => &mut self.registration,
+            ControlClockSampleKind::RefreshGatewayGrant => &mut self.refresh_grant,
+            ControlClockSampleKind::PullDeviceList => &mut self.pull_device_list,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ControlSession {
     shadow: super::manifest_shadow::ShadowCoordinator,
@@ -102,7 +205,9 @@ pub struct ControlSession {
     control_online: Arc<AtomicBool>,
     offline_data_plane_active: Arc<AtomicBool>,
     autonomous_recovery_handler: Arc<RwLock<Option<Arc<dyn Fn(Ipv4Addr) -> bool + Send + Sync>>>>,
-    sync_clock: Arc<SystemSyncClock>,
+    trusted_time: Arc<TrustedTimeState>,
+    pending_clock_rtt: Arc<Mutex<PendingControlClockRtt>>,
+    sync_clock: Arc<TrustedSyncClock>,
     sync_scheduler: Arc<Mutex<ControlSyncScheduler>>,
     dormant_queue: Arc<Mutex<Vec<Vec<u8>>>>,
     all_peers_autonomous_check: Arc<RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
@@ -112,6 +217,7 @@ pub struct ControlSession {
 }
 
 impl ControlSession {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         channel: Http3Channel,
         config: Arc<RuntimeConfig>,
@@ -121,6 +227,7 @@ impl ControlSession {
         data_plane_stats: DataPlaneStats,
         nat_test: NatTest,
         negotiated_capabilities: Arc<RwLock<HashSet<String>>>,
+        trusted_time: Arc<TrustedTimeState>,
     ) -> Self {
         let traffic = Arc::new(super::traffic::ControlTraffic::default());
         let account_scope = {
@@ -152,8 +259,9 @@ impl ControlSession {
                 pull_traffic.record_send(&packet, ok);
                 ok
             }),
+            trusted_time.clone(),
         );
-        let sync_clock = Arc::new(SystemSyncClock::new());
+        let sync_clock = Arc::new(TrustedSyncClock::new(trusted_time.clone()));
         let sync_state_path = std::env::var("SDL_MANIFEST_CACHE_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -185,6 +293,8 @@ impl ControlSession {
             control_online: Arc::new(AtomicBool::new(false)),
             offline_data_plane_active: Arc::new(AtomicBool::new(false)),
             autonomous_recovery_handler: Arc::new(RwLock::new(None)),
+            trusted_time,
+            pending_clock_rtt: Arc::new(Mutex::new(PendingControlClockRtt::default())),
             sync_clock,
             sync_scheduler,
             dormant_queue: Arc::new(Mutex::new(Vec::new())),
@@ -193,6 +303,35 @@ impl ControlSession {
             wake_tx: Arc::new(Mutex::new(None)),
             pending_manifest_pull_after_connect: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn discard_control_response_time(&self, kind: ControlClockSampleKind) {
+        let _ = self.pending_clock_rtt.lock().slot_mut(kind).on_response();
+    }
+
+    pub(crate) fn observe_control_response_time(
+        &self,
+        kind: ControlClockSampleKind,
+        server_time_unix_ms: i64,
+    ) -> bool {
+        let sent_at = self.pending_clock_rtt.lock().slot_mut(kind).on_response();
+        if server_time_unix_ms <= 0 {
+            return false;
+        }
+        let Some(sent_at) = sent_at else {
+            return false;
+        };
+        let rtt = ContinuousInstant::now().saturating_duration_since(sent_at);
+        let prev_source = self.trusted_time.diagnostics().source;
+        let accepted = self
+            .trusted_time
+            .observe_control_time(server_time_unix_ms, rtt);
+        if accepted && prev_source != crate::control::ClockSource::Control {
+            // Wake gateway maintenance immediately so any session that hit
+            // client_clock_skew during pre-anchor cold start retries Hello at once.
+            self.data_plane.gateway_sessions.wake_maintenance();
+        }
+        accepted
     }
 
     pub(crate) fn set_all_peers_autonomous_check(
@@ -409,6 +548,7 @@ impl ControlSession {
         self.offline_data_plane_active.store(true, Ordering::SeqCst);
         self.last_control_packet_at_ms.store(0, Ordering::Relaxed);
         self.unanswered_heartbeats.store(0, Ordering::Relaxed);
+        self.pending_clock_rtt.lock().clear();
         self.channel.reset_connection();
         self.clear_negotiated_capabilities();
         self.data_plane.route_manager.clear_peer(&CONTROL_VIP);
@@ -512,11 +652,40 @@ impl ControlSession {
             self.channel
                 .update_server_name(control_addr.server_name().to_string());
         }
+        let clock_sample_kind = if packet.protocol() == Protocol::Service {
+            match service_packet::Protocol::from(packet.transport_protocol()) {
+                service_packet::Protocol::HandshakeRequest => {
+                    Some(ControlClockSampleKind::Handshake)
+                }
+                service_packet::Protocol::RegistrationRequest => {
+                    Some(ControlClockSampleKind::Registration)
+                }
+                service_packet::Protocol::RefreshGatewayGrantRequest => {
+                    Some(ControlClockSampleKind::RefreshGatewayGrant)
+                }
+                service_packet::Protocol::PullDeviceList => {
+                    Some(ControlClockSampleKind::PullDeviceList)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let sent_at = clock_sample_kind.map(|_| ContinuousInstant::now());
+        if let (Some(kind), Some(ts)) = (clock_sample_kind, sent_at) {
+            self.pending_clock_rtt.lock().slot_mut(kind).on_send(ts);
+        }
         let result = self.channel.send_packet(packet);
         self.traffic.record_send(packet, result.is_ok());
         match result {
             Ok(()) => Ok(()),
             Err(e) => {
+                if let Some(kind) = clock_sample_kind {
+                    self.pending_clock_rtt
+                        .lock()
+                        .slot_mut(kind)
+                        .on_send_failed();
+                }
                 if e.kind() == io::ErrorKind::NotConnected {
                     self.force_reconnect_without_callback(format!(
                         "control packet enqueue failed: {:?}",
@@ -727,6 +896,7 @@ impl ControlSession {
         }
         self.last_control_packet_at_ms.store(0, Ordering::Relaxed);
         self.unanswered_heartbeats.store(0, Ordering::Relaxed);
+        self.pending_clock_rtt.lock().clear();
         self.channel.reset_connection();
         if !offline_data_plane {
             self.data_plane
@@ -1870,6 +2040,64 @@ mod tests {
         assert_eq!(
             gateway_grant_refresh_mode(50_000, 120_000, 120_000, 0, 50_000),
             Some(false)
+        );
+    }
+
+    #[test]
+    fn pending_clock_rtt_discards_overlapping_same_kind_requests_and_recovers() {
+        use super::{ContinuousInstant, ControlClockSampleKind, PendingControlClockRtt};
+        let mut tracker = PendingControlClockRtt::default();
+        let t0 = ContinuousInstant::from_millis_for_test(10_000);
+        let t3 = t0.saturating_add(Duration::from_secs(3));
+        let t5 = t0.saturating_add(Duration::from_secs(5));
+
+        // Request A at 0s, overlapping Request B at 3s -> BOTH responses MUST be discarded!
+        tracker
+            .slot_mut(ControlClockSampleKind::RefreshGatewayGrant)
+            .on_send(t0);
+        tracker
+            .slot_mut(ControlClockSampleKind::RefreshGatewayGrant)
+            .on_send(t3);
+        assert_eq!(
+            tracker
+                .slot_mut(ControlClockSampleKind::RefreshGatewayGrant)
+                .on_response(),
+            None,
+            "response A in overlapping batch must be discarded"
+        );
+        assert_eq!(
+            tracker
+                .slot_mut(ControlClockSampleKind::RefreshGatewayGrant)
+                .on_response(),
+            None,
+            "response B in overlapping batch must also be discarded"
+        );
+
+        // Next non-overlapping Request C at 5s succeeds cleanly.
+        tracker
+            .slot_mut(ControlClockSampleKind::RefreshGatewayGrant)
+            .on_send(t5);
+        assert_eq!(
+            tracker
+                .slot_mut(ControlClockSampleKind::RefreshGatewayGrant)
+                .on_response(),
+            Some(t5)
+        );
+
+        // A stale unresponded request (> 20s old) must not permanently wedge future samples.
+        let t10 = t0.saturating_add(Duration::from_secs(10));
+        let t40 = t0.saturating_add(Duration::from_secs(40));
+        tracker
+            .slot_mut(ControlClockSampleKind::PullDeviceList)
+            .on_send(t10);
+        tracker
+            .slot_mut(ControlClockSampleKind::PullDeviceList)
+            .on_send(t40);
+        assert_eq!(
+            tracker
+                .slot_mut(ControlClockSampleKind::PullDeviceList)
+                .on_response(),
+            Some(t40)
         );
     }
 }

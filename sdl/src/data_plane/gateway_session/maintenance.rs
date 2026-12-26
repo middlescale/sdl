@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
-use crate::handle::{now_time, CurrentDeviceInfo};
+use crate::handle::CurrentDeviceInfo;
 use crate::transport::TransportEndpoint;
 use crate::util::StopManager;
 
@@ -82,7 +82,7 @@ impl GatewaySession {
         if state.udp_rebuild_requested {
             return Duration::ZERO;
         }
-        let now_ms = now_time() as i64;
+        let now_ms = self.now_logical_ms();
         let ticket_available = now_ms <= state.ticket_expire_unix_ms && !state.ticket.is_empty();
         if !ticket_available && now_ms > state.grace_expire_unix_ms {
             return NO_GATEWAY_MAINTENANCE_DELAY;
@@ -98,9 +98,18 @@ impl GatewaySession {
         } else {
             3_000
         };
-        let hello_delay_ms = (state.last_hello_unix_ms + hello_interval_ms - now_ms).max(0);
+        let hello_delay_ms =
+            if state.last_hello_unix_ms == 0 || now_ms < state.last_hello_unix_ms {
+                0
+            } else {
+                (state.last_hello_unix_ms + hello_interval_ms - now_ms).max(0)
+            };
         let probe_delay_ms = if state.is_available(now_ms) {
-            (state.last_probe_sent_unix_ms + probe_interval_ms - now_ms).max(0)
+            if state.last_probe_sent_unix_ms == 0 || now_ms < state.last_probe_sent_unix_ms {
+                0
+            } else {
+                (state.last_probe_sent_unix_ms + probe_interval_ms - now_ms).max(0)
+            }
         } else {
             i64::MAX
         };
@@ -158,7 +167,7 @@ impl GatewaySessions {
         *self.worker_waker.lock() = None;
     }
 
-    pub(super) fn wake_maintenance(&self) {
+    pub(crate) fn wake_maintenance(&self) {
         if let Some(sender) = self.worker_waker.lock().as_ref() {
             let _ = sender.send(GatewayWorkerSignal::Wake);
         }
@@ -317,10 +326,12 @@ impl GatewaySessions {
     }
 
     pub(super) fn try_begin_udp_rebuild(&self, endpoint: SocketAddr) -> bool {
-        let now_ms = now_time() as i64;
+        let now_ms = self.now_logical_ms();
         let mut backoff = self.udp_rebuild_backoff.lock();
         let state = backoff.entry(endpoint).or_default();
-        if now_ms < state.retry_after_unix_ms {
+        if now_ms < state.retry_after_unix_ms
+            && state.retry_after_unix_ms - now_ms <= UDP_GATEWAY_REBUILD_MAX_DELAY_MS
+        {
             return false;
         }
         let exponent = state.attempts.min(4);

@@ -134,8 +134,8 @@ impl PunchSessionTracker {
     pub(super) fn reconcile(
         &self,
         route_manager: &crate::data_plane::route_manager::RouteManager,
+        now_ms: i64,
     ) -> Vec<PunchSessionOutcome> {
-        let now_ms = crate::handle::now_time() as i64;
         let mut outcomes = Vec::new();
         self.sessions.lock().retain(|peer_ip, state| {
             let outcome = if route_manager.direct_path_count(peer_ip) > 0 {
@@ -220,7 +220,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             } else {
                 punch_start.timeout_ms
             };
-            crate::handle::now_time() as i64 + timeout_ms as i64
+            self.runtime.state.trusted_time.now_unix_ms() + timeout_ms as i64
         };
         let session = ActivePunchSession {
             session_id: punch_start.session_id,
@@ -348,7 +348,8 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         &self,
         current_device: &CurrentDeviceInfo,
     ) -> anyhow::Result<()> {
-        for outcome in self.punch_sessions.reconcile(self.runtime.routes()) {
+        let now_ms = self.runtime.state.trusted_time.now_unix_ms();
+        for outcome in self.punch_sessions.reconcile(self.runtime.routes(), now_ms) {
             self.send_punch_results(
                 current_device,
                 &outcome.sessions,
@@ -441,7 +442,7 @@ impl PunchSessionTracker {
         thread::Builder::new()
             .name(format!("punchWatchdog-{peer_ip}"))
             .spawn(move || loop {
-                let now_ms = crate::handle::now_time() as i64;
+                let now_ms = runtime.state.trusted_time.now_unix_ms();
                 let outcome = {
                     let mut guard = tracker.sessions.lock();
                     let Some(state) = guard.get(&peer_ip) else {

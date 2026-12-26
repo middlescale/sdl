@@ -484,6 +484,7 @@ pub(crate) fn command_info_from_state(
         .collect();
     let sync_status = sdl.control_sync_status_snapshot();
     let sync_stats = Some(sdl.manifest_sync_stats_snapshot().to_json_value());
+    let clock_diag = sdl.clock_diagnostics_snapshot();
     let earliest_source = sync_status
         .earliest_hard_deadline_source
         .map(|s| s.as_str().to_string());
@@ -508,6 +509,10 @@ pub(crate) fn command_info_from_state(
         earliest_hard_deadline_source: earliest_source,
         earliest_hard_deadline_impact: earliest_impact,
         manifest_sync_stats: sync_stats,
+        clock_status: Some(clock_diag.status.as_str().to_string()),
+        clock_offset_ms: Some(clock_diag.offset_ms),
+        clock_source: Some(clock_diag.source.as_str().to_string()),
+        clock_anchor_age_secs: clock_diag.anchor_age_secs,
         name,
         runtime_name,
         runtime_status: runtime_status_label(&service_state),

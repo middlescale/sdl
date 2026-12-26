@@ -977,7 +977,7 @@ impl SdlRuntime {
                 peer_channel_mode,
                 &local_nat,
                 candidate_revision,
-                crate::handle::now_time() as i64,
+                self.state.trusted_time.now_unix_ms(),
                 std::time::Instant::now(),
                 force_reannounce,
             )

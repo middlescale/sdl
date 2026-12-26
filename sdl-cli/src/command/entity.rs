@@ -33,6 +33,14 @@ pub struct Info {
     pub earliest_hard_deadline_impact: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_sync_stats: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_offset_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_anchor_age_secs: Option<u64>,
     pub name: String,
     pub runtime_name: String,
     pub runtime_status: String,

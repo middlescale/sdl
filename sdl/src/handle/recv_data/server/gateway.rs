@@ -7,6 +7,12 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
     ) -> anyhow::Result<()> {
         let response = RefreshGatewayGrantResponse::parse_from_bytes(net_packet.payload())
             .map_err(|e| io::Error::other(format!("RefreshGatewayGrantResponse {:?}", e)))?;
+        self.runtime
+            .control_session
+            .observe_control_response_time(
+                crate::control::session::ControlClockSampleKind::RefreshGatewayGrant,
+                response.server_time_unix_ms,
+            );
         if should_clear_gateway_grants_from_refresh_response(&response) {
             let _grant_guard = self.runtime.state.gateway_grant_lifecycle_lock.lock();
             self.runtime
@@ -195,8 +201,11 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         self.runtime
             .control_session
             .update_scheduler_gateway_grants(sched_grants);
-        let now_ms = crate::handle::now_time() as i64;
-        self.runtime.state.trusted_time.advance(now_ms, false);
+        let now_ms = self.runtime.state.trusted_time.now_unix_ms();
+        self.runtime
+            .state
+            .trusted_time
+            .advance_from_active_clock(false);
         self.runtime
             .state
             .manifest_authority

@@ -7,6 +7,14 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
     ) -> anyhow::Result<()> {
         let response = DeviceList::parse_from_bytes(net_packet.payload())
             .map_err(|e| io::Error::other(format!("PushDeviceList {:?}", e)))?;
+        if response.server_time_unix_ms > 0 {
+            self.runtime
+                .control_session
+                .observe_control_response_time(
+                    crate::control::session::ControlClockSampleKind::PullDeviceList,
+                    response.server_time_unix_ms,
+                );
+        }
         let shadow_observation = self.runtime.control_session.shadow_enabled().then(|| {
             crate::control::manifest_shadow::LegacyObservation {
                 self_device_id: self.runtime.config.device_id.clone(),
@@ -110,7 +118,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         device_info_list: Vec<proto::message::DeviceInfo>,
         epoch: u16,
     ) -> Option<DeviceListUpdate> {
-        let now_ms = crate::handle::now_time() as i64;
+        let now_ms = self.runtime.state.trusted_time.now_unix_ms();
         let authority_override = self
             .runtime
             .state
@@ -200,13 +208,17 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     if !authority_enabled {
                         continue;
                     }
-                    let now_ms = crate::handle::now_time() as i64;
-                    let trusted = handler.runtime.state.trusted_time.check_and_refresh(now_ms);
+                    let wall_now_ms = crate::control::trusted_time::raw_wall_clock_unix_ms();
+                    let trusted = handler
+                        .runtime
+                        .state
+                        .trusted_time
+                        .check_and_refresh(wall_now_ms);
                     if !trusted && !was_untrusted {
                         was_untrusted = true;
                         log::warn!(
-                            "runtime clock anomaly detected (now_ms={}, floor_ms={}); entering clock-untrusted and isolating offline data plane",
-                            now_ms,
+                            "runtime clock anomaly detected (wall_now_ms={}, floor_ms={}); entering clock-untrusted and isolating offline data plane",
+                            wall_now_ms,
                             handler.runtime.state.trusted_time.floor_unix_ms()
                         );
                         handler.enforce_clock_untrusted_isolation();
@@ -253,15 +265,16 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         else {
             return false;
         };
-        let now_ms = crate::handle::now_time() as i64;
-        if !self.runtime.state.trusted_time.check_and_refresh(now_ms) {
+        let wall_now_ms = crate::control::trusted_time::raw_wall_clock_unix_ms();
+        if !self.runtime.state.trusted_time.check_and_refresh(wall_now_ms) {
             log::warn!(
-                "offline cold start held in clock-untrusted (now_ms={}, floor_ms={}); full data plane and exit routes disabled until clock sync",
-                now_ms,
+                "offline cold start held in clock-untrusted (wall_now_ms={}, floor_ms={}); full data plane and exit routes disabled until clock sync",
+                wall_now_ms,
                 self.runtime.state.trusted_time.floor_unix_ms()
             );
             return false;
         }
+        let now_ms = self.runtime.state.trusted_time.now_unix_ms();
         let network_key = network_key_opt.unwrap_or_else(|| self.runtime.config.token.clone());
         let staged = match self
             .runtime
@@ -462,7 +475,8 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         };
         let _manifest_guard = self.runtime.state.manifest_apply_lock.lock();
         let _guard = self.device_list_update_lock.lock();
-        let now_ms = crate::handle::now_time() as i64;
+        let now_ms = self.runtime.state.trusted_time.now_unix_ms();
+        let wall_now_ms = crate::control::trusted_time::raw_wall_clock_unix_ms();
         let plan = self
             .runtime
             .state
@@ -497,7 +511,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 self.runtime
                     .state
                     .trusted_time
-                    .reconcile_from_online_control(staged.manifest.issued_at_unix_ms, now_ms)
+                    .reconcile_from_online_control(staged.manifest.issued_at_unix_ms, wall_now_ms)
                     .floor_reconciled
             } else {
                 self.runtime
@@ -1101,12 +1115,24 @@ pub(in crate::handle::recv_data) mod tests {
             config.punch_model,
         );
         let debug_watch = DebugWatch::default();
-        let gateway_sessions =
-            GatewaySessions::new(current_device.clone(), debug_watch.clone(), stats.clone());
+        let trusted_time = Arc::new(
+            crate::control::trusted_time::TrustedTimeState::load_from_path(
+                pin_dir.join("trusted-time.json"),
+            ),
+        );
+        let gateway_sessions = GatewaySessions::new_with_trusted_time(
+            current_device.clone(),
+            debug_watch.clone(),
+            stats.clone(),
+            trusted_time.clone(),
+        );
         let peers = PeerSubsystem {
             table: Arc::new(RwLock::new(Default::default())),
             nat_info_map: Arc::new(RwLock::new(HashMap::new())),
-            crypto: Arc::new(PeerCryptoManager::new(4)),
+            crypto: Arc::new(PeerCryptoManager::new_with_trusted_time(
+                4,
+                trusted_time.clone(),
+            )),
             probe_tracker: Arc::new(crate::util::PeerProbeTracker::new(4)),
         };
         let negotiated_capabilities = Arc::new(RwLock::new(HashSet::new()));
@@ -1128,6 +1154,7 @@ pub(in crate::handle::recv_data) mod tests {
             stats.clone(),
             nat_test.clone(),
             negotiated_capabilities,
+            trusted_time.clone(),
         );
         let signing_key = Arc::new(SigningKey::from_bytes(&[0x33u8; 32]));
         let runtime = Arc::new_cyclic(|weak_runtime| {
@@ -1182,11 +1209,7 @@ pub(in crate::handle::recv_data) mod tests {
                             pin_dir.join("manifest-authority-state.json"),
                         ),
                     )),
-                    trusted_time: Arc::new(
-                        crate::control::trusted_time::TrustedTimeState::load_from_path(
-                            pin_dir.join("trusted-time.json"),
-                        ),
-                    ),
+                    trusted_time: trusted_time.clone(),
                     peer_handshake: Arc::new(
                         crate::data_plane::peer_handshake::PeerHandshakeManager::new(signing_key),
                     ),
@@ -1309,11 +1332,12 @@ pub(in crate::handle::recv_data) mod tests {
                 register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             },
         );
+        let t0_cont = crate::control::trusted_time::ContinuousInstant::from_millis_for_test(10_000);
         assert!(handler
             .runtime
             .state
             .trusted_time
-            .check_and_refresh_at(t0_wall, t0_mono));
+            .check_and_refresh_at(t0_wall, t0_cont));
 
         // Simulate an established offline session with a 60s hard deadline.
         let peer_id = crate::core::PeerIdentity::from_device_public_key(&[0x22u8; 32]);
@@ -1352,11 +1376,12 @@ pub(in crate::handle::recv_data) mod tests {
             .is_err());
 
         // 2) Continuous clock watchdog detects rollback -> clock-untrusted -> isolates data plane.
+        let t1_cont = t0_cont.saturating_add(std::time::Duration::from_secs(60));
         assert!(!handler
             .runtime
             .state
             .trusted_time
-            .check_and_refresh_at(rolled_back_wall, t1_mono));
+            .check_and_refresh_at(rolled_back_wall, t1_cont));
         assert!(handler.runtime.state.trusted_time.is_clock_untrusted());
         handler.enforce_clock_untrusted_isolation();
         assert_eq!(

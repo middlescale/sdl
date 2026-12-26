@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use parking_lot::RwLock;
 
 use crate::cipher::Cipher;
+use crate::control::trusted_time::TrustedTimeState;
 use crate::core::PeerIdentity;
 use crate::protocol::NetPacket;
 use crate::util::OnlineSessionKeyMaterial;
@@ -70,15 +72,24 @@ pub struct PeerCryptoManager {
     current_ciphers: RwLock<HashMap<PeerIdentity, Cipher>>,
     current_hard_deadlines: RwLock<HashMap<PeerIdentity, SessionHardDeadline>>,
     previous_ciphers: RwLock<HashMap<PeerIdentity, PreviousPeerCipher>>,
+    trusted_time: Arc<TrustedTimeState>,
 }
 
 impl PeerCryptoManager {
     pub fn new(capacity: usize) -> Self {
+        Self::new_with_trusted_time(capacity, Arc::new(TrustedTimeState::in_memory()))
+    }
+
+    pub(crate) fn new_with_trusted_time(
+        capacity: usize,
+        trusted_time: Arc<TrustedTimeState>,
+    ) -> Self {
         Self {
             online_session_key: RwLock::new(None),
             current_ciphers: RwLock::new(HashMap::with_capacity(capacity)),
             current_hard_deadlines: RwLock::new(HashMap::with_capacity(capacity)),
             previous_ciphers: RwLock::new(HashMap::with_capacity(capacity)),
+            trusted_time,
         }
     }
 
@@ -109,7 +120,7 @@ impl PeerCryptoManager {
     }
 
     pub fn current_cipher(&self, peer_identity: &PeerIdentity) -> anyhow::Result<Cipher> {
-        self.current_cipher_at(peer_identity, crate::handle::now_time() as i64, Instant::now())
+        self.current_cipher_at(peer_identity, self.trusted_time.now_unix_ms(), Instant::now())
     }
 
     pub(crate) fn current_cipher_at(
@@ -139,7 +150,7 @@ impl PeerCryptoManager {
     }
 
     pub fn previous_cipher(&self, peer_identity: &PeerIdentity) -> anyhow::Result<Cipher> {
-        self.previous_cipher_at(peer_identity, crate::handle::now_time() as i64, Instant::now())
+        self.previous_cipher_at(peer_identity, self.trusted_time.now_unix_ms(), Instant::now())
     }
 
     pub(crate) fn previous_cipher_at(
@@ -172,7 +183,7 @@ impl PeerCryptoManager {
         self.decrypt_ipv4_at(
             peer_identity,
             net_packet,
-            crate::handle::now_time() as i64,
+            self.trusted_time.now_unix_ms(),
             Instant::now(),
         )
     }
@@ -247,7 +258,7 @@ impl PeerCryptoManager {
             peer_identity,
             cipher,
             hard_deadline_unix_ms,
-            crate::handle::now_time() as i64,
+            self.trusted_time.now_unix_ms(),
             Instant::now(),
         );
     }

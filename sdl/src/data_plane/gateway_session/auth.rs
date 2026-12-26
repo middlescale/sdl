@@ -5,7 +5,7 @@ use std::time::Duration;
 use protobuf::Message;
 use rand::RngCore;
 
-use crate::handle::{now_time, CurrentDeviceInfo};
+use crate::handle::CurrentDeviceInfo;
 use crate::proto::message::{
     GatewayAccessGrant, GatewayChannelKind, GatewayConnectAck, GatewayConnectHello,
 };
@@ -243,7 +243,7 @@ impl GatewaySession {
             state.consecutive_probe_failures = 0;
             state.last_probe_sent_unix_ms = 0;
             state.last_probe_reply_unix_ms = 0;
-            let now_ms = now_time() as i64;
+            let now_ms = self.now_logical_ms();
             if state.last_hello_unix_ms > 0 && now_ms >= state.last_hello_unix_ms {
                 state.last_rtt_ms = Some((now_ms - state.last_hello_unix_ms).max(1));
             }
@@ -284,7 +284,7 @@ impl GatewaySession {
                 }),
             );
         } else {
-            let now_ms = now_time() as i64;
+            let now_ms = self.now_logical_ms();
             state.keepalive_secs = 0;
             state.lease_expire_unix_ms = 0;
             state.grace_expire_unix_ms = 0;
@@ -353,7 +353,7 @@ impl GatewaySession {
         current_device: &CurrentDeviceInfo,
     ) -> anyhow::Result<Option<NetPacket<Vec<u8>>>> {
         let mut state = self.state.lock();
-        let now_ms = now_time() as i64;
+        let now_ms = self.now_logical_ms();
         let ticket_available = now_ms <= state.ticket_expire_unix_ms && !state.ticket.is_empty();
         if !ticket_available && now_ms > state.grace_expire_unix_ms {
             return Ok(None);
@@ -369,7 +369,10 @@ impl GatewaySession {
         } else {
             3_000
         } as i64;
-        if now_ms - state.last_hello_unix_ms < interval_ms {
+        if state.last_hello_unix_ms > 0
+            && now_ms >= state.last_hello_unix_ms
+            && now_ms - state.last_hello_unix_ms < interval_ms
+        {
             return Ok(None);
         }
         if !state.authenticated {
@@ -794,5 +797,199 @@ mod tests {
         assert!(packet.is_some());
         assert!(channel.bootstrap_pending_for_test());
         assert!(!session.state.lock().authenticated);
+    }
+
+    #[test]
+    fn connect_hello_and_pop_use_anchored_logical_clock_under_skew() {
+        use ed25519_dalek::{SigningKey, Verifier};
+        use protobuf::Message;
+        use std::sync::Arc;
+
+        let wall_now = crate::control::trusted_time::raw_wall_clock_unix_ms();
+        for (label, skew_ms) in [("slow_6m", -6 * 60_000i64), ("fast_10m", 10 * 60_000i64)] {
+            let trusted_time = Arc::new(crate::control::trusted_time::TrustedTimeState::in_memory());
+            // Anchor logical clock to Control time while OS wall clock has large skew
+            // (`wall_now = control_t + skew_ms`, so `control_t = wall_now - skew_ms`).
+            let control_t = wall_now - skew_ms;
+            let cont_now = crate::control::trusted_time::ContinuousInstant::now();
+            assert!(trusted_time.observe_control_time_at(
+                control_t,
+                Duration::from_millis(20),
+                wall_now,
+                cont_now,
+            ));
+
+            let signing_key = Arc::new(SigningKey::from_bytes(&[0x42u8; 32]));
+            let sessions = GatewaySessions::new_with_trusted_time(
+                Arc::new(crossbeam_utils::atomic::AtomicCell::new(
+                    CurrentDeviceInfo::new(
+                        Ipv4Addr::new(10, 26, 0, 5),
+                        Ipv4Addr::new(255, 255, 255, 0),
+                        Ipv4Addr::new(10, 26, 0, 1),
+                    ),
+                )),
+                DebugWatch::default(),
+                DataPlaneStats::new(true),
+                trusted_time.clone(),
+            );
+            sessions.set_device_signing_key(signing_key.clone());
+
+            let mut claims = crate::proto::message::GatewayTicketClaims::new();
+            claims.issuer = "ctrl-skew-test".into();
+            claims.network_instance_id = vec![0x11u8; 16];
+            claims.device_id = "dev-skew".into();
+            claims.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 5));
+            claims.session_id = 42;
+            claims.binding_revision = 3;
+            claims.ticket_id = "tkt-1".into();
+            claims.not_before_unix_ms = control_t - 5_000;
+            claims.expire_unix_ms = control_t + 300_000;
+            let mut signed = crate::proto::message::SignedGatewayTicket::new();
+            signed.alg = "ed25519-gateway-ticket-v1".into();
+            signed.claims = claims.write_to_bytes().unwrap();
+
+            let endpoint = "127.0.0.1:29955".parse().unwrap();
+            sessions.set_gateway_grants(
+                &[GatewayAccessGrant {
+                    gateway_id: "gw-1".into(),
+                    ticket: signed.write_to_bytes().unwrap(),
+                    session_id: 42,
+                    policy_rev: 1,
+                    soft_refresh_after_unix_ms: control_t + 120_000,
+                    hard_expire_unix_ms: control_t + 300_000,
+                    ticket_expire_unix_ms: control_t + 300_000,
+                    lease_secs: 60,
+                    grace_secs: 120,
+                    gateway_channel: Some(GatewayChannel {
+                        kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_QUIC),
+                        addr: "quic://127.0.0.1:29955".into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                }],
+                Ipv4Addr::new(10, 26, 0, 5),
+                "dev-skew".into(),
+            );
+            let session = sessions.session_at(endpoint).expect("session");
+            session.state.lock().last_hello_unix_ms = 0;
+            let current_device = CurrentDeviceInfo::new(
+                Ipv4Addr::new(10, 26, 0, 5),
+                Ipv4Addr::new(255, 255, 255, 0),
+                Ipv4Addr::new(10, 26, 0, 1),
+            );
+            let pkt = session
+                .maybe_build_connect_hello(&current_device)
+                .expect("build hello")
+                .expect("hello packet");
+            let hello = crate::proto::message::GatewayConnectHello::parse_from_bytes(pkt.payload())
+                .expect("decode hello");
+            // Gateway anti-replay checks |control_t - hello.client_time_unix_ms| <= 5 min.
+            assert!(
+                (hello.client_time_unix_ms - control_t).abs() < 5_000,
+                "{label}: hello.client_time_unix_ms={} must match Control time {}",
+                hello.client_time_unix_ms,
+                control_t
+            );
+            assert_eq!(hello.pop_alg, "ed25519-gateway-pop-v1", "{label}");
+
+            // Verify PoP signature matches the SAME logical timestamp!
+            let proof = crate::proto::message::GatewayConnectPopProof {
+                issuer: "ctrl-skew-test".into(),
+                network_instance_id: vec![0x11u8; 16],
+                gateway_id: "gw-1".into(),
+                device_id: "dev-skew".into(),
+                virtual_ip: u32::from(Ipv4Addr::new(10, 26, 0, 5)),
+                session_id: 42,
+                binding_revision: 3,
+                ticket_id: "tkt-1".into(),
+                nonce: hello.nonce.clone(),
+                client_time_unix_ms: hello.client_time_unix_ms,
+                udp_client_public_key: Vec::new(),
+                ..Default::default()
+            };
+            let mut msg = b"sdl-gateway-pop-v1\0".to_vec();
+            msg.extend_from_slice(&proof.write_to_bytes().unwrap());
+            let sig = ed25519_dalek::Signature::from_slice(&hello.pop_signature).unwrap();
+            signing_key
+                .verifying_key()
+                .verify(&msg, &sig)
+                .expect("PoP signature must verify with logical client_time_unix_ms");
+        }
+    }
+
+    #[test]
+    fn fast_clock_backward_anchor_step_does_not_stall_gateway_hello_retry() {
+        use std::sync::Arc;
+
+        let wall_now = crate::control::trusted_time::raw_wall_clock_unix_ms();
+        let control_t = wall_now - 10 * 60_000; // OS clock is 10m fast!
+        let trusted_time = Arc::new(crate::control::trusted_time::TrustedTimeState::in_memory());
+        let sessions = GatewaySessions::new_with_trusted_time(
+            Arc::new(crossbeam_utils::atomic::AtomicCell::new(
+                CurrentDeviceInfo::new(
+                    Ipv4Addr::new(10, 26, 0, 5),
+                    Ipv4Addr::new(255, 255, 255, 0),
+                    Ipv4Addr::new(10, 26, 0, 1),
+                ),
+            )),
+            DebugWatch::default(),
+            DataPlaneStats::new(true),
+            trusted_time.clone(),
+        );
+        let endpoint = "127.0.0.1:29956".parse().unwrap();
+        sessions.set_gateway_grants(
+            &[GatewayAccessGrant {
+                gateway_id: "gw-1".into(),
+                ticket: vec![1, 2, 3],
+                session_id: 99,
+                policy_rev: 1,
+                soft_refresh_after_unix_ms: wall_now + 120_000,
+                hard_expire_unix_ms: wall_now + 300_000,
+                ticket_expire_unix_ms: wall_now + 300_000,
+                lease_secs: 60,
+                grace_secs: 120,
+                gateway_channel: Some(GatewayChannel {
+                    kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_QUIC),
+                    addr: "quic://127.0.0.1:29956".into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }],
+            Ipv4Addr::new(10, 26, 0, 5),
+            "dev-fast".into(),
+        );
+        let session = sessions.session_at(endpoint).expect("session");
+        // First Hello sent before Control anchor recorded fast OS wall clock (+10m).
+        assert!(session.state.lock().last_hello_unix_ms >= wall_now - 1_000);
+
+        // Now Control anchors logical clock 10 minutes earlier -> must NOT stall Hello!
+        assert!(trusted_time.observe_control_time_at(
+            control_t,
+            Duration::from_millis(10),
+            wall_now,
+            crate::control::trusted_time::ContinuousInstant::now(),
+        ));
+        let current_device = CurrentDeviceInfo::new(
+            Ipv4Addr::new(10, 26, 0, 5),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(10, 26, 0, 1),
+        );
+        assert_eq!(
+            session.next_maintenance_delay(&current_device, 10_000),
+            Duration::ZERO,
+            "maintenance delay must be ZERO after backward logical clock anchor step"
+        );
+        let retry_pkt = session
+            .maybe_build_connect_hello(&current_device)
+            .expect("retry hello")
+            .expect("must immediately build retry hello without 10m stall");
+        let hello =
+            <crate::proto::message::GatewayConnectHello as protobuf::Message>::parse_from_bytes(
+                retry_pkt.payload(),
+            )
+            .unwrap();
+        assert!((hello.client_time_unix_ms - control_t).abs() < 5_000);
     }
 }

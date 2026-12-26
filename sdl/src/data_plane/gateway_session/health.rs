@@ -57,7 +57,7 @@ impl GatewaySession {
     pub(super) fn summary(&self) -> GatewaySessionSummary {
         self.reconcile_stream_authentication();
         let state = self.state.lock();
-        let now_ms = now_time() as i64;
+        let now_ms = self.now_logical_ms();
         let grant_phase = state.grant_phase(now_ms);
         GatewaySessionSummary {
             configured: true,
@@ -93,7 +93,7 @@ impl GatewaySession {
         }
         self.reconcile_stream_authentication();
         let state = self.state.lock();
-        state.is_available(now_time() as i64)
+        state.is_available(self.now_logical_ms())
     }
 
     pub(super) fn record_send_failure(&self, kind: io::ErrorKind) -> bool {
@@ -101,7 +101,7 @@ impl GatewaySession {
         state.record_gateway_error(
             GatewayErrorKind::SendFailed,
             format!("send_failed:{}", gateway_send_error_code(kind)),
-            now_time() as i64,
+            self.now_logical_ms(),
         );
         state.consecutive_send_failures += 1;
         let udp_transport_error = self.is_udp()
@@ -139,7 +139,7 @@ impl GatewaySession {
             state.record_gateway_error(
                 GatewayErrorKind::ConnectTimeout,
                 "connect_timeout".to_string(),
-                now_time() as i64,
+                self.now_logical_ms(),
             );
             if self.is_udp() {
                 state.udp_rebuild_requested = true;
@@ -154,8 +154,11 @@ impl GatewaySession {
         probe_interval_ms: i64,
     ) -> anyhow::Result<Option<NetPacket<Vec<u8>>>> {
         let mut state = self.state.lock();
-        let now_ms = now_time() as i64;
-        if !state.is_available(now_ms) || now_ms - state.last_probe_sent_unix_ms < probe_interval_ms
+        let now_ms = self.now_logical_ms();
+        if !state.is_available(now_ms)
+            || (state.last_probe_sent_unix_ms > 0
+                && now_ms >= state.last_probe_sent_unix_ms
+                && now_ms - state.last_probe_sent_unix_ms < probe_interval_ms)
         {
             return Ok(None);
         }
@@ -206,7 +209,7 @@ impl GatewaySession {
         if Some(source) != state.gateway_virtual_ip || epoch != state.probe_epoch {
             return false;
         }
-        let now_ms = now_time() as i64;
+        let now_ms = self.now_logical_ms();
         state.last_probe_reply_unix_ms = now_ms;
         state.last_probe_rtt_ms = Some((now_ms - state.last_probe_sent_unix_ms).max(1));
         state.consecutive_probe_failures = 0;

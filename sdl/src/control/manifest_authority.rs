@@ -360,7 +360,8 @@ impl ManifestAuthorityState {
                 && claims.network_instance_id.as_slice() == inst_id.as_slice()
                 && claims.device_id == device_id
                 && claims.virtual_ip == u32::from(virtual_ip)
-                && claims.not_before_unix_ms <= now_ms
+                && claims.not_before_unix_ms
+                    <= now_ms.saturating_add(crate::control::trusted_time::CLOCK_SKEW_TOLERANCE_MS)
                 && now_ms < claims.expire_unix_ms
             {
                 grants.push(g);
@@ -1544,6 +1545,63 @@ mod tests {
         assert!(reloaded
             .load_valid_v2_gateway_grants("dev-1", vip, now_ms + 3600_001)
             .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_v2_gateway_grant_applies_5m_not_before_tolerance_and_strict_expiry() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-auth-grants-skew-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        let pin_path = dir.join("authority-pin.json");
+        let mut st = ManifestAuthorityState::load_from_path(pin_path.clone());
+        let inst = [0x66u8; 16];
+        st.activate_for_instance("ctrl-skew", &inst).unwrap();
+
+        let vip = Ipv4Addr::new(10, 26, 0, 9);
+        let now_ms = 1_760_000_000_000i64;
+        let make_v2 = |not_before: i64, expire: i64, gw_id: &str| {
+            let mut claims = crate::proto::message::GatewayTicketClaims::new();
+            claims.issuer = "ctrl-skew".into();
+            claims.network_instance_id = inst.to_vec();
+            claims.device_id = "dev-skew".into();
+            claims.virtual_ip = u32::from(vip);
+            claims.not_before_unix_ms = not_before;
+            claims.expire_unix_ms = expire;
+            let mut signed = crate::proto::message::SignedGatewayTicket::new();
+            signed.alg = "ed25519-gateway-ticket-v1".into();
+            signed.claims = claims.write_to_bytes().unwrap();
+            let mut g = crate::proto::message::GatewayAccessGrant::new();
+            g.gateway_id = gw_id.into();
+            g.ticket = signed.write_to_bytes().unwrap();
+            g.ticket_expire_unix_ms = expire;
+            g
+        };
+
+        // Ticket issued on accurate Control clock while local offline clock is 3m slow
+        // (`not_before = now + 3m`) MUST be accepted; `not_before = now + 6m` (> 5m)
+        // MUST be rejected; `expire == now` MUST be strictly rejected (0s grace).
+        let g_3m_future = make_v2(now_ms + 3 * 60_000, now_ms + 3_600_000, "gw-3m-ok");
+        let g_6m_future = make_v2(now_ms + 6 * 60_000, now_ms + 3_600_000, "gw-6m-reject");
+        let g_exact_expire = make_v2(now_ms - 60_000, now_ms, "gw-exact-expire");
+        st.persist_v2_gateway_grants(
+            "dev-skew",
+            vip,
+            &[g_3m_future, g_6m_future, g_exact_expire],
+            9,
+            now_ms,
+        );
+
+        let reloaded = ManifestAuthorityState::load_from_path(pin_path);
+        let (grants, policy_rev) = reloaded
+            .load_valid_v2_gateway_grants("dev-skew", vip, now_ms)
+            .expect("ticket with not_before +3m must be accepted under 5m tolerance");
+        assert_eq!(policy_rev, 9);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].gateway_id, "gw-3m-ok");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

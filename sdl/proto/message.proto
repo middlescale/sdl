@@ -11,6 +11,7 @@ message HandshakeResponse {
     string key_finger = 4;
     repeated string capabilities = 5;
     bytes registration_nonce = 6;
+    int64 server_time_unix_ms = 7;
 }
 message RegistrationRequest {
     string token = 1;
@@ -79,6 +80,7 @@ message RegistrationResponse {
     uint32 sync_min_interval_secs = 25;
     uint32 sync_max_interval_secs = 26;
     uint32 idle_disconnect_grace_secs = 27;
+    int64 server_time_unix_ms = 28;
 }
 enum GatewayChannelKind {
     GATEWAY_CHANNEL_UNKNOWN = 0;
@@ -134,6 +136,7 @@ message RefreshGatewayGrantResponse {
     repeated GatewayAccessGrant gateway_access_grants = 4;
     uint64 gateway_policy_rev = 5;
     RefreshGatewayGrantResult result = 6;
+    int64 server_time_unix_ms = 7;
 }
 message GatewayTicketClaims {
     string ticket_id = 1;
@@ -413,6 +416,7 @@ message DeviceList {
     uint32 sync_min_interval_secs = 11;
     uint32 sync_max_interval_secs = 12;
     uint32 idle_disconnect_grace_secs = 13;
+    int64 server_time_unix_ms = 14;
 }
 
 message PunchInfo {

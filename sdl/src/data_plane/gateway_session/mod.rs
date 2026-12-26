@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crossbeam_utils::atomic::AtomicCell;
 use parking_lot::Mutex;
 
+use crate::control::trusted_time::TrustedTimeState;
 use crate::core::PeerIdentity;
 use crate::data_plane::stats::DataPlaneStats;
 use crate::handle::CurrentDeviceInfo;
@@ -193,6 +194,7 @@ struct GatewaySession {
     active: Arc<AtomicCell<bool>>,
     udp_stop_handle: Arc<Mutex<Option<UdpStopHandle>>>,
     device_signing_key: Arc<Mutex<Option<Arc<ed25519_dalek::SigningKey>>>>,
+    trusted_time: Arc<TrustedTimeState>,
     debug_watch: DebugWatch,
     stats: DataPlaneStats,
 }
@@ -285,6 +287,7 @@ pub struct GatewaySessions {
     device_signing_key: Arc<Mutex<Option<Arc<ed25519_dalek::SigningKey>>>>,
     rendezvous_explorer: Arc<Mutex<hrw::RendezvousExplorer>>,
     rendezvous_probe_cb: Arc<Mutex<Option<Arc<dyn Fn(Ipv4Addr, SocketAddr) + Send + Sync>>>>,
+    trusted_time: Arc<TrustedTimeState>,
     debug_watch: DebugWatch,
     stats: DataPlaneStats,
 }
@@ -294,6 +297,20 @@ impl GatewaySessions {
         current_device: Arc<AtomicCell<CurrentDeviceInfo>>,
         debug_watch: DebugWatch,
         stats: DataPlaneStats,
+    ) -> Self {
+        Self::new_with_trusted_time(
+            current_device,
+            debug_watch,
+            stats,
+            Arc::new(TrustedTimeState::in_memory()),
+        )
+    }
+
+    pub(crate) fn new_with_trusted_time(
+        current_device: Arc<AtomicCell<CurrentDeviceInfo>>,
+        debug_watch: DebugWatch,
+        stats: DataPlaneStats,
+        trusted_time: Arc<TrustedTimeState>,
     ) -> Self {
         Self {
             current_device,
@@ -311,9 +328,14 @@ impl GatewaySessions {
             device_signing_key: Arc::new(Mutex::new(None)),
             rendezvous_explorer: Arc::new(Mutex::new(hrw::RendezvousExplorer::default())),
             rendezvous_probe_cb: Arc::new(Mutex::new(None)),
+            trusted_time,
             debug_watch,
             stats,
         }
+    }
+
+    pub(super) fn now_logical_ms(&self) -> i64 {
+        self.trusted_time.now_unix_ms()
     }
 
     pub fn set_device_signing_key(&self, key: Arc<ed25519_dalek::SigningKey>) {

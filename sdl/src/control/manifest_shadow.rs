@@ -463,7 +463,11 @@ pub(super) fn validate_shadow_payload(
             "invalid manifest validity interval",
         ));
     }
-    if manifest.issued_at_unix_ms > scope.now_ms {
+    if manifest.issued_at_unix_ms
+        > scope
+            .now_ms
+            .saturating_add(crate::control::trusted_time::CLOCK_SKEW_TOLERANCE_MS)
+    {
         return Err(ShadowVerifyError::new(
             ShadowVerifyErrorKind::NotYetValid,
             "manifest issued_at is in the future",
@@ -866,6 +870,7 @@ impl ShadowCoordinator {
         control_origin: String,
         account_scope: String,
         request_pull: Arc<dyn Fn() -> bool + Send + Sync>,
+        trusted_time: Arc<crate::control::trusted_time::TrustedTimeState>,
     ) -> Self {
         let enabled = pilot_enabled();
         let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
@@ -898,6 +903,7 @@ impl ShadowCoordinator {
                     request_pull,
                     worker_diag,
                     worker_cb,
+                    trusted_time,
                 );
             })
         {
@@ -1112,6 +1118,7 @@ fn run_shadow_worker(
     request_pull: Arc<dyn Fn() -> bool + Send + Sync>,
     diag: Arc<RwLock<ManifestShadowDiagnostics>>,
     on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>>,
+    trusted_time: Arc<crate::control::trusted_time::TrustedTimeState>,
 ) {
     let mut state = WorkerState::new();
 
@@ -1167,7 +1174,7 @@ fn run_shadow_worker(
             &diag,
             &on_verified,
             load_pilot_env_config,
-            || i64::try_from(crate::handle::now_time()).ok(),
+            || Some(trusted_time.now_unix_ms()),
         );
     }
 }
@@ -4089,5 +4096,65 @@ mod tests {
         assert_eq!(callback_calls.load(Ordering::SeqCst), 4);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_future_skew_tolerance_5m_and_strict_expiry() {
+        let signing = SigningKey::from_bytes(&[0x77u8; 32]);
+        let mut trusted = BTreeMap::new();
+        trusted.insert("k1".to_string(), signing.verifying_key());
+        let inst = [0x22u8; 16];
+        let now_ms = 1_760_000_000_000i64;
+
+        let mut cfg = ManifestNetworkConfig::new();
+        cfg.virtual_gateway = u32::from(Ipv4Addr::new(10, 26, 0, 1));
+        cfg.virtual_netmask = u32::from(Ipv4Addr::new(255, 255, 255, 0));
+        let mut member = crate::proto::message::ManifestMember::new();
+        member.device_id = "dev-1".into();
+        member.name = "n1".into();
+        member.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 2));
+        member.device_pub_key = signing.verifying_key().to_bytes().to_vec();
+        member.authorized_until_unix_ms = now_ms + 86_400_000;
+        cfg.members.push(member);
+        let cfg_bytes = cfg.write_to_bytes().unwrap();
+
+        let make_wire = |issued_at: i64, expires_at: i64| {
+            let mut m = NetworkManifest::new();
+            m.schema_version = 1;
+            m.issuer = "ctrl-skew".into();
+            m.network_key = "g.ms.net".into();
+            m.network_instance_id = inst.to_vec();
+            m.revision = 1;
+            m.issuance_seq = 1;
+            m.issued_at_unix_ms = issued_at;
+            m.expires_at_unix_ms = expires_at;
+            m.config_payload = cfg_bytes.clone();
+            sign_manifest_wire(&signing, "k1", &m)
+        };
+
+        let scope = ShadowScope {
+            issuer: "ctrl-skew",
+            network_key: "g.ms.net",
+            instance_id: &inst,
+            now_ms,
+        };
+
+        // 1. Fresh manifest issued 3 minutes ahead of a 3m-slow offline clock -> ACCEPTED.
+        let wire_3m = make_wire(now_ms + 3 * 60_000, now_ms + 7 * 86_400_000);
+        assert!(stage_shadow_manifest(&wire_3m, &trusted, &scope, None).is_ok());
+
+        // 2. Manifest issued exactly 5 minutes ahead -> ACCEPTED.
+        let wire_5m = make_wire(now_ms + 5 * 60_000, now_ms + 7 * 86_400_000);
+        assert!(stage_shadow_manifest(&wire_5m, &trusted, &scope, None).is_ok());
+
+        // 3. Manifest issued 6 minutes ahead (> 5m tolerance) -> REJECTED as NotYetValid.
+        let wire_6m = make_wire(now_ms + 6 * 60_000, now_ms + 7 * 86_400_000);
+        let err = stage_shadow_manifest(&wire_6m, &trusted, &scope, None).unwrap_err();
+        assert_eq!(err.kind, ShadowVerifyErrorKind::NotYetValid);
+
+        // 4. Hard expiry keeps 0-second tolerance (`expires_at == now_ms`) -> REJECTED as Expired.
+        let wire_exp = make_wire(now_ms - 60_000, now_ms);
+        let err_exp = stage_shadow_manifest(&wire_exp, &trusted, &scope, None).unwrap_err();
+        assert_eq!(err_exp.kind, ShadowVerifyErrorKind::Expired);
     }
 }

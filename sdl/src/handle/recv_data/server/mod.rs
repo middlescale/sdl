@@ -173,6 +173,12 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
             }
             self.runtime
                 .control_session
+                .observe_control_response_time(
+                    crate::control::session::ControlClockSampleKind::Handshake,
+                    response.server_time_unix_ms,
+                );
+            self.runtime
+                .control_session
                 .set_negotiated_capabilities(&response.capabilities);
             self.runtime
                 .control_session

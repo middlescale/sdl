@@ -115,16 +115,23 @@ impl Sdl {
         let exit_node_route = ExitNodeRoute::new();
         let punch_coordinator = PunchCoordinator::new();
         let debug_watch = DebugWatch::default();
-        let gateway_sessions = GatewaySessions::new(
+        let trusted_time = Arc::new(
+            crate::control::trusted_time::TrustedTimeState::load_from_env(),
+        );
+        let gateway_sessions = GatewaySessions::new_with_trusted_time(
             current_device.clone(),
             debug_watch.clone(),
             data_plane_stats.clone(),
+            trusted_time.clone(),
         );
         gateway_sessions.set_device_signing_key(device_signing_key.clone());
         let peers = PeerSubsystem {
             table: Arc::new(RwLock::new(Default::default())),
             nat_info_map: Arc::new(RwLock::new(HashMap::with_capacity(16))),
-            crypto: Arc::new(PeerCryptoManager::new(16)),
+            crypto: Arc::new(PeerCryptoManager::new_with_trusted_time(
+                16,
+                trusted_time.clone(),
+            )),
             probe_tracker: Arc::new(crate::util::PeerProbeTracker::new(16)),
         };
         let negotiated_capabilities = Arc::new(RwLock::new(HashSet::new()));
@@ -146,6 +153,7 @@ impl Sdl {
             data_plane_stats.clone(),
             nat_test.clone(),
             negotiated_capabilities.clone(),
+            trusted_time.clone(),
         );
         {
             let control_session = control_session.clone();
@@ -246,9 +254,7 @@ impl Sdl {
                     manifest_authority: Arc::new(RwLock::new(
                         crate::control::manifest_authority::ManifestAuthorityState::load_from_env(),
                     )),
-                    trusted_time: Arc::new(
-                        crate::control::trusted_time::TrustedTimeState::load_from_env(),
-                    ),
+                    trusted_time: trusted_time.clone(),
                     peer_handshake: Arc::new(
                         crate::data_plane::peer_handshake::PeerHandshakeManager::new(
                             device_signing_key.clone(),
@@ -346,7 +352,7 @@ impl Sdl {
                             break;
                         }
                         let now = std::time::Instant::now();
-                        let now_ms = crate::handle::now_time() as i64;
+                        let now_ms = runtime.state.trusted_time.now_unix_ms();
                         let control_online = runtime.control_session.is_control_online();
                         // 1. Poll ManifestSyncCoordinator (peer 1.5s budget cutoff, 10s urgent bucket refill).
                         let sync_actions = runtime
@@ -864,6 +870,10 @@ impl Sdl {
         &self,
     ) -> crate::control::sync_scheduler::ControlSyncStatusSnapshot {
         self.runtime.control_session.control_sync_status_snapshot()
+    }
+
+    pub fn clock_diagnostics_snapshot(&self) -> crate::control::ClockDiagnostics {
+        self.runtime.state.trusted_time.diagnostics()
     }
 
     pub fn manifest_sync_stats_snapshot(

@@ -9,8 +9,8 @@ use std::{io, thread};
 use crossbeam_utils::atomic::AtomicCell;
 use parking_lot::Mutex;
 
+use crate::control::trusted_time::TrustedTimeState;
 use crate::data_plane::stats::DataPlaneStats;
-use crate::handle::now_time;
 use crate::proto::message::{GatewayAccessGrant, GatewayChannelKind};
 use crate::protocol::{service_packet, NetPacket, Protocol};
 use crate::transport::gateway_udp_channel::GatewayUdpChannel;
@@ -57,6 +57,15 @@ impl GatewaySession {
         self
     }
 
+    pub(super) fn with_trusted_time(mut self, trusted_time: Arc<TrustedTimeState>) -> Self {
+        self.trusted_time = trusted_time;
+        self
+    }
+
+    pub(super) fn now_logical_ms(&self) -> i64 {
+        self.trusted_time.now_unix_ms()
+    }
+
     pub(super) fn new_quic(
         endpoint: SocketAddr,
         debug_watch: DebugWatch,
@@ -70,6 +79,7 @@ impl GatewaySession {
             active: Arc::new(AtomicCell::new(false)),
             udp_stop_handle: Arc::new(Mutex::new(None)),
             device_signing_key: Arc::new(Mutex::new(None)),
+            trusted_time: Arc::new(TrustedTimeState::in_memory()),
             debug_watch,
             stats,
         }
@@ -100,6 +110,7 @@ impl GatewaySession {
             active: Arc::new(AtomicCell::new(false)),
             udp_stop_handle: Arc::new(Mutex::new(None)),
             device_signing_key: Arc::new(Mutex::new(None)),
+            trusted_time: Arc::new(TrustedTimeState::in_memory()),
             debug_watch,
             stats,
         })
@@ -120,6 +131,7 @@ impl GatewaySession {
             active: Arc::new(AtomicCell::new(false)),
             udp_stop_handle: Arc::new(Mutex::new(None)),
             device_signing_key: Arc::new(Mutex::new(None)),
+            trusted_time: Arc::new(TrustedTimeState::in_memory()),
             debug_watch,
             stats,
         }
@@ -187,7 +199,7 @@ impl GatewaySession {
 
     fn relay_ingress_available(&self) -> bool {
         let state = self.state.lock();
-        if !state.is_available(now_time() as i64) {
+        if !state.is_available(self.now_logical_ms()) {
             return false;
         }
         let generation = match &self.channel {
@@ -327,6 +339,7 @@ impl GatewaySession {
             active: Arc::new(AtomicCell::new(false)),
             udp_stop_handle: Arc::new(Mutex::new(None)),
             device_signing_key: self.device_signing_key.clone(),
+            trusted_time: self.trusted_time.clone(),
             debug_watch: self.debug_watch.clone(),
             stats: self.stats.clone(),
         })
@@ -340,7 +353,7 @@ impl GatewaySession {
         self.reconcile_stream_authentication();
         {
             let state = self.state.lock();
-            let now_ms = now_time() as i64;
+            let now_ms = self.now_logical_ms();
             let expire_unix_ms = state
                 .grace_expire_unix_ms
                 .max(state.lease_expire_unix_ms)

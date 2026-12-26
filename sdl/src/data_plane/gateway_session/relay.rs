@@ -155,7 +155,7 @@ impl GatewaySessions {
     /// Returns up to 2 HRW-ordered authorized UDP gateway endpoints that advertise
     /// `gateway_observed_addr_v1` for real P2P UDP socket probing.
     pub fn observed_addr_udp_targets(&self) -> Vec<SocketAddr> {
-        let now_ms = now_time() as i64;
+        let now_ms = self.now_logical_ms();
         let candidates: Vec<_> = self
             .build_rendezvous_candidates(&self.session_snapshot(), Instant::now())
             .into_iter()
@@ -422,11 +422,14 @@ impl GatewaySessions {
         let Some(peer_identity) = peer_identity else {
             return;
         };
-        let now_ms = now_time() as i64;
+        let now_ms = self.now_logical_ms();
         let epoch = {
             let mut probes = self.peer_relay_probes.lock();
             let probe = probes.entry(peer_ip).or_default();
-            if now_ms - probe.last_sent_unix_ms < PEER_RELAY_PROBE_INTERVAL_MS {
+            if probe.last_sent_unix_ms > 0
+                && now_ms >= probe.last_sent_unix_ms
+                && now_ms - probe.last_sent_unix_ms < PEER_RELAY_PROBE_INTERVAL_MS
+            {
                 return;
             }
             if probe.last_sent_unix_ms > probe.last_reply_unix_ms {
@@ -492,7 +495,7 @@ impl GatewaySessions {
         if probe.epoch != epoch {
             return false;
         }
-        probe.last_reply_unix_ms = now_time() as i64;
+        probe.last_reply_unix_ms = self.now_logical_ms();
         probe.consecutive_failures = 0;
         true
     }
@@ -501,7 +504,7 @@ impl GatewaySessions {
         if self.is_gateway_addr(endpoint.addr) {
             self.peer_relay_receives
                 .lock()
-                .insert(peer_ip, now_time() as i64);
+                .insert(peer_ip, self.now_logical_ms());
         }
     }
 

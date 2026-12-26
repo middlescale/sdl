@@ -10,6 +10,11 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         let response = RegistrationResponse::parse_from_bytes(net_packet.payload())
             .map_err(|e| io::Error::other(format!("RegistrationResponse {:?}", e)))?;
         if response.error_code != 0 {
+            self.runtime
+                .control_session
+                .discard_control_response_time(
+                    crate::control::session::ControlClockSampleKind::Registration,
+                );
             let reason = if response.error_message.is_empty() {
                 "registration rejected by control".to_string()
             } else {
@@ -70,6 +75,12 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         let virtual_ip = Ipv4Addr::from(response.virtual_ip);
         let virtual_netmask = Ipv4Addr::from(response.virtual_netmask);
         let virtual_gateway = Ipv4Addr::from(response.virtual_gateway);
+        self.runtime
+            .control_session
+            .observe_control_response_time(
+                crate::control::session::ControlClockSampleKind::Registration,
+                response.server_time_unix_ms,
+            );
         let register_info = RegisterInfo::new(virtual_ip, virtual_netmask, virtual_gateway);
         log::info!("注册成功：{:?}", register_info);
         let shadow_observation = self.runtime.control_session.shadow_enabled().then(|| {

@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
-use crate::handle::now_time;
 use crate::proto::message::{GatewayAccessGrant, GatewayChannelKind};
 use crate::transport::gateway_udp_envelope::CAPABILITY_GATEWAY_UDP_V2;
 
@@ -172,7 +171,9 @@ impl GatewaySessions {
                             self.debug_watch.clone(),
                             self.stats.clone(),
                         ) {
-                            Ok(session) => session.with_device_signing_key(self.device_signing_key.clone()),
+                            Ok(session) => session
+                                .with_device_signing_key(self.device_signing_key.clone())
+                                .with_trusted_time(self.trusted_time.clone()),
                             Err(e) => {
                                 log::warn!(
                                     "create udp gateway session failed {}: {:?}",
@@ -193,13 +194,15 @@ impl GatewaySessions {
                         self.debug_watch.clone(),
                         self.stats.clone(),
                     )
-                    .with_device_signing_key(self.device_signing_key.clone()),
+                    .with_device_signing_key(self.device_signing_key.clone())
+                    .with_trusted_time(self.trusted_time.clone()),
                     _ => GatewaySession::new_quic(
                         endpoint,
                         self.debug_watch.clone(),
                         self.stats.clone(),
                     )
-                    .with_device_signing_key(self.device_signing_key.clone()),
+                    .with_device_signing_key(self.device_signing_key.clone())
+                    .with_trusted_time(self.trusted_time.clone()),
                 };
                 registry.install_session(created.clone());
                 created
@@ -313,7 +316,7 @@ impl GatewaySessions {
     }
 
     pub fn mark_refresh_requested(&self) {
-        self.refresh_requested_at_ms.store(now_time() as i64);
+        self.refresh_requested_at_ms.store(self.now_logical_ms());
     }
 
     pub fn last_refresh_requested_at_ms(&self) -> i64 {
