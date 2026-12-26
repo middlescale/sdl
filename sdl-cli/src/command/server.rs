@@ -767,6 +767,8 @@ mod tests {
                     clock_offset_ms: None,
                     clock_source: None,
                     clock_anchor_age_secs: None,
+                    upgrade_required: None,
+                    upgrade_required_detail: None,
                     gateway_last_error_kind: None,
                     gateway_last_error_at_unix_ms: 0,
                     gateway_error_count: 0,

@@ -21,7 +21,14 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 response.error_message.clone()
             };
             let error_reason = response.error_reason.enum_value_or_default();
-            let error_type = if registration_error_is_auth_pending(error_reason, &reason) {
+            let upgrade_required =
+                registration_error_is_upgrade_required(response.error_code, error_reason, &reason);
+            let error_type = if upgrade_required {
+                self.runtime
+                    .control_session
+                    .record_upgrade_required(reason.clone());
+                ErrorType::UpgradeRequired
+            } else if registration_error_is_auth_pending(error_reason, &reason) {
                 ErrorType::AuthPending
             } else {
                 // Keep fixed-IP conflicts visible without stopping the runtime
@@ -36,6 +43,14 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     &reason,
                 ),
             ));
+            if upgrade_required {
+                log::error!(
+                    "registration rejected: client upgrade required (code={}, reason={}); entering long reconnect backoff",
+                    response.error_code,
+                    reason
+                );
+                return Ok(());
+            }
             if should_retry_registration_with_fresh_handshake(
                 response.error_code,
                 error_reason,
@@ -83,6 +98,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             );
         let register_info = RegisterInfo::new(virtual_ip, virtual_netmask, virtual_gateway);
         log::info!("注册成功：{:?}", register_info);
+        self.runtime.control_session.clear_upgrade_required();
         let shadow_observation = self.runtime.control_session.shadow_enabled().then(|| {
             let dns_profile = response.dns_profile.as_ref().map(|profile| DnsProfile {
                 servers: profile.servers.clone(),
@@ -337,11 +353,31 @@ pub(super) fn should_refresh_gateway_grant_after_registration(
     was_offline && !registration_has_gateway_grant
 }
 
+pub(super) fn registration_error_is_upgrade_required(
+    error_code: u32,
+    error_reason: RegistrationErrorReason,
+    reason: &str,
+) -> bool {
+    if error_code == 426 {
+        return true;
+    }
+    if error_reason
+        != RegistrationErrorReason::REGISTRATION_ERROR_REASON_MISSING_HANDSHAKE_CAPABILITY
+    {
+        return false;
+    }
+    let lowered = reason.trim().to_ascii_lowercase();
+    lowered.contains("upgrade required") || lowered.contains("missing required capabilities")
+}
+
 pub(super) fn should_retry_registration_with_fresh_handshake(
     error_code: u32,
     error_reason: RegistrationErrorReason,
     reason: &str,
 ) -> bool {
+    if registration_error_is_upgrade_required(error_code, error_reason, reason) {
+        return false;
+    }
     if error_reason
         == RegistrationErrorReason::REGISTRATION_ERROR_REASON_MISSING_HANDSHAKE_CAPABILITY
     {
@@ -438,6 +474,25 @@ mod tests {
         assert!(!registration_error_is_auth_pending(
             RegistrationErrorReason::REGISTRATION_ERROR_REASON_INTERNAL,
             "address exhausted"
+        ));
+    }
+
+    #[test]
+    fn upgrade_required_registration_rejection_does_not_retry_fresh_handshake() {
+        assert!(registration_error_is_upgrade_required(
+            426,
+            RegistrationErrorReason::REGISTRATION_ERROR_REASON_MISSING_HANDSHAKE_CAPABILITY,
+            "client upgrade required: missing required capabilities [noise_only_peer_crypto_v1]"
+        ));
+        assert!(!should_retry_registration_with_fresh_handshake(
+            426,
+            RegistrationErrorReason::REGISTRATION_ERROR_REASON_MISSING_HANDSHAKE_CAPABILITY,
+            "client upgrade required: missing required capabilities [noise_only_peer_crypto_v1]"
+        ));
+        assert!(!registration_error_is_upgrade_required(
+            1999,
+            RegistrationErrorReason::REGISTRATION_ERROR_REASON_MISSING_HANDSHAKE_CAPABILITY,
+            "client 203.0.113.10:443 missing required handshake capability \"udp_endpoint_report_v1\""
         ));
     }
 }

@@ -843,38 +843,50 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             .nat_info_map
             .write()
             .retain(|vip, _| active_vips.contains(vip) && !reset_vips.contains(vip));
-        let mut peer_session_ciphers = std::collections::HashMap::with_capacity(ip_list.len());
-        let local_online_session_key = self.runtime.state.peers.crypto.online_session_key();
-        for peer_info in &ip_list {
-            let Some(local_online_session_key) = local_online_session_key.as_ref() else {
-                log::warn!("missing local online session key, skip deriving peer session ciphers");
-                break;
-            };
-            match crate::util::derive_peer_session_key(
-                local_online_session_key,
-                &peer_info.online_kx_pub,
-                &self.runtime.config.token,
-            )
-            .and_then(crate::cipher::Cipher::new_key)
-            {
-                Ok(cipher) => {
-                    peer_session_ciphers.insert(peer_info.identity(), cipher);
-                }
-                Err(err) => {
-                    log::warn!(
-                        "derive peer session cipher failed peer={} device_id={} err={:?}",
-                        peer_info.virtual_ip,
-                        peer_info.device_id,
-                        err
-                    );
+        // P5-01 (`noise_only_peer_crypto_v1`): in authoritative manifest mode with
+        // Noise_XX negotiated, peer data-plane ciphers are established exclusively
+        // by Phase 2 Noise_XX handshakes. Never derive legacy online_kx_pub keys
+        // or call `rotate_peer_session_ciphers`, which would wipe active Noise_XX
+        // ciphers when Control stops distributing `DeviceInfo.online_kx_pub`.
+        let skip_legacy_online_kx = self.runtime.state.manifest_authority.read().is_enabled()
+            && self
+                .runtime
+                .control_session
+                .peer_handshake_noise_xx_negotiated();
+        if !skip_legacy_online_kx {
+            let mut peer_session_ciphers = std::collections::HashMap::with_capacity(ip_list.len());
+            let local_online_session_key = self.runtime.state.peers.crypto.online_session_key();
+            for peer_info in &ip_list {
+                let Some(local_online_session_key) = local_online_session_key.as_ref() else {
+                    log::warn!("missing local online session key, skip deriving peer session ciphers");
+                    break;
+                };
+                match crate::util::derive_peer_session_key(
+                    local_online_session_key,
+                    &peer_info.online_kx_pub,
+                    &self.runtime.config.token,
+                )
+                .and_then(crate::cipher::Cipher::new_key)
+                {
+                    Ok(cipher) => {
+                        peer_session_ciphers.insert(peer_info.identity(), cipher);
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "derive peer session cipher failed peer={} device_id={} err={:?}",
+                            peer_info.virtual_ip,
+                            peer_info.device_id,
+                            err
+                        );
+                    }
                 }
             }
+            self.runtime
+                .state
+                .peers
+                .crypto
+                .rotate_peer_session_ciphers(peer_session_ciphers);
         }
-        self.runtime
-            .state
-            .peers
-            .crypto
-            .rotate_peer_session_ciphers(peer_session_ciphers);
         self.runtime
             .state
             .peers
@@ -2306,6 +2318,124 @@ pub(in crate::handle::recv_data) mod tests {
                 .load(Ordering::Relaxed),
             5
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authority_noise_only_mode_preserves_noise_ciphers_when_online_kx_pub_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-noise-only-empty-online-kx-{}-{}",
+            std::process::id(),
+            crate::handle::now_time()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let self_pub = vec![0x11u8; 32];
+        let peer_pub = vec![0x22u8; 32];
+        let peer_vip = Ipv4Addr::new(10, 26, 0, 3);
+        let pin = serde_json::json!({
+            "version": 1,
+            "enabled": true,
+            "issuer": "ctrl-test",
+            "network_key": "sales.ms.net",
+            "network_instance_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revision_floor": 1,
+            "issuance_seq_floor": 1,
+        });
+        crate::util::private_files::write_private(
+            &dir.join("manifest-authority-state.json"),
+            &serde_json::to_vec(&pin).unwrap(),
+        )
+        .unwrap();
+
+        let handler = build_test_handler(
+            "dev-self",
+            self_pub,
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        handler.runtime.control_session.set_negotiated_capabilities(&[
+            crate::control::manifest_shadow::MANIFEST_SHADOW_CAPABILITY.to_string(),
+            crate::control::manifest_authority::MANIFEST_AUTHORITY_CAPABILITY.to_string(),
+            crate::data_plane::peer_handshake::PEER_HANDSHAKE_NOISE_XX_CAPABILITY.to_string(),
+            crate::data_plane::peer_handshake::NOISE_ONLY_PEER_CRYPTO_CAPABILITY.to_string(),
+        ]);
+        assert!(handler.runtime.state.manifest_authority.read().is_enabled());
+        assert!(handler
+            .runtime
+            .control_session
+            .peer_handshake_noise_xx_negotiated());
+
+        // Install an established Phase 2 Noise_XX session cipher with hard deadline for peer_pub.
+        let peer_id = crate::core::PeerIdentity::from_device_public_key(&peer_pub);
+        let noise_key = [0x99u8; 32];
+        let noise_cipher = crate::cipher::Cipher::new_key(noise_key).unwrap();
+        let now_ms = crate::handle::now_time() as i64;
+        let hard_deadline = now_ms + 3_600_000;
+        handler
+            .runtime
+            .state
+            .peers
+            .crypto
+            .install_peer_session_cipher_with_deadline(peer_id, noise_cipher, Some(hard_deadline));
+        assert!(handler
+            .runtime
+            .state
+            .peers
+            .crypto
+            .current_cipher(&peer_id)
+            .is_ok());
+
+        // Deliver a DeviceListUpdate with EMPTY `online_kx_pub` (as Phase 5 ModernOnly Control does).
+        let peer_info = PeerInfo::new(
+            peer_vip,
+            "peer-1".to_string(),
+            0, // Online
+            "dev-peer".to_string(),
+            peer_pub,
+            Vec::new(), // empty online_kx_pub!
+            ChannelMode::CHANNEL_MODE_AUTO,
+            false,
+            false,
+            false,
+        );
+        handler.set_device_info_list(DeviceListUpdate {
+            previous_peers: HashMap::new(),
+            ip_list: vec![peer_info],
+        });
+
+        // The active Noise_XX cipher MUST remain installed and functional (NOT rotated into previous_ciphers)!
+        let retained_cipher = handler
+            .runtime
+            .state
+            .peers
+            .crypto
+            .current_cipher(&peer_id)
+            .expect("Noise_XX current cipher must be preserved when online_kx_pub is empty");
+        assert!(
+            handler
+                .runtime
+                .state
+                .peers
+                .crypto
+                .current_cipher_at(&peer_id, hard_deadline - 1_000, std::time::Instant::now())
+                .is_ok(),
+            "Noise_XX cipher hard deadline must remain valid"
+        );
+        assert!(
+            handler
+                .runtime
+                .state
+                .peers
+                .crypto
+                .current_cipher_at(&peer_id, hard_deadline + 1_000, std::time::Instant::now())
+                .is_err(),
+            "Noise_XX cipher hard deadline must remain enforced"
+        );
+        let _ = retained_cipher;
 
         let _ = std::fs::remove_dir_all(&dir);
     }

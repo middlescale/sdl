@@ -41,6 +41,10 @@ pub struct Info {
     pub clock_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_anchor_age_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_required_detail: Option<String>,
     pub name: String,
     pub runtime_name: String,
     pub runtime_status: String,

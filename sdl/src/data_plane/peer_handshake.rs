@@ -22,6 +22,7 @@ use crate::data_plane::manifest_reassembly::{
 use crate::proto::message::ManifestMember;
 
 pub const PEER_HANDSHAKE_NOISE_XX_CAPABILITY: &str = "peer_handshake_noise_xx_v1";
+pub const NOISE_ONLY_PEER_CRYPTO_CAPABILITY: &str = "noise_only_peer_crypto_v1";
 pub const PEER_CAP_PUNCH_COORD_V1: u32 = 1 << 0;
 pub const PEER_CAP_MANIFEST_SYNC_V1: u32 = 1 << 1;
 const LOCAL_PEER_CAPABILITIES: u32 = PEER_CAP_PUNCH_COORD_V1 | PEER_CAP_MANIFEST_SYNC_V1;

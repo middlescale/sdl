@@ -876,6 +876,10 @@ impl Sdl {
         self.runtime.state.trusted_time.diagnostics()
     }
 
+    pub fn upgrade_required_status(&self) -> Option<String> {
+        self.runtime.control_session.upgrade_required_status()
+    }
+
     pub fn manifest_sync_stats_snapshot(
         &self,
     ) -> crate::control::manifest_sync::ManifestSyncStatsSnapshot {

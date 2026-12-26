@@ -491,6 +491,8 @@ pub(crate) fn command_info_from_state(
     let earliest_impact = sync_status
         .earliest_hard_deadline_impact
         .map(|s| s.as_str().to_string());
+    let upgrade_required_detail = sdl.upgrade_required_status();
+    let upgrade_required = Some(upgrade_required_detail.is_some());
     Info {
         control_traffic: Some(sdl.control_traffic_snapshot()),
         manifest_shadow: sdl.manifest_shadow_snapshot(),
@@ -513,6 +515,8 @@ pub(crate) fn command_info_from_state(
         clock_offset_ms: Some(clock_diag.offset_ms),
         clock_source: Some(clock_diag.source.as_str().to_string()),
         clock_anchor_age_secs: clock_diag.anchor_age_secs,
+        upgrade_required,
+        upgrade_required_detail,
         name,
         runtime_name,
         runtime_status: runtime_status_label(&service_state),

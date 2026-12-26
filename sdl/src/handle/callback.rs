@@ -155,6 +155,7 @@ pub enum ErrorType {
     LocalIpExists,
     FailedToCreateDevice,
     AuthPending,
+    UpgradeRequired,
     Warn,
     Unknown,
 }
@@ -169,6 +170,7 @@ impl Into<u8> for ErrorType {
             ErrorType::InvalidIp => 5,
             ErrorType::LocalIpExists => 6,
             ErrorType::AuthPending => 7,
+            ErrorType::UpgradeRequired => 8,
             ErrorType::FailedToCreateDevice => 101,
             ErrorType::Warn => 102,
             ErrorType::Unknown => 255,

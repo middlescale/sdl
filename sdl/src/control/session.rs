@@ -48,6 +48,8 @@ const DEVICE_AUTH_CHALLENGE_EXPIRED_RETRY_COOLDOWN: Duration = Duration::from_se
 const GATEWAY_GRANT_REFRESH_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 const CONTROL_RECONNECT_INITIAL_DELAY: Duration = Duration::from_secs(5);
 const CONTROL_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
+const UPGRADE_REQUIRED_INITIAL_BACKOFF: Duration = Duration::from_secs(300);
+const UPGRADE_REQUIRED_MAX_BACKOFF: Duration = Duration::from_secs(1800);
 const CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const CONTROL_UNANSWERED_HEARTBEATS_BEFORE_RECONNECT: u32 = 5;
 
@@ -214,6 +216,9 @@ pub struct ControlSession {
     on_control_dial_failed: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     wake_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     pending_manifest_pull_after_connect: Arc<AtomicBool>,
+    upgrade_required_reason: Arc<RwLock<Option<String>>>,
+    upgrade_required_attempts: Arc<std::sync::atomic::AtomicU32>,
+    upgrade_required_backoff_until_ms: Arc<AtomicU64>,
 }
 
 impl ControlSession {
@@ -302,6 +307,9 @@ impl ControlSession {
             on_control_dial_failed: Arc::new(RwLock::new(None)),
             wake_tx: Arc::new(Mutex::new(None)),
             pending_manifest_pull_after_connect: Arc::new(AtomicBool::new(false)),
+            upgrade_required_reason: Arc::new(RwLock::new(None)),
+            upgrade_required_attempts: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            upgrade_required_backoff_until_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -871,11 +879,55 @@ impl ControlSession {
     }
 
     fn reconnect_delay(&self) -> Duration {
+        let now_mono = self.sync_clock.now_mono_ms();
+        let upgrade_until = self
+            .upgrade_required_backoff_until_ms
+            .load(Ordering::Relaxed);
+        if upgrade_until > now_mono {
+            let remaining_ms = upgrade_until
+                .saturating_sub(now_mono)
+                .min(UPGRADE_REQUIRED_MAX_BACKOFF.as_millis() as u64);
+            return Duration::from_millis(remaining_ms);
+        }
         control_reconnect_delay(
             self.reconnect_failure_count.load(Ordering::Relaxed),
             CONTROL_RECONNECT_INITIAL_DELAY,
             CONTROL_RECONNECT_MAX_DELAY,
         )
+    }
+
+    pub(crate) fn record_upgrade_required(&self, detail: String) {
+        let attempt = self
+            .upgrade_required_attempts
+            .fetch_add(1, Ordering::Relaxed);
+        let backoff = control_reconnect_delay(
+            attempt,
+            UPGRADE_REQUIRED_INITIAL_BACKOFF,
+            UPGRADE_REQUIRED_MAX_BACKOFF,
+        );
+        let now_mono = self.sync_clock.now_mono_ms();
+        self.upgrade_required_backoff_until_ms.store(
+            now_mono.saturating_add(backoff.as_millis() as u64),
+            Ordering::Relaxed,
+        );
+        *self.upgrade_required_reason.write() = Some(detail);
+        // Drop the rejected control connection so the run loop sleeps for the
+        // long upgrade-required backoff instead of keeping an unusable stream.
+        let _ = self.force_reconnect_without_callback(format!(
+            "control registration requires client upgrade; deferring next check by {}s",
+            backoff.as_secs()
+        ));
+    }
+
+    pub(crate) fn clear_upgrade_required(&self) {
+        self.upgrade_required_attempts.store(0, Ordering::Relaxed);
+        self.upgrade_required_backoff_until_ms
+            .store(0, Ordering::Relaxed);
+        *self.upgrade_required_reason.write() = None;
+    }
+
+    pub fn upgrade_required_status(&self) -> Option<String> {
+        self.upgrade_required_reason.read().clone()
     }
 
     fn mark_control_disconnected<Call: SdlCallback>(&self, call: &Call, reason: String) {
@@ -1357,6 +1409,15 @@ impl ControlSession {
             && self.has_capability(super::manifest_authority::MANIFEST_AUTHORITY_CAPABILITY)
     }
 
+    pub(crate) fn peer_handshake_noise_xx_negotiated(&self) -> bool {
+        self.has_capability(crate::data_plane::peer_handshake::PEER_HANDSHAKE_NOISE_XX_CAPABILITY)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn noise_only_peer_crypto_negotiated(&self) -> bool {
+        self.has_capability(crate::data_plane::peer_handshake::NOISE_ONLY_PEER_CRYPTO_CAPABILITY)
+    }
+
     pub(crate) fn set_on_verified_manifest(
         &self,
         cb: super::manifest_shadow::VerifiedManifestCallback,
@@ -1727,6 +1788,14 @@ fn handshake_request_packet() -> io::Result<NetPacket<Vec<u8>>> {
         request
             .capabilities
             .push(crate::data_plane::peer_handshake::PEER_HANDSHAKE_NOISE_XX_CAPABILITY.into());
+        let disable_noise_only_cap = std::env::var("SDL_TEST_DISABLE_NOISE_ONLY_CRYPTO_CAP")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        if !disable_noise_only_cap {
+            request
+                .capabilities
+                .push(crate::data_plane::peer_handshake::NOISE_ONLY_PEER_CRYPTO_CAPABILITY.into());
+        }
     }
     let legacy_caps_override = std::env::var("SDL_TEST_DISABLE_ONDEMAND_CAP")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))

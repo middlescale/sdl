@@ -161,14 +161,19 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
             let response = HandshakeResponse::parse_from_bytes(net_packet.payload())
                 .map_err(|e| anyhow!("HandshakeResponse {:?}", e))?;
             log::info!("握手响应:{:?},{}", endpoint, response);
-            if !response
+            let has_udp_endpoint_cap = response
                 .capabilities
                 .iter()
-                .any(|item| item == CAPABILITY_UDP_ENDPOINT_REPORT_V1)
-            {
+                .any(|item| item == CAPABILITY_UDP_ENDPOINT_REPORT_V1);
+            let has_authority_cap = response
+                .capabilities
+                .iter()
+                .any(|item| item == crate::control::manifest_authority::MANIFEST_AUTHORITY_CAPABILITY);
+            if !has_udp_endpoint_cap && !has_authority_cap {
                 return Err(anyhow!(
-                    "control missing required capability {}",
-                    CAPABILITY_UDP_ENDPOINT_REPORT_V1
+                    "control missing required capability {} or {}",
+                    CAPABILITY_UDP_ENDPOINT_REPORT_V1,
+                    crate::control::manifest_authority::MANIFEST_AUTHORITY_CAPABILITY
                 ));
             }
             self.runtime
