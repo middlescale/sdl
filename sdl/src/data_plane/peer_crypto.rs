@@ -9,7 +9,6 @@ use crate::cipher::Cipher;
 use crate::control::trusted_time::TrustedTimeState;
 use crate::core::PeerIdentity;
 use crate::protocol::NetPacket;
-use crate::util::OnlineSessionKeyMaterial;
 
 const PEER_SESSION_CIPHER_GRACE_WINDOW: Duration = Duration::from_secs(30);
 
@@ -68,7 +67,6 @@ impl PreviousPeerCipher {
 }
 
 pub struct PeerCryptoManager {
-    online_session_key: RwLock<Option<OnlineSessionKeyMaterial>>,
     current_ciphers: RwLock<HashMap<PeerIdentity, Cipher>>,
     current_hard_deadlines: RwLock<HashMap<PeerIdentity, SessionHardDeadline>>,
     previous_ciphers: RwLock<HashMap<PeerIdentity, PreviousPeerCipher>>,
@@ -85,27 +83,11 @@ impl PeerCryptoManager {
         trusted_time: Arc<TrustedTimeState>,
     ) -> Self {
         Self {
-            online_session_key: RwLock::new(None),
             current_ciphers: RwLock::new(HashMap::with_capacity(capacity)),
             current_hard_deadlines: RwLock::new(HashMap::with_capacity(capacity)),
             previous_ciphers: RwLock::new(HashMap::with_capacity(capacity)),
             trusted_time,
         }
-    }
-
-    pub fn online_session_key(&self) -> Option<OnlineSessionKeyMaterial> {
-        self.online_session_key.read().clone()
-    }
-
-    pub fn ensure_online_session_key(&self) -> OnlineSessionKeyMaterial {
-        let mut guard = self.online_session_key.write();
-        guard
-            .get_or_insert_with(OnlineSessionKeyMaterial::generate)
-            .clone()
-    }
-
-    pub fn clear_online_session_key(&self) {
-        *self.online_session_key.write() = None;
     }
 
     pub fn clear_peer_session_ciphers(&self) {
@@ -115,7 +97,6 @@ impl PeerCryptoManager {
     }
 
     pub fn clear_all(&self) {
-        self.clear_online_session_key();
         self.clear_peer_session_ciphers();
     }
 
@@ -208,29 +189,6 @@ impl PeerCryptoManager {
         net_packet.buffer_mut().copy_from_slice(&original);
         current_cipher.decrypt_ipv4(net_packet)?;
         Ok(())
-    }
-
-    pub fn rotate_peer_session_ciphers(&self, next: HashMap<PeerIdentity, Cipher>) {
-        let now_instant = Instant::now();
-        let grace_until = now_instant + PEER_SESSION_CIPHER_GRACE_WINDOW;
-        let mut current = self.current_ciphers.write();
-        let mut cur_dl = self.current_hard_deadlines.write();
-        let mut previous = self.previous_ciphers.write();
-        let old_current = std::mem::take(&mut *current);
-        let mut old_deadlines = std::mem::take(&mut *cur_dl);
-        previous.clear();
-        for (peer_id, cipher) in old_current {
-            let hard_deadline = old_deadlines.remove(&peer_id);
-            previous.insert(
-                peer_id,
-                PreviousPeerCipher {
-                    cipher,
-                    grace_until,
-                    hard_deadline,
-                },
-            );
-        }
-        *current = next;
     }
 
     /// Returns peers whose current session cipher has entered the proactive
@@ -335,7 +293,6 @@ impl PeerCryptoManager {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::net::Ipv4Addr;
 
     use crate::core::PeerIdentity;
@@ -368,43 +325,16 @@ mod tests {
     }
 
     #[test]
-    fn online_session_key_is_reused_until_cleared() {
-        let manager = PeerCryptoManager::new(4);
-
-        let first = manager.ensure_online_session_key();
-        let second = manager.ensure_online_session_key();
-        assert_eq!(first, second);
-
-        manager.clear_online_session_key();
-        let third = manager.ensure_online_session_key();
-        assert_ne!(first.public_key(), third.public_key());
-    }
-
-    #[test]
-    fn rotate_keeps_sending_with_current_cipher() {
-        let peer = peer_identity(9);
-        let manager = PeerCryptoManager::new(1);
-
-        manager.rotate_peer_session_ciphers(HashMap::from([(peer.clone(), test_cipher(1))]));
-        manager.rotate_peer_session_ciphers(HashMap::from([(peer.clone(), test_cipher(2))]));
-
-        assert_eq!(
-            manager.current_cipher(&peer).unwrap().key().unwrap(),
-            manager.current_cipher(&peer).unwrap().key().unwrap()
-        );
-    }
-
-    #[test]
-    fn decrypt_uses_previous_cipher_within_grace_window() {
+    fn install_replaces_current_and_keeps_previous_for_grace_decrypt() {
         let peer = peer_identity(9);
         let manager = PeerCryptoManager::new(1);
         let payload = b"hello-peer";
 
-        manager.rotate_peer_session_ciphers(HashMap::from([(peer.clone(), test_cipher(1))]));
+        manager.install_peer_session_cipher_with_deadline(peer.clone(), test_cipher(1), None);
         let old_cipher = manager.current_cipher(&peer).unwrap();
         let mut packet = encrypted_packet(&old_cipher, payload);
 
-        manager.rotate_peer_session_ciphers(HashMap::from([(peer.clone(), test_cipher(2))]));
+        manager.install_peer_session_cipher_with_deadline(peer.clone(), test_cipher(2), None);
 
         manager.decrypt_ipv4(&peer, &mut packet).unwrap();
         assert_eq!(packet.payload(), payload);
@@ -416,11 +346,9 @@ mod tests {
         let peer = peer_identity(9);
         let manager = PeerCryptoManager::new(1);
 
-        manager.ensure_online_session_key();
-        manager.rotate_peer_session_ciphers(HashMap::from([(peer.clone(), test_cipher(1))]));
+        manager.install_peer_session_cipher_with_deadline(peer.clone(), test_cipher(1), None);
         manager.clear_all();
 
-        assert!(manager.online_session_key().is_none());
         assert!(manager.current_cipher(&peer).is_err());
         assert!(manager.previous_cipher(&peer).is_err());
         assert!(!manager.is_grace_active());
@@ -432,10 +360,8 @@ mod tests {
         let peer2 = peer_identity(10);
         let manager = PeerCryptoManager::new(2);
 
-        manager.rotate_peer_session_ciphers(HashMap::from([
-            (peer1.clone(), test_cipher(1)),
-            (peer2.clone(), test_cipher(2)),
-        ]));
+        manager.install_peer_session_cipher_with_deadline(peer1.clone(), test_cipher(1), None);
+        manager.install_peer_session_cipher_with_deadline(peer2.clone(), test_cipher(2), None);
         manager.retain_peers(&HashSet::from([peer2.clone()]));
 
         assert!(manager.current_cipher(&peer1).is_err());
@@ -448,14 +374,10 @@ mod tests {
         let peer2 = peer_identity(10);
         let manager = PeerCryptoManager::new(2);
 
-        manager.rotate_peer_session_ciphers(HashMap::from([
-            (peer1.clone(), test_cipher(1)),
-            (peer2.clone(), test_cipher(2)),
-        ]));
-        manager.rotate_peer_session_ciphers(HashMap::from([
-            (peer1.clone(), test_cipher(3)),
-            (peer2.clone(), test_cipher(4)),
-        ]));
+        manager.install_peer_session_cipher_with_deadline(peer1.clone(), test_cipher(1), None);
+        manager.install_peer_session_cipher_with_deadline(peer2.clone(), test_cipher(2), None);
+        manager.install_peer_session_cipher_with_deadline(peer1.clone(), test_cipher(3), None);
+        manager.install_peer_session_cipher_with_deadline(peer2.clone(), test_cipher(4), None);
         manager.clear_previous_ciphers_for(&HashSet::from([peer1.clone()]));
 
         assert!(manager.previous_cipher(&peer1).is_err());
@@ -469,8 +391,11 @@ mod tests {
         let new_identity = peer_identity(10);
         let manager = PeerCryptoManager::new(2);
 
-        manager
-            .rotate_peer_session_ciphers(HashMap::from([(old_identity.clone(), test_cipher(1))]));
+        manager.install_peer_session_cipher_with_deadline(
+            old_identity.clone(),
+            test_cipher(1),
+            None,
+        );
 
         assert!(manager.current_cipher(&old_identity).is_ok());
         assert!(manager.current_cipher(&new_identity).is_err());

@@ -99,60 +99,55 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         let register_info = RegisterInfo::new(virtual_ip, virtual_netmask, virtual_gateway);
         log::info!("注册成功：{:?}", register_info);
         self.runtime.control_session.clear_upgrade_required();
-        let shadow_observation = self.runtime.control_session.shadow_enabled().then(|| {
-            let dns_profile = response.dns_profile.as_ref().map(|profile| DnsProfile {
-                servers: profile.servers.clone(),
-                match_domains: profile.match_domains.clone(),
-                peer_name_domain: profile.peer_name_domain.clone(),
-            });
-            crate::control::manifest_shadow::LegacyObservation {
-                self_device_id: self.runtime.config.device_id.clone(),
-                virtual_ip,
-                virtual_gateway,
-                virtual_netmask,
-                dns_profile,
-                check_network_fields: true,
-                peers: response.device_info_list.clone(),
-                hint: response.manifest_shadow_hint.as_ref().cloned(),
-            }
-        });
+        let shadow_hint = response.manifest_shadow_hint.as_ref().cloned();
         let _device_list_update_guard = self.device_list_update_lock.lock();
-        if self.runtime.control_session.manifest_authority_negotiated() {
-            let hint_auth = response
+        let hint_auth = response
+            .manifest_shadow_hint
+            .as_ref()
+            .map(|h| h.authority_enabled)
+            .unwrap_or(false);
+        if !self.runtime.control_session.manifest_authority_negotiated()
+            || !(response.manifest_authority_enabled || hint_auth)
+        {
+            log::error!(
+                "rejecting non-authoritative RegistrationResponse (fail-closed in P5-03): manifest_authority_negotiated={}, manifest_authority_enabled={}, hint_auth={}",
+                self.runtime.control_session.manifest_authority_negotiated(),
+                response.manifest_authority_enabled,
+                hint_auth
+            );
+            self.callback.error(ErrorInfo::new_msg(
+                ErrorType::Unknown,
+                "control did not provide authoritative manifest scope (non-authority mode is retired)".to_string(),
+            ));
+            return Ok(());
+        }
+        let issuer = if !response.manifest_issuer.is_empty() {
+            response.manifest_issuer.as_str()
+        } else {
+            response
                 .manifest_shadow_hint
                 .as_ref()
-                .map(|h| h.authority_enabled)
-                .unwrap_or(false);
-            if response.manifest_authority_enabled || hint_auth {
-                let issuer = if !response.manifest_issuer.is_empty() {
-                    response.manifest_issuer.as_str()
-                } else {
-                    response
-                        .manifest_shadow_hint
-                        .as_ref()
-                        .map(|h| h.issuer.as_str())
-                        .unwrap_or("")
-                };
-                let inst_id = if !response.network_instance_id.is_empty() {
-                    response.network_instance_id.as_slice()
-                } else {
-                    response
-                        .manifest_shadow_hint
-                        .as_ref()
-                        .map(|h| h.network_instance_id.as_slice())
-                        .unwrap_or(&[])
-                };
-                if let Err(err) = self
-                    .runtime
-                    .state
-                    .manifest_authority
-                    .write()
-                    .activate_for_instance(issuer, inst_id)
-                {
-                    log::error!("manifest authority activation rejected: {err}");
-                    return Ok(());
-                }
-            }
+                .map(|h| h.issuer.as_str())
+                .unwrap_or("")
+        };
+        let inst_id = if !response.network_instance_id.is_empty() {
+            response.network_instance_id.as_slice()
+        } else {
+            response
+                .manifest_shadow_hint
+                .as_ref()
+                .map(|h| h.network_instance_id.as_slice())
+                .unwrap_or(&[])
+        };
+        if let Err(err) = self
+            .runtime
+            .state
+            .manifest_authority
+            .write()
+            .activate_for_instance(issuer, inst_id)
+        {
+            log::error!("manifest authority activation rejected: {err}");
+            return Ok(());
         }
         let recovering_from_auth_pending =
             self.runtime.reset_peer_epoch_for_auth_pending_recovery();
@@ -338,9 +333,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 self.callback.success();
             }
             drop(_device_list_update_guard);
-            if let Some(obs) = shadow_observation {
-                self.runtime.control_session.observe_shadow_legacy(obs);
-            }
+            self.runtime.control_session.observe_shadow_hint(shadow_hint);
         }
         Ok(())
     }

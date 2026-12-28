@@ -6,16 +6,14 @@ pub(super) mod device_list;
 mod device_list;
 mod dns;
 mod gateway;
-mod punch;
 mod registration;
 
 use gateway::is_gateway_peer_ipturn_source;
-use punch::PunchSessionTracker;
 
 use anyhow::anyhow;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -33,14 +31,12 @@ use crate::data_plane::route::Route;
 use crate::handle::callback::{ErrorInfo, ErrorType, HandshakeInfo, RegisterInfo, SdlCallback};
 use crate::handle::recv_data::PacketHandler;
 use crate::handle::{ConnectStatus, CurrentDeviceInfo};
-use crate::nat::punch::{NatInfo, NatType, PunchModel};
 use crate::proto::message::{
     DebugCollectRequest, DebugCollectResponse, DebugWatchStartRequest, DebugWatchStartResponse,
     DebugWatchStopRequest, DebugWatchStopResponse, DeviceAuthAck, DeviceAuthChallenge,
     DeviceAuthErrorReason, DeviceList, DeviceRenameResponse, DnsQueryResponse, GatewayConnectAck,
-    HandshakeResponse, PunchAck, PunchEndpoint, PunchResult, PunchResultCode, PunchSessionPhase,
-    PunchStart, RefreshGatewayGrantResponse, RefreshGatewayGrantResult, RegistrationErrorReason,
-    RegistrationResponse,
+    HandshakeResponse, RefreshGatewayGrantResponse, RefreshGatewayGrantResult,
+    RegistrationErrorReason, RegistrationResponse,
 };
 use crate::protocol::control_packet::ControlPacket;
 use crate::protocol::error_packet::InErrorPacket;
@@ -83,7 +79,6 @@ pub(crate) struct ServerPacketHandler<Call> {
     runtime: Arc<SdlRuntime>,
     device: TunDeviceWriter,
     callback: Call,
-    punch_sessions: PunchSessionTracker,
     // Keep device-list commit/apply in order with other peer_table epoch mutators.
     device_list_update_lock: Arc<Mutex<()>>,
     device_auth_ok: Arc<AtomicCell<bool>>,
@@ -105,7 +100,6 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             runtime: runtime.clone(),
             device,
             callback,
-            punch_sessions: PunchSessionTracker::default(),
             device_list_update_lock: Arc::new(Mutex::new(())),
             device_auth_ok: Arc::new(AtomicCell::new(false)),
         };
@@ -148,7 +142,6 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
         self.runtime
             .routes()
             .touch_path(&net_packet.source(), &endpoint);
-        self.reconcile_punch_sessions(current_device)?;
         if net_packet.protocol() == Protocol::Error
             && net_packet.transport_protocol()
                 == Into::<u8>::into(crate::protocol::error_packet::Protocol::NoKey)
@@ -419,9 +412,6 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             service_packet::Protocol::DnsQueryResponse => {
                 self.handle_dns_query_response(net_packet)?
             }
-            service_packet::Protocol::PunchStart => {
-                self.handle_punch_start(current_device, net_packet)?
-            }
             service_packet::Protocol::RefreshGatewayGrantResponse => {
                 self.handle_refresh_gateway_grant_response(current_device, net_packet)?
             }
@@ -464,6 +454,18 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         self.runtime
             .control_session
             .register_with_configured_ip_policy()?;
+        Ok(())
+    }
+
+    pub(super) fn send_service_packet(
+        &self,
+        _current_device: &CurrentDeviceInfo,
+        transport: service_packet::Protocol,
+        payload: &[u8],
+    ) -> anyhow::Result<()> {
+        self.runtime
+            .control_session
+            .send_service_payload(transport, payload)?;
         Ok(())
     }
 
@@ -646,10 +648,6 @@ pub(super) mod test_util {
             false,
             false,
         )
-    }
-
-    pub(super) fn endpoint_fingerprint(ip: Ipv4Addr, port: u32) -> punch::PunchEndpointFingerprint {
-        vec![(u32::from(ip), Vec::new(), port, false)]
     }
 }
 

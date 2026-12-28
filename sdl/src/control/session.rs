@@ -39,8 +39,6 @@ use crate::control::trusted_time::{ContinuousInstant, TrustedTimeState};
 use parking_lot::{Mutex, RwLock};
 
 const CAPABILITY_UDP_ENDPOINT_REPORT_V1: &str = "udp_endpoint_report_v1";
-const CAPABILITY_PUNCH_COORD_V1: &str = "punch_coord_v1";
-const CAPABILITY_GATEWAY_TICKET_V1: &str = "gateway_ticket_v1";
 const HANDSHAKE_SOURCE_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(0, 0, 0, 2);
 const RELAY_REPUNCH_INTERVAL: Duration = Duration::from_secs(60);
 const REGISTRATION_REJECT_HANDSHAKE_COOLDOWN: Duration = Duration::from_secs(3);
@@ -58,6 +56,7 @@ const CONTROL_UNANSWERED_HEARTBEATS_BEFORE_RECONNECT: u32 = 5;
 #[derive(Clone)]
 pub struct SharedDataPlane {
     pub(crate) current_device: Arc<AtomicCell<CurrentDeviceInfo>>,
+    #[allow(dead_code)]
     pub(crate) peer_crypto: Arc<PeerCryptoManager>,
     pub(crate) peer_table: Arc<RwLock<crate::core::PeerTable>>,
     pub(crate) gateway_sessions: GatewaySessions,
@@ -1247,37 +1246,33 @@ impl ControlSession {
         is_fast: bool,
         allow_ip_change: bool,
     ) -> anyhow::Result<()> {
-        let online_kx_pub = self
-            .data_plane
-            .peer_crypto
-            .ensure_online_session_key()
-            .public_key()
-            .to_vec();
-        let registration_signature = match self
+        // P5-03: peer keys are established exclusively via Noise_XX. Populate
+        // field 11 (`online_kx_pub`) with 32 ephemeral random non-key placeholder
+        // bytes solely to preserve `sdl-registration-proof-v1` wire compatibility.
+        let mut online_kx_placeholder = vec![0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut online_kx_placeholder);
+        let Some(nonce) = self
             .registration_nonce
             .read()
             .clone()
             .filter(|nonce| !nonce.is_empty())
-        {
-            Some(nonce) => build_registration_signature(
-                &self.config.device_id,
-                &self.config.device_pub_key,
-                &self.config.token,
-                &online_kx_pub,
-                &nonce,
-            )?,
-            None => {
-                log::warn!(
-                    "control handshake did not provide registration_nonce; sending legacy unsigned registration request"
-                );
-                Vec::new()
-            }
+        else {
+            anyhow::bail!(
+                "control handshake did not provide registration_nonce; refusing unsigned registration (P5-03)"
+            );
         };
+        let registration_signature = build_registration_signature(
+            &self.config.device_id,
+            &self.config.device_pub_key,
+            &self.config.token,
+            &online_kx_placeholder,
+            &nonce,
+        )?;
         let packet = registrar::registration_request_packet(
             self.config.token.clone(),
             self.config.device_id.clone(),
             self.config.device_pub_key.clone(),
-            online_kx_pub,
+            online_kx_placeholder,
             registration_signature,
             self.config.name.clone(),
             ip,
@@ -1416,6 +1411,7 @@ impl ControlSession {
             && self.has_capability(super::manifest_authority::MANIFEST_AUTHORITY_CAPABILITY)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn peer_handshake_noise_xx_negotiated(&self) -> bool {
         self.has_capability(crate::data_plane::peer_handshake::PEER_HANDSHAKE_NOISE_XX_CAPABILITY)
     }
@@ -1432,9 +1428,12 @@ impl ControlSession {
         self.shadow.set_on_verified_manifest(cb);
     }
 
-    pub(crate) fn observe_shadow_legacy(&self, obs: super::manifest_shadow::LegacyObservation) {
+    pub(crate) fn observe_shadow_hint(
+        &self,
+        hint: Option<crate::proto::message::ManifestShadowHint>,
+    ) {
         if self.shadow_enabled() {
-            self.shadow.observe_legacy(obs);
+            self.shadow.observe_hint(hint);
         }
     }
 
@@ -1831,12 +1830,6 @@ fn handshake_request_packet() -> io::Result<NetPacket<Vec<u8>>> {
     request
         .capabilities
         .push(CAPABILITY_UDP_ENDPOINT_REPORT_V1.to_string());
-    request
-        .capabilities
-        .push(CAPABILITY_PUNCH_COORD_V1.to_string());
-    request
-        .capabilities
-        .push(CAPABILITY_GATEWAY_TICKET_V1.to_string());
     request
         .capabilities
         .push(super::manifest_authority::GATEWAY_TICKET_V2_CAPABILITY.to_string());

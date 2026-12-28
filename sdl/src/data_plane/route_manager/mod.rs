@@ -738,18 +738,16 @@ mod tests {
             1,
             std::collections::HashMap::from([(peer, peer_info)]),
         ))));
-        manager
-            .peer_crypto
-            .rotate_peer_session_ciphers(std::collections::HashMap::from([(
-                peer_identity.clone(),
-                Cipher::new_key([1; 32]).expect("cipher 1"),
-            )]));
-        manager
-            .peer_crypto
-            .rotate_peer_session_ciphers(std::collections::HashMap::from([(
-                peer_identity,
-                Cipher::new_key([2; 32]).expect("cipher 2"),
-            )]));
+        manager.peer_crypto.install_peer_session_cipher_with_deadline(
+            peer_identity.clone(),
+            Cipher::new_key([1; 32]).expect("cipher 1"),
+            None,
+        );
+        manager.peer_crypto.install_peer_session_cipher_with_deadline(
+            peer_identity,
+            Cipher::new_key([2; 32]).expect("cipher 2"),
+            None,
+        );
 
         let packets = manager
             .heartbeat_packets_for_peer(Ipv4Addr::new(10, 0, 0, 1), peer, 9)

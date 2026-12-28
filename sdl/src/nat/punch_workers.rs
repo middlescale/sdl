@@ -21,7 +21,6 @@ pub enum PunchTaskOwner {
     Cancelled,
     Legacy,
     Autonomous(u64),
-    Control(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -408,25 +407,6 @@ impl PunchCoordinator {
         Some((active.owner, running))
     }
 
-    /// Submits a Control-coordinated `PunchStart` task tagged with `session_id`,
-    /// Invalidates any prior task for `ip`. If the bounded drain times out,
-    /// the replacement waits at worker entry until the old send loop exits.
-    pub fn submit_control(&self, ip: Ipv4Addr, session_id: u64, info: NatInfo) -> bool {
-        let generation = self
-            .inner
-            .generations
-            .cancel_and_wait(ip, PunchTaskOwner::Control(session_id));
-        self.inner.senders.send(
-            false,
-            PunchTask {
-                peer_ip: ip,
-                nat_info: info,
-                owner: PunchTaskOwner::Control(session_id),
-                generation,
-            },
-        )
-    }
-
     pub fn submit_from_peer(&self, ip: Ipv4Addr, info: NatInfo) -> bool {
         let generation = self
             .inner
@@ -611,7 +591,7 @@ mod tests {
         let peer = Ipv4Addr::new(10, 26, 0, 42);
         let original = table.cancel_and_wait(peer, PunchTaskOwner::Autonomous(1));
         let running = table.enter_running(peer, original).unwrap();
-        let replacement = table.cancel_and_wait(peer, PunchTaskOwner::Control(2));
+        let replacement = table.cancel_and_wait(peer, PunchTaskOwner::Autonomous(2));
         assert!(!table.is_current(peer, original));
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -639,16 +619,12 @@ mod tests {
     use super::*;
     use crate::core::runtime::PeerSubsystem;
     use crate::core::{Config, PeerTable};
-    use crate::data_plane::autonomous_punch::AutonomousPunchManager;
     use crate::data_plane::route_manager::RouteManager;
     use crate::data_plane::stats::DataPlaneStats;
-    use crate::data_plane::use_channel_type::UseChannelType;
     use crate::nat::punch::PunchModel;
     use crate::nat::NatTest;
-    use crate::proto::message::{PeerPunchOffer, PunchEndpoint, PunchNatModel, PunchNatType};
     use crate::transport::udp_channel::UdpChannel;
     use crate::util::PeerProbeTracker;
-    use protobuf::{EnumOrUnknown, Message};
     use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
 
     fn setup_real_punch_workers() -> PunchCoordinator {
@@ -725,35 +701,13 @@ mod tests {
         nat
     }
 
-    fn loopback_cone_nat(sink_port: u16) -> NatInfo {
-        let mut nat = NatInfo::new(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            0,
-            None,
-            None,
-            vec![sink_port],
-            NatType::Cone,
-            PunchModel::IPv4Udp,
-        );
-        nat.local_ipv4 = Some(Ipv4Addr::LOCALHOST);
-        nat
-    }
-
     #[test]
-    fn control_handover_preempts_in_flight_autonomous_worker_before_running_control_punch() {
+    fn cancelling_autonomous_worker_aborts_in_flight_symmetric_scan_promptly() {
         let coordinator = setup_real_punch_workers();
         let peer_ip = Ipv4Addr::new(10, 26, 0, 3);
         let auto_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
         let auto_sink_port = auto_sink.local_addr().unwrap().port();
         auto_sink
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-
-        let ctrl_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let ctrl_sink_port = ctrl_sink.local_addr().unwrap().port();
-        ctrl_sink
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
 
@@ -774,34 +728,10 @@ mod tests {
             .expect("autonomous worker should emit at least one probe");
         assert!(n >= 12);
 
-        let ctrl_nat = loopback_cone_nat(ctrl_sink_port);
-        let handover_start = Instant::now();
+        let cancel_start = Instant::now();
         assert!(coordinator.cancel_autonomous_peer(peer_ip));
-        let cancel_elapsed = handover_start.elapsed();
-        assert!(
-            cancel_elapsed < Duration::from_millis(200),
-            "in-flight autonomous worker should abort promptly, took {:?}",
-            cancel_elapsed
-        );
+        assert!(cancel_start.elapsed() < Duration::from_millis(200));
 
-        auto_sink.set_nonblocking(true).unwrap();
-        while auto_sink.recv_from(&mut buf).is_ok() {}
-        auto_sink.set_nonblocking(false).unwrap();
-        auto_sink
-            .set_read_timeout(Some(Duration::from_millis(80)))
-            .unwrap();
-
-        assert!(coordinator.submit_control(peer_ip, 2001, ctrl_nat));
-        let (ctrl_n, _) = ctrl_sink
-            .recv_from(&mut buf)
-            .expect("Control PunchStart worker should deliver its probe");
-        assert!(ctrl_n >= 12);
-        assert!(
-            auto_sink.recv_from(&mut buf).is_err(),
-            "cancelled autonomous worker must emit zero probes after handover"
-        );
-
-        // Confirm the Symmetric autonomous worker exited its 600-port loop cleanly.
         let other_peer = Ipv4Addr::new(10, 26, 0, 9);
         let other_nat = NatInfo::new(
             Vec::new(),
@@ -826,174 +756,5 @@ mod tests {
             worker_free,
             "aborted symmetric worker must return to recv() promptly"
         );
-    }
-
-    #[test]
-    fn duplicate_punch_start_cancel_autonomous_does_not_cancel_running_control_worker() {
-        let coordinator = setup_real_punch_workers();
-        let peer_ip = Ipv4Addr::new(10, 26, 0, 4);
-        let ctrl_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let ctrl_sink_port = ctrl_sink.local_addr().unwrap().port();
-        ctrl_sink
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-
-        // Start a long-running Control Symmetric task (takes >1.8s if NOT cancelled).
-        let ctrl_nat = loopback_symmetric_nat(ctrl_sink_port, Ipv4Addr::new(198, 16, 250, 10));
-        let mut submitted = false;
-        for _ in 0..50 {
-            if coordinator.submit_control(peer_ip, 5001, ctrl_nat.clone()) {
-                submitted = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(submitted, "control worker should accept task");
-
-        let mut buf = [0u8; 256];
-        let (n, _) = ctrl_sink
-            .recv_from(&mut buf)
-            .expect("control worker should start emitting");
-        assert!(n >= 12);
-
-        // Simulate duplicate coalesced PunchStart: cancel_autonomous_peer MUST return false
-        // and leave the running Control worker completely undisturbed!
-        assert!(
-            !coordinator.cancel_autonomous_peer(peer_ip),
-            "cancel_autonomous_peer must not cancel a Control-owned task"
-        );
-        // The Control Symmetric worker must STILL be actively executing its scan (busy on sync_channel(0)).
-        let state = coordinator.inner.generations.state.lock();
-        let active = state.active_by_peer.get(&peer_ip).copied().unwrap();
-        assert_eq!(active.owner, PunchTaskOwner::Control(5001));
-        assert!(
-            state
-                .running_by_peer
-                .get(&peer_ip)
-                .is_some_and(|gens| gens.contains(&active.generation)),
-            "running Control worker must remain active after duplicate PunchStart"
-        );
-        drop(state);
-        // Cleanup by explicitly cancelling peer at end of test.
-        coordinator.cancel_peer(peer_ip);
-    }
-
-    #[test]
-    fn late_autonomous_action_after_control_takeover_cannot_preempt_control_worker() {
-        let coordinator = setup_real_punch_workers();
-        let autonomous_mgr = AutonomousPunchManager::new();
-        let self_vip = Ipv4Addr::new(10, 26, 0, 2);
-        let peer_ip = Ipv4Addr::new(10, 26, 0, 5);
-        let now = Instant::now();
-
-        let auto_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let auto_sink_port = auto_sink.local_addr().unwrap().port();
-        auto_sink
-            .set_read_timeout(Some(Duration::from_millis(80)))
-            .unwrap();
-
-        let ctrl_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let ctrl_sink_port = ctrl_sink.local_addr().unwrap().port();
-        ctrl_sink
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-
-        // Step 1: Thread A generates an autonomous submit action from an incoming Offer,
-        // then pauses right before enqueueing into PunchCoordinator!
-        let mut offer = PeerPunchOffer::new();
-        offer.session_id = 777;
-        offer.attempt = 1;
-        offer.candidate_ttl_ms = 10_000;
-        offer.nat_type = EnumOrUnknown::new(PunchNatType::Cone);
-        offer.punch_model = EnumOrUnknown::new(PunchNatModel::IPv4Udp);
-        let mut ep = PunchEndpoint::new();
-        ep.ip = u32::from(Ipv4Addr::new(198, 16, 250, 11));
-        ep.port = 41000;
-        offer.public_udp_endpoints.push(ep);
-        let local_nat = loopback_cone_nat(41001);
-
-        let mut actions = autonomous_mgr.handle_offer(
-            "dev-b",
-            self_vip,
-            "dev-a",
-            peer_ip,
-            &offer.write_to_bytes().unwrap(),
-            false,
-            true,
-            true,
-            UseChannelType::Auto,
-            None,
-            &local_nat,
-            1,
-            now,
-        );
-        assert_eq!(actions.submit_punch.len(), 1);
-        let mut stale_submit = actions.submit_punch.pop().unwrap();
-        // Direct the stale autonomous action at auto_sink so any stray execution is observable.
-        stale_submit.peer_nat = loopback_cone_nat(auto_sink_port);
-        assert!(autonomous_mgr.is_autonomous_token_valid(
-            stale_submit.peer_vip,
-            stale_submit.session_id,
-            stale_submit.ownership_token,
-        ));
-
-        // Step 2: Before Thread A executes `stale_submit`, Thread B receives Control PunchStart,
-        // cancels autonomous ownership, and starts a long-running Control task!
-        let cancel_pkt = autonomous_mgr.on_control_punch_start(peer_ip);
-        assert!(cancel_pkt.is_some());
-        let _ = coordinator.cancel_autonomous_peer(peer_ip);
-
-        let ctrl_nat = loopback_symmetric_nat(ctrl_sink_port, Ipv4Addr::new(198, 16, 250, 12));
-        let mut ctrl_submitted = false;
-        for _ in 0..50 {
-            if coordinator.submit_control(peer_ip, 888, ctrl_nat.clone()) {
-                ctrl_submitted = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(ctrl_submitted, "control task must start cleanly");
-
-        let mut buf = [0u8; 256];
-        let (ctrl_n, _) = ctrl_sink
-            .recv_from(&mut buf)
-            .expect("control worker should be actively running");
-        assert!(ctrl_n >= 12);
-
-        // Step 3: Now Thread A wakes up and attempts to submit its pre-takeover autonomous action!
-        let enqueued = coordinator.submit_autonomous_with_guard(
-            stale_submit.peer_vip,
-            stale_submit.session_id,
-            stale_submit.peer_nat,
-            || {
-                autonomous_mgr.is_autonomous_token_valid(
-                    stale_submit.peer_vip,
-                    stale_submit.session_id,
-                    stale_submit.ownership_token,
-                )
-            },
-        );
-        assert!(
-            !enqueued,
-            "late pre-takeover autonomous action MUST be rejected atomically"
-        );
-        assert!(
-            auto_sink.recv_from(&mut buf).is_err(),
-            "stale autonomous action must emit zero UDP probes"
-        );
-
-        // Control task MUST remain the active & running owner for peer_ip!
-        let state = coordinator.inner.generations.state.lock();
-        let active = state.active_by_peer.get(&peer_ip).copied().unwrap();
-        assert_eq!(active.owner, PunchTaskOwner::Control(888));
-        assert!(
-            state
-                .running_by_peer
-                .get(&peer_ip)
-                .is_some_and(|gens| gens.contains(&active.generation)),
-            "Control task must NOT be cancelled or preempted by late autonomous action"
-        );
-        drop(state);
-        coordinator.cancel_peer(peer_ip);
     }
 }

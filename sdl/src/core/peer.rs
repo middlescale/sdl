@@ -209,23 +209,6 @@ impl PeerInfo {
         }
     }
 
-    pub(crate) fn from_control_device(info: crate::proto::message::DeviceInfo) -> Self {
-        let identity = PeerIdentity::from_device_public_key(&info.device_pub_key);
-        Self {
-            virtual_ip: Ipv4Addr::from(info.virtual_ip),
-            name: info.name,
-            status: PeerStatus::from(info.device_status as u8),
-            device_id: info.device_id,
-            device_pub_key: info.device_pub_key,
-            identity,
-            online_kx_pub: info.online_kx_pub,
-            preferred_channel_mode: info.preferred_channel_mode.enum_value_or_default(),
-            exit_node_advertised: info.exit_node_advertised,
-            exit_node_approved: info.exit_node_approved,
-            exit_node_usable: info.exit_node_usable,
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn new(
         virtual_ip: Ipv4Addr,

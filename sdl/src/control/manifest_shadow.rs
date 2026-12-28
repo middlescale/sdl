@@ -1,15 +1,12 @@
 use crate::proto::message::{
-    DeviceInfo, DnsProfile as ProtoDnsProfile, ManifestNetworkConfig, ManifestShadowHint,
-    NetworkManifest, SignedNetworkManifest,
+    ManifestNetworkConfig, ManifestShadowHint, NetworkManifest, SignedNetworkManifest,
 };
-use crate::DnsProfile;
 use ed25519_dalek::{Signature, VerifyingKey};
 use parking_lot::RwLock;
 use protobuf::Message;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
@@ -88,145 +85,8 @@ impl fmt::Display for ShadowVerifyError {
 
 impl std::error::Error for ShadowVerifyError {}
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct ShadowComparison {
-    pub missing_members: usize,
-    pub mismatched_members: usize,
-    pub network_field_mismatches: usize,
-    pub snapshot_only_self: usize,
-    pub snapshot_only_offline_members: usize,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct LegacyObservation {
-    pub self_device_id: String,
-    pub virtual_ip: Ipv4Addr,
-    pub virtual_gateway: Ipv4Addr,
-    pub virtual_netmask: Ipv4Addr,
-    pub dns_profile: Option<DnsProfile>,
-    pub check_network_fields: bool,
-    pub peers: Vec<DeviceInfo>,
-    pub hint: Option<ManifestShadowHint>,
-}
-
-// Call only once the caller has aligned both inputs to the same instance,
-// revision and visibility scope. This does not authorize or remove peers.
-pub(super) fn compare_members(
-    config: &ManifestNetworkConfig,
-    legacy: &[DeviceInfo],
-    self_id: &str,
-) -> Result<ShadowComparison, ShadowVerifyError> {
-    let mut members = HashMap::with_capacity(config.members.len());
-    let mut ips = HashSet::with_capacity(config.members.len());
-    for member in &config.members {
-        if member.device_id.is_empty()
-            || member.virtual_ip == 0
-            || member.device_pub_key.len() != 32
-        {
-            return Err(ShadowVerifyError::new(
-                ShadowVerifyErrorKind::InvalidConfig,
-                "invalid manifest member",
-            ));
-        }
-        if !ips.insert(member.virtual_ip)
-            || members.insert(member.device_id.as_str(), member).is_some()
-        {
-            return Err(ShadowVerifyError::new(
-                ShadowVerifyErrorKind::InvalidConfig,
-                "duplicate manifest member or VIP",
-            ));
-        }
-    }
-    let self_member = members.remove(self_id).ok_or_else(|| {
-        ShadowVerifyError::new(
-            ShadowVerifyErrorKind::InvalidConfig,
-            "local device missing from manifest",
-        )
-    })?;
-    let mut result = ShadowComparison {
-        snapshot_only_self: 1,
-        ..Default::default()
-    };
-    let _ = self_member;
-    let mut seen = HashSet::new();
-    for peer in legacy {
-        if peer.device_id == self_id || !seen.insert(peer.device_id.as_str()) {
-            return Err(ShadowVerifyError::new(
-                ShadowVerifyErrorKind::InvalidConfig,
-                "invalid legacy member projection",
-            ));
-        }
-        match members.remove(peer.device_id.as_str()) {
-            None => result.missing_members += 1,
-            Some(member) => {
-                if member.virtual_ip != peer.virtual_ip
-                    || member.device_pub_key != peer.device_pub_key
-                    || member.name != peer.name
-                    || member.exit_node_approved != peer.exit_node_approved
-                {
-                    result.mismatched_members += 1;
-                }
-            }
-        }
-    }
-    result.snapshot_only_offline_members = members.len();
-    Ok(result)
-}
-
-pub(super) fn compare_observation(
-    config: &ManifestNetworkConfig,
-    obs: &LegacyObservation,
-) -> Result<ShadowComparison, ShadowVerifyError> {
-    let mut cmp = compare_members(config, &obs.peers, &obs.self_device_id)?;
-    if let Some(self_member) = config
-        .members
-        .iter()
-        .find(|m| m.device_id == obs.self_device_id)
-    {
-        if obs.virtual_ip != Ipv4Addr::UNSPECIFIED
-            && Ipv4Addr::from(self_member.virtual_ip) != obs.virtual_ip
-        {
-            cmp.mismatched_members += 1;
-        }
-    }
-    if obs.check_network_fields {
-        let manifest_gw = Ipv4Addr::from(config.virtual_gateway);
-        let manifest_mask = Ipv4Addr::from(config.virtual_netmask);
-        if manifest_gw != obs.virtual_gateway {
-            cmp.network_field_mismatches += 1;
-        }
-        if manifest_mask != obs.virtual_netmask {
-            cmp.network_field_mismatches += 1;
-        }
-        if !dns_profiles_equal(config.dns_profile.as_ref(), obs.dns_profile.as_ref()) {
-            cmp.network_field_mismatches += 1;
-        }
-    }
-    Ok(cmp)
-}
-
-fn dns_profiles_equal(
-    manifest_dns: Option<&ProtoDnsProfile>,
-    legacy_dns: Option<&DnsProfile>,
-) -> bool {
-    match (manifest_dns, legacy_dns) {
-        (None, None) => true,
-        (Some(m), None) => {
-            m.servers.is_empty() && m.match_domains.is_empty() && m.peer_name_domain.is_empty()
-        }
-        (None, Some(l)) => {
-            l.servers.is_empty() && l.match_domains.is_empty() && l.peer_name_domain.is_empty()
-        }
-        (Some(m), Some(l)) => {
-            m.servers == l.servers
-                && m.match_domains == l.match_domains
-                && m.peer_name_domain == l.peer_name_domain
-        }
-    }
-}
-
 pub(crate) fn pilot_enabled() -> bool {
-    std::env::var("SDL_MANIFEST_SHADOW_CLIENT").as_deref() == Ok("1")
+    std::env::var("SDL_MANIFEST_SHADOW_CLIENT").as_deref() != Ok("0")
 }
 
 #[derive(Debug, Clone)]
@@ -800,7 +660,7 @@ pub(crate) type EnvelopeCompleteCallback =
 enum ShadowCommand {
     SessionCapabilities { negotiated: bool },
     SeedOfflineScope { network_key: String, instance_id: [u8; 16] },
-    ObserveLegacy { obs: LegacyObservation },
+    ObserveHint { hint: Option<ManifestShadowHint> },
     EnvelopeReceived {
         wire: Vec<u8>,
         source: ManifestEnvelopeSource,
@@ -1001,9 +861,9 @@ impl ShadowCoordinator {
         }
     }
 
-    pub(crate) fn observe_legacy(&self, obs: LegacyObservation) {
+    pub(crate) fn observe_hint(&self, hint: Option<ManifestShadowHint>) {
         if let Some(tx) = &self.tx {
-            let _ = tx.try_send(ShadowCommand::ObserveLegacy { obs });
+            let _ = tx.try_send(ShadowCommand::ObserveHint { hint });
         }
     }
 
@@ -1075,7 +935,7 @@ struct WorkerState {
     authority_applied_ver: Option<(u64, u64)>,
     authority_applied_outcome: Option<VerifiedManifestApplyOutcome>,
     authority_trusted_time_reconciled_ver: Option<(u64, u64)>,
-    pending_obs: Option<LegacyObservation>,
+    pending_hint: Option<ManifestShadowHint>,
     reread_attempted_for: Option<(u64, u64)>,
 }
 
@@ -1092,7 +952,7 @@ impl WorkerState {
             authority_applied_ver: None,
             authority_applied_outcome: None,
             authority_trusted_time_reconciled_ver: None,
-            pending_obs: None,
+            pending_hint: None,
             reread_attempted_for: None,
         }
     }
@@ -1149,7 +1009,7 @@ fn run_shadow_worker(
                     if let Some(since) = state.in_flight_since {
                         if since.elapsed() >= IN_FLIGHT_PULL_TIMEOUT {
                             state.in_flight_since = None;
-                            if state.pending_obs.is_some()
+                            if state.pending_hint.is_some()
                                 && state.retry_attempts < MAX_PULL_RETRIES
                             {
                                 state.retry_attempts += 1;
@@ -1236,9 +1096,9 @@ fn dispatch_shadow_command<F, T>(
                 on_complete: None,
             }
         }
-        ShadowCommand::ObserveLegacy { obs } => {
-            observe_hint = obs.hint.clone();
-            ShadowCommand::ObserveLegacy { obs }
+        ShadowCommand::ObserveHint { hint } => {
+            observe_hint = hint.clone();
+            ShadowCommand::ObserveHint { hint }
         }
         other => other,
     };
@@ -1355,13 +1215,11 @@ where
             }
             true
         }
-        ShadowCommand::ObserveLegacy { obs } => {
+        ShadowCommand::ObserveHint { hint } => {
             if !state.negotiated {
                 return false;
             }
-            let Some(hint) = obs.hint.clone() else {
-                // Server did not include a shadow hint (e.g. dual-publish
-                // disabled or unpublished); never fail legacy business.
+            let Some(hint) = hint else {
                 return false;
             };
             if hint.network_instance_id.len() != 16 || hint.revision == 0 {
@@ -1373,9 +1231,10 @@ where
             // Unified alignment check against in-memory verified manifest.
             if let Some(staged) = &state.latest_staged {
                 if manifest_aligns_with_hint(&staged.manifest, &hint) {
-                    diag.write().reused_count += 1;
-                    apply_comparison(&staged.config, &obs, diag);
-                    state.pending_obs = None;
+                    let mut d = diag.write();
+                    d.reused_count += 1;
+                    d.aligned = true;
+                    state.pending_hint = None;
                     state.reread_attempted_for = None;
                     state.pull_needed = false;
                     return true;
@@ -1423,14 +1282,14 @@ where
                                             d.revision = staged.manifest.revision;
                                             d.issuance_seq = staged.manifest.issuance_seq;
                                             d.verified = true;
+                                            d.aligned = true;
                                             d.envelope_bytes = wire.len();
                                             d.reused_count += 1;
                                             d.last_error_kind = None;
                                             d.last_error = None;
                                         }
-                                        apply_comparison(&staged.config, &obs, diag);
                                         state.latest_staged = Some(staged);
-                                        state.pending_obs = None;
+                                        state.pending_hint = None;
                                         state.reread_attempted_for = None;
                                         state.pull_needed = false;
                                         return true;
@@ -1442,7 +1301,7 @@ where
                     }
                 }
             }
-            state.pending_obs = Some(obs);
+            state.pending_hint = Some(hint);
             state.reread_attempted_for = None;
             state.retry_attempts = 0;
             state.pull_needed = true;
@@ -1521,35 +1380,32 @@ where
                         elapsed_us
                     );
 
-                    // Side-by-side comparison using the exact same alignment
-                    // predicate as the cache fast-path (Control pull path only).
+                    // Verify alignment against the latest Control hint (Control pull path only).
                     if source == ManifestEnvelopeSource::OnlineControl {
-                        if let Some(obs) = state.pending_obs.clone() {
-                            if let Some(hint) = obs.hint.as_ref() {
-                                let target = (hint.revision, hint.issuance_seq);
-                                if manifest_aligns_with_hint(&staged.manifest, hint) {
-                                    apply_comparison(&staged.config, &obs, diag);
-                                    state.pending_obs = None;
-                                    state.reread_attempted_for = None;
-                                    state.pull_needed = false;
-                                } else if state.reread_attempted_for != Some(target) {
-                                    // Retry once to align with the latest published hint.
-                                    state.reread_attempted_for = Some(target);
-                                    state.last_pull_at = None;
-                                    state.pull_needed = true;
-                                } else {
-                                    let mut d = diag.write();
-                                    d.aligned = false;
-                                    d.unaligned_count += 1;
-                                    state.pull_needed = false;
-                                    log::warn!(
-                                        "manifest shadow remains unaligned: manifest=({},{}) hint=({},{})",
-                                        staged.manifest.revision,
-                                        staged.manifest.issuance_seq,
-                                        hint.revision,
-                                        hint.issuance_seq
-                                    );
-                                }
+                        if let Some(hint) = state.pending_hint.clone() {
+                            let target = (hint.revision, hint.issuance_seq);
+                            if manifest_aligns_with_hint(&staged.manifest, &hint) {
+                                diag.write().aligned = true;
+                                state.pending_hint = None;
+                                state.reread_attempted_for = None;
+                                state.pull_needed = false;
+                            } else if state.reread_attempted_for != Some(target) {
+                                // Retry once to align with the latest published hint.
+                                state.reread_attempted_for = Some(target);
+                                state.last_pull_at = None;
+                                state.pull_needed = true;
+                            } else {
+                                let mut d = diag.write();
+                                d.aligned = false;
+                                d.unaligned_count += 1;
+                                state.pull_needed = false;
+                                log::warn!(
+                                    "manifest shadow remains unaligned: manifest=({},{}) hint=({},{})",
+                                    staged.manifest.revision,
+                                    staged.manifest.issuance_seq,
+                                    hint.revision,
+                                    hint.issuance_seq
+                                );
                             }
                         }
                     }
@@ -1592,40 +1448,6 @@ fn resolve_scope(
     Ok((network_key, instance_id))
 }
 
-fn apply_comparison(
-    config: &ManifestNetworkConfig,
-    obs: &LegacyObservation,
-    diag: &Arc<RwLock<ManifestShadowDiagnostics>>,
-) {
-    match compare_observation(config, obs) {
-        Ok(cmp) => {
-            let mut d = diag.write();
-            d.aligned = true;
-            d.missing_members = cmp.missing_members;
-            d.mismatched_members = cmp.mismatched_members;
-            d.network_field_mismatches = cmp.network_field_mismatches;
-            d.snapshot_only_self = cmp.snapshot_only_self;
-            d.snapshot_only_offline_members = cmp.snapshot_only_offline_members;
-            if cmp.missing_members > 0
-                || cmp.mismatched_members > 0
-                || cmp.network_field_mismatches > 0
-            {
-                log::warn!(
-                    "manifest shadow diff detected missing={} mismatched={} network_mismatches={} snapshot_only_offline={}",
-                    cmp.missing_members,
-                    cmp.mismatched_members,
-                    cmp.network_field_mismatches,
-                    cmp.snapshot_only_offline_members
-                );
-            }
-        }
-        Err(err) => {
-            record_error(diag, &err);
-            log::warn!("manifest shadow comparison error: {err}");
-        }
-    }
-}
-
 fn record_error(diag: &Arc<RwLock<ManifestShadowDiagnostics>>, err: &ShadowVerifyError) {
     let mut d = diag.write();
     d.verified = false;
@@ -1636,7 +1458,11 @@ fn record_error(diag: &Arc<RwLock<ManifestShadowDiagnostics>>, err: &ShadowVerif
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::message::{DeviceInfo, DnsProfile as ProtoDnsProfile};
+    use crate::DnsProfile;
     use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
 
     fn single_key(id: &str, key: VerifyingKey) -> BTreeMap<String, VerifyingKey> {
         BTreeMap::from([(id.to_string(), key)])
@@ -1755,67 +1581,6 @@ mod tests {
             change(&mut invalid);
             assert!(validate_shadow_payload(&invalid, &scope, Some(&old)).is_err());
         }
-    }
-
-    #[test]
-    fn distinct_static_mismatches_and_snapshot_only_members() {
-        use crate::proto::message::ManifestMember;
-        let mut config = ManifestNetworkConfig::new();
-        config.virtual_gateway = u32::from(Ipv4Addr::new(10, 26, 0, 1));
-        config.virtual_netmask = u32::from(Ipv4Addr::new(255, 255, 255, 0));
-        for (id, ip) in [("local", 1), ("known", 2), ("snapshot-only", 3)] {
-            let mut member = ManifestMember::new();
-            member.device_id = id.into();
-            member.virtual_ip = ip;
-            member.device_pub_key = vec![1; 32];
-            config.members.push(member);
-        }
-        let mut peer = DeviceInfo::new();
-        peer.device_id = "known".into();
-        peer.virtual_ip = 2;
-        peer.device_pub_key = vec![1; 32];
-        peer.online_kx_pub = vec![2; 32];
-        assert_eq!(
-            compare_members(&config, &[peer.clone()], "local").unwrap(),
-            ShadowComparison {
-                snapshot_only_self: 1,
-                snapshot_only_offline_members: 1,
-                ..Default::default()
-            }
-        );
-
-        let obs = LegacyObservation {
-            self_device_id: "local".into(),
-            virtual_ip: Ipv4Addr::from(1u32),
-            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
-            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            dns_profile: None,
-            check_network_fields: true,
-            peers: vec![peer.clone()],
-            hint: None,
-        };
-        assert_eq!(compare_observation(&config, &obs).unwrap().network_field_mismatches, 0);
-
-        let mut bad_gw_obs = obs.clone();
-        bad_gw_obs.virtual_gateway = Ipv4Addr::new(10, 26, 0, 99);
-        assert_eq!(compare_observation(&config, &bad_gw_obs).unwrap().network_field_mismatches, 1);
-
-        peer.virtual_ip = 4;
-        assert_eq!(
-            compare_members(&config, &[peer.clone()], "local")
-                .unwrap()
-                .mismatched_members,
-            1
-        );
-        peer.device_id = "missing".into();
-        assert_eq!(
-            compare_members(&config, &[peer], "local")
-                .unwrap()
-                .missing_members,
-            1
-        );
-        config.members[2].virtual_ip = 2;
-        assert!(compare_members(&config, &[], "local").is_err());
     }
 
     #[test]
@@ -2048,23 +1813,7 @@ mod tests {
             h.issuance_seq = seq;
             h
         };
-        let make_obs = |peer_name: &str, hint: ManifestShadowHint| {
-            let mut peer = DeviceInfo::new();
-            peer.device_id = "peer-1".into();
-            peer.name = peer_name.into();
-            peer.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 3));
-            peer.device_pub_key = vec![7; 32];
-            LegacyObservation {
-                self_device_id: "local".into(),
-                virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
-                virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
-                virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
-                dns_profile: None,
-                check_network_fields: true,
-                peers: vec![peer],
-                hint: Some(hint),
-            }
-        };
+
 
         // Direct unit assertions on unified predicate:
         let mut man_r2_s4 = NetworkManifest::new();
@@ -2101,8 +1850,8 @@ mod tests {
         // response (rev=1, seq=1) arrives first -> must NOT falsely align, must
         // schedule 1 alignment re-read, and then align when (rev=2, seq=3) arrives.
         process_shadow_command(
-            ShadowCommand::ObserveLegacy {
-                obs: make_obs("peer-v2", make_hint("sales.ms.net", 2, 3)),
+            ShadowCommand::ObserveHint {
+                hint: Some(make_hint("sales.ms.net", 2, 3)),
             },
             &mut state,
             "https://ctrl:443",
@@ -2154,8 +1903,8 @@ mod tests {
         // must trigger pull (because 3 < 4), reject stale (2, 3) response with
         // one re-read, and align once (2, 4) arrives.
         process_shadow_command(
-            ShadowCommand::ObserveLegacy {
-                obs: make_obs("peer-v2", make_hint("sales.ms.net", 2, 4)),
+            ShadowCommand::ObserveHint {
+                hint: Some(make_hint("sales.ms.net", 2, 4)),
             },
             &mut state,
             "https://ctrl:443",
@@ -2205,8 +1954,8 @@ mod tests {
         // immediately via cache fast-path with zero extra pull!
         let reused_before = diag.read().reused_count;
         process_shadow_command(
-            ShadowCommand::ObserveLegacy {
-                obs: make_obs("peer-v2", make_hint("sales.ms.net", 2, 3)),
+            ShadowCommand::ObserveHint {
+                hint: Some(make_hint("sales.ms.net", 2, 3)),
             },
             &mut state,
             "https://ctrl:443",
@@ -2364,18 +2113,8 @@ mod tests {
             authority_enabled: false,
             ..Default::default()
         };
-        let obs_1a = LegacyObservation {
-            self_device_id: "self-1".into(),
-            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
-            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
-            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            dns_profile: None,
-            check_network_fields: true,
-            peers: Vec::new(),
-            hint: Some(hint_1a),
-        };
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: obs_1a },
+            ShadowCommand::ObserveHint { hint: Some(hint_1a) },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -2412,18 +2151,8 @@ mod tests {
             authority_enabled: true,
             ..Default::default()
         };
-        let obs_1b = LegacyObservation {
-            self_device_id: "self-1".into(),
-            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
-            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
-            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            dns_profile: None,
-            check_network_fields: true,
-            peers: Vec::new(),
-            hint: Some(hint_1b),
-        };
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: obs_1b },
+            ShadowCommand::ObserveHint { hint: Some(hint_1b) },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -2516,24 +2245,15 @@ mod tests {
         let rev1_wire = make_wire(1, 1, vec![self_m, peer_a.clone()]);
         let rev3_revoke_wire = make_wire(3, 4, vec![peer_a]);
 
-        let make_obs = |rev: u64, seq: u64| LegacyObservation {
-            self_device_id: "self-1".into(),
-            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
-            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
-            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            dns_profile: None,
-            check_network_fields: true,
-            peers: Vec::new(),
-            hint: Some(ManifestShadowHint {
-                issuer: "ctrl-a".into(),
-                network_key: "sales.ms.net".into(),
-                network_instance_id: inst.to_vec(),
-                revision: rev,
-                issuance_seq: seq,
-                authority_enabled: true,
-                ..Default::default()
-            }),
-        };
+        let make_hint = |rev: u64, seq: u64| Some(ManifestShadowHint {
+            issuer: "ctrl-a".into(),
+            network_key: "sales.ms.net".into(),
+            network_instance_id: inst.to_vec(),
+            revision: rev,
+            issuance_seq: seq,
+            authority_enabled: true,
+            ..Default::default()
+        });
 
         // --- Run 1: apply rev=1, seq=1 (persisted to both shadow cache and pin file) ---
         let diag1 = Arc::new(RwLock::new(ManifestShadowDiagnostics {
@@ -2581,7 +2301,7 @@ mod tests {
             now,
         );
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            ShadowCommand::ObserveHint { hint: make_hint(1, 1) },
             &mut state1,
             "https://ctrl:443",
             "u1",
@@ -2674,7 +2394,7 @@ mod tests {
         // Old hint (rev=1, seq=1) arrives first -> worker loads & verifies rev=3, seq=4
         // from signed cache and invokes callback automatically.
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            ShadowCommand::ObserveHint { hint: make_hint(1, 1) },
             &mut state2,
             "https://ctrl:443",
             "u1",
@@ -2790,24 +2510,15 @@ mod tests {
         let rev2_wire = make_wire(2, 2, vec![self_m, peer_b.clone()]);
         let rev3_revoke_wire = make_wire(3, 3, vec![peer_b]);
 
-        let make_obs = |rev: u64, seq: u64| LegacyObservation {
-            self_device_id: "self-1".into(),
-            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
-            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
-            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            dns_profile: None,
-            check_network_fields: true,
-            peers: Vec::new(),
-            hint: Some(ManifestShadowHint {
-                issuer: "ctrl-a".into(),
-                network_key: "sales.ms.net".into(),
-                network_instance_id: inst.to_vec(),
-                revision: rev,
-                issuance_seq: seq,
-                authority_enabled: true,
-                ..Default::default()
-            }),
-        };
+        let make_hint = |rev: u64, seq: u64| Some(ManifestShadowHint {
+            issuer: "ctrl-a".into(),
+            network_key: "sales.ms.net".into(),
+            network_instance_id: inst.to_vec(),
+            revision: rev,
+            issuance_seq: seq,
+            authority_enabled: true,
+            ..Default::default()
+        });
 
         let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
             enabled: true,
@@ -2876,7 +2587,7 @@ mod tests {
         );
         // 1. Apply rev=1, seq=1 cleanly -> peer-a active, authority_applied_ver = (1, 1).
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            ShadowCommand::ObserveHint { hint: make_hint(1, 1) },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -2931,7 +2642,7 @@ mod tests {
         // 3. Disk heals -> same-version hint (rev=2, seq=2) retries callback and succeeds!
         std::fs::remove_dir_all(&pin_path).unwrap();
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(2, 2) },
+            ShadowCommand::ObserveHint { hint: make_hint(2, 2) },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -2970,7 +2681,7 @@ mod tests {
 
         std::fs::remove_dir_all(&pin_path).unwrap();
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(3, 3) },
+            ShadowCommand::ObserveHint { hint: make_hint(3, 3) },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -3075,24 +2786,15 @@ mod tests {
         // rev=2 revokes peer-a AND updates DNS server to 10.26.0.54.
         let rev2_wire = make_wire(2, 2, "10.26.0.54", vec![self_m]);
 
-        let make_obs = |rev: u64, seq: u64| LegacyObservation {
-            self_device_id: "self-1".into(),
-            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
-            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
-            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            dns_profile: None,
-            check_network_fields: true,
-            peers: Vec::new(),
-            hint: Some(ManifestShadowHint {
-                issuer: "ctrl-a".into(),
-                network_key: "sales.ms.net".into(),
-                network_instance_id: inst.to_vec(),
-                revision: rev,
-                issuance_seq: seq,
-                authority_enabled: true,
-                ..Default::default()
-            }),
-        };
+        let make_hint = |rev: u64, seq: u64| Some(ManifestShadowHint {
+            issuer: "ctrl-a".into(),
+            network_key: "sales.ms.net".into(),
+            network_instance_id: inst.to_vec(),
+            revision: rev,
+            issuance_seq: seq,
+            authority_enabled: true,
+            ..Default::default()
+        });
 
         let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
             enabled: true,
@@ -3184,7 +2886,7 @@ mod tests {
         );
         // 1. Apply rev=1, seq=1 cleanly -> peer-a active, DNS=10.26.0.53 synced.
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            ShadowCommand::ObserveHint { hint: make_hint(1, 1) },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -3257,7 +2959,7 @@ mod tests {
             ..Default::default()
         };
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(2, 2) },
+            ShadowCommand::ObserveHint { hint: make_hint(2, 2) },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -3367,24 +3069,15 @@ mod tests {
         let rev1_seq2_renew_wire = make_wire(1, 2);
         let rev1_seq3_renew_wire = make_wire(1, 3);
 
-        let make_obs = |rev: u64, seq: u64| LegacyObservation {
-            self_device_id: "self-1".into(),
-            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
-            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
-            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            dns_profile: None,
-            check_network_fields: true,
-            peers: Vec::new(),
-            hint: Some(ManifestShadowHint {
-                issuer: "ctrl-a".into(),
-                network_key: "sales.ms.net".into(),
-                network_instance_id: inst.to_vec(),
-                revision: rev,
-                issuance_seq: seq,
-                authority_enabled: true,
-                ..Default::default()
-            }),
-        };
+        let make_hint = |rev: u64, seq: u64| Some(ManifestShadowHint {
+            issuer: "ctrl-a".into(),
+            network_key: "sales.ms.net".into(),
+            network_instance_id: inst.to_vec(),
+            revision: rev,
+            issuance_seq: seq,
+            authority_enabled: true,
+            ..Default::default()
+        });
 
         let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
             enabled: true,
@@ -3466,7 +3159,7 @@ mod tests {
 
         // 1. Initial rev=1, seq=1 arrives while TUN/DNS sync fails.
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            ShadowCommand::ObserveHint { hint: make_hint(1, 1) },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -3857,24 +3550,15 @@ mod tests {
         let rev1_wire = make_wire(1, 1, vec![self_m.clone(), peer_a.clone()]);
         let rev2_wire = make_wire(2, 2, vec![self_m, peer_a]);
 
-        let make_obs = |rev: u64, seq: u64| LegacyObservation {
-            self_device_id: "self-1".into(),
-            virtual_ip: Ipv4Addr::new(10, 26, 0, 2),
-            virtual_gateway: Ipv4Addr::new(10, 26, 0, 1),
-            virtual_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            dns_profile: None,
-            check_network_fields: true,
-            peers: Vec::new(),
-            hint: Some(ManifestShadowHint {
-                issuer: "ctrl-a".into(),
-                network_key: "sales.ms.net".into(),
-                network_instance_id: inst.to_vec(),
-                revision: rev,
-                issuance_seq: seq,
-                authority_enabled: true,
-                ..Default::default()
-            }),
-        };
+        let make_hint = |rev: u64, seq: u64| Some(ManifestShadowHint {
+            issuer: "ctrl-a".into(),
+            network_key: "sales.ms.net".into(),
+            network_instance_id: inst.to_vec(),
+            revision: rev,
+            issuance_seq: seq,
+            authority_enabled: true,
+            ..Default::default()
+        });
 
         let diag = Arc::new(RwLock::new(ManifestShadowDiagnostics {
             enabled: true,
@@ -3983,7 +3667,7 @@ mod tests {
         //    write fails (directory blocks rename): manifest applies, but trusted-time
         //    reconciliation fails -> authority_trusted_time_reconciled_ver stays None!
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            ShadowCommand::ObserveHint { hint: make_hint(1, 1) },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -4020,7 +3704,7 @@ mod tests {
         //    clears corrupted & clock_untrusted!
         std::fs::remove_dir_all(&tt_path).unwrap();
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            ShadowCommand::ObserveHint { hint: make_hint(1, 1) },
             &mut state,
             "https://ctrl:443",
             "u1",
@@ -4040,7 +3724,7 @@ mod tests {
 
         // 3. Another same-version hint once both manifest & trusted-time succeeded is deduped.
         dispatch_shadow_command(
-            ShadowCommand::ObserveLegacy { obs: make_obs(1, 1) },
+            ShadowCommand::ObserveHint { hint: make_hint(1, 1) },
             &mut state,
             "https://ctrl:443",
             "u1",

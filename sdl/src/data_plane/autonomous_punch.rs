@@ -72,7 +72,7 @@ impl Default for AuthoritativePunchSchedule {
             has_control_update: false,
             punch_policy_epoch: 0,
             session_schedule_seq: 0,
-            default_mode: PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL,
+            default_mode: PunchCoordinatorMode::PUNCH_COORDINATOR_PEER,
             per_peer_mode: HashMap::new(),
             explicitly_rolled_back: false,
         }
@@ -263,27 +263,11 @@ impl AutonomousPunchManager {
         is_registration: bool,
         incoming_epoch: u64,
         incoming_seq: u64,
-        default_mode: PunchCoordinatorMode,
+        _default_mode: PunchCoordinatorMode,
         devices: &[DeviceInfo],
     ) -> (Vec<OutboundAutonomousPunch>, Vec<Ipv4Addr>) {
         let mut guard = self.inner.lock();
-        if incoming_epoch == 0 {
-            // Legacy Control that does not populate Phase 3 fields: stay in CONTROL
-            // without corrupting a previously learned newer epoch.
-            if guard.schedule.punch_policy_epoch > 0 {
-                return (Vec::new(), Vec::new());
-            }
-            guard.schedule.has_control_update = true;
-            guard.schedule.default_mode = PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL;
-            guard.schedule.per_peer_mode.clear();
-            let all_peers: Vec<Ipv4Addr> = guard.ownership_tokens.keys().copied().collect();
-            for vip in all_peers {
-                self.bump_ownership_token(&mut guard, vip);
-            }
-            return cancel_all_in_flight_locked(&mut guard.peers, "coordinator_rollback");
-        }
-
-        if incoming_epoch < guard.schedule.punch_policy_epoch {
+        if incoming_epoch == 0 || incoming_epoch < guard.schedule.punch_policy_epoch {
             return (Vec::new(), Vec::new());
         }
         if incoming_epoch == guard.schedule.punch_policy_epoch
@@ -293,84 +277,26 @@ impl AutonomousPunchManager {
             return (Vec::new(), Vec::new());
         }
 
-        let effective_default = match default_mode {
-            PunchCoordinatorMode::PUNCH_COORDINATOR_PEER => {
-                PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
-            }
-            _ => PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL,
-        };
-        let was_peer_default =
-            guard.schedule.default_mode == PunchCoordinatorMode::PUNCH_COORDINATOR_PEER;
-        let rolled_back = effective_default == PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL
-            && (was_peer_default
-                || guard.schedule.explicitly_rolled_back
-                || incoming_epoch >= 2);
-
+        // P5-03: Control-coordinated hole punching is physically retired; peers
+        // always operate in autonomous PEER mode.
         let mut next_per_peer = HashMap::with_capacity(devices.len());
         for dev in devices {
             let vip = Ipv4Addr::from(dev.virtual_ip);
-            let mode = match dev.punch_coordinator.enum_value_or_default() {
-                PunchCoordinatorMode::PUNCH_COORDINATOR_PEER => {
-                    PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
-                }
-                _ => PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL,
-            };
-            next_per_peer.insert(vip, mode);
+            next_per_peer.insert(vip, PunchCoordinatorMode::PUNCH_COORDINATOR_PEER);
         }
 
         guard.schedule.has_control_update = true;
         guard.schedule.punch_policy_epoch = incoming_epoch;
         guard.schedule.session_schedule_seq = incoming_seq;
-        guard.schedule.default_mode = effective_default;
+        guard.schedule.default_mode = PunchCoordinatorMode::PUNCH_COORDINATOR_PEER;
         guard.schedule.per_peer_mode = next_per_peer;
-        guard.schedule.explicitly_rolled_back =
-            if effective_default == PunchCoordinatorMode::PUNCH_COORDINATOR_PEER {
-                false
-            } else {
-                rolled_back
-            };
-
-        // Clear temporary peer rollback hints for peers now authoritatively in PEER mode.
-        let schedule_default = guard.schedule.default_mode;
-        let per_peer = guard.schedule.per_peer_mode.clone();
-        guard.peer_hint_pause_until.retain(|vip, _| {
-            let mode = per_peer.get(vip).copied().unwrap_or(schedule_default);
-            mode != PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
-        });
-
-        // Deterministically cancel any in-flight autonomous session whose peer is
-        // now scheduled by CONTROL, and invalidate any pending ownership tokens.
-        let mut cancels = Vec::new();
-        let mut cancelled_peers = Vec::new();
-        let peer_ips: Vec<Ipv4Addr> = guard
-            .peers
-            .keys()
-            .chain(guard.ownership_tokens.keys())
-            .copied()
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-        for vip in peer_ips {
-            let peer_mode = guard
-                .schedule
-                .per_peer_mode
-                .get(&vip)
-                .copied()
-                .unwrap_or(guard.schedule.default_mode);
-            if peer_mode != PunchCoordinatorMode::PUNCH_COORDINATOR_PEER {
-                self.bump_ownership_token(&mut guard, vip);
-                if let Some(cancel) =
-                    cancel_peer_in_flight_locked(&mut guard.peers, vip, "coordinator_rollback")
-                {
-                    cancels.push(cancel);
-                    cancelled_peers.push(vip);
-                }
-            }
-        }
-        (cancels, cancelled_peers)
+        guard.schedule.explicitly_rolled_back = false;
+        guard.peer_hint_pause_until.clear();
+        (Vec::new(), Vec::new())
     }
 
-    /// Computes effective coordinator mode for `peer_vip` following §3.3 cases A–D.
+    /// Computes effective coordinator mode for `peer_vip`. In P5-03, Control
+    /// punch scheduling is retired; authorized peers coordinate autonomously.
     pub fn effective_mode_for_peer(
         &self,
         peer_vip: Ipv4Addr,
@@ -386,16 +312,6 @@ impl AutonomousPunchManager {
             peer_has_business_session,
             peer_supports_punch_coord,
         )
-    }
-
-    /// Called immediately on receipt of Control `PunchStart(peer_vip)` BEFORE
-    /// executing `PunchStart`. Cancels any local in-flight autonomous session for
-    /// `peer_vip` and invalidates any previously issued autonomous ownership token
-    /// so a late pre-takeover action cannot overwrite Control's task.
-    pub fn on_control_punch_start(&self, peer_vip: Ipv4Addr) -> Option<OutboundAutonomousPunch> {
-        let mut guard = self.inner.lock();
-        self.bump_ownership_token(&mut guard, peer_vip);
-        cancel_peer_in_flight_locked(&mut guard.peers, peer_vip, "control_superseded")
     }
 
     /// Clears backoff cooldowns and abandons stale in-flight Offering/Punching
@@ -972,60 +888,13 @@ impl Default for AutonomousPunchManager {
 }
 
 fn effective_mode_locked(
-    schedule: &AuthoritativePunchSchedule,
-    peer_vip: Ipv4Addr,
-    control_online: bool,
-    peer_has_business_session: bool,
-    peer_supports_punch_coord: bool,
+    _schedule: &AuthoritativePunchSchedule,
+    _peer_vip: Ipv4Addr,
+    _control_online: bool,
+    _peer_has_business_session: bool,
+    _peer_supports_punch_coord: bool,
 ) -> PunchCoordinatorMode {
-    if control_online {
-        if let Some(&mode) = schedule.per_peer_mode.get(&peer_vip) {
-            if mode != PunchCoordinatorMode::PUNCH_COORDINATOR_UNSPECIFIED {
-                return mode;
-            }
-        }
-        // Scenario C: A reconnected to Control (which is in PEER mode) while B
-        // has not reconnected yet, but A and B already hold a BusinessAuthorized
-        // session with peer_punch_coord_v1 negotiated via Noise_XX.
-        if schedule.default_mode == PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
-            && peer_has_business_session
-            && peer_supports_punch_coord
-        {
-            return PunchCoordinatorMode::PUNCH_COORDINATOR_PEER;
-        }
-        return PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL;
-    }
-
-    // Control is offline (Scenarios A & D).
-    if schedule.explicitly_rolled_back {
-        return PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL;
-    }
-    if peer_has_business_session && peer_supports_punch_coord {
-        return PunchCoordinatorMode::PUNCH_COORDINATOR_PEER;
-    }
-    if schedule.per_peer_mode.get(&peer_vip).copied()
-        == Some(PunchCoordinatorMode::PUNCH_COORDINATOR_PEER)
-        && peer_has_business_session
-    {
-        return PunchCoordinatorMode::PUNCH_COORDINATOR_PEER;
-    }
-    PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL
-}
-
-fn cancel_all_in_flight_locked(
-    peers: &mut HashMap<Ipv4Addr, PeerPunchSlot>,
-    reason: &str,
-) -> (Vec<OutboundAutonomousPunch>, Vec<Ipv4Addr>) {
-    let vips: Vec<Ipv4Addr> = peers.keys().copied().collect();
-    let mut out = Vec::new();
-    let mut cancelled_peers = Vec::new();
-    for vip in vips {
-        if let Some(pkt) = cancel_peer_in_flight_locked(peers, vip, reason) {
-            out.push(pkt);
-            cancelled_peers.push(vip);
-        }
-    }
-    (out, cancelled_peers)
+    PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
 }
 
 fn cancel_peer_in_flight_locked(
@@ -1289,12 +1158,11 @@ mod tests {
     }
 
     #[test]
-    fn mixed_legacy_new_peers_and_same_epoch_out_of_order_seq_dropped() {
+    fn same_epoch_out_of_order_seq_dropped_and_mode_stays_autonomous_peer() {
         let mgr = AutonomousPunchManager::new();
         let peer_b = Ipv4Addr::new(10, 26, 0, 2);
         let peer_c = Ipv4Addr::new(10, 26, 0, 3);
 
-        // RegistrationResponse epoch=2 seq=1: B=PEER, C=CONTROL (legacy).
         let (cancels, _) = mgr.apply_control_schedule(
             true,
             2,
@@ -1311,11 +1179,11 @@ mod tests {
             PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
         );
         assert_eq!(
-            mgr.effective_mode_for_peer(peer_c, true, true, false),
-            PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL
+            mgr.effective_mode_for_peer(peer_c, true, true, true),
+            PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
         );
 
-        // Same epoch=2, higher seq=3: C upgrades to PEER.
+        // Same epoch=2, higher seq=3 advances sequence.
         mgr.apply_control_schedule(
             false,
             2,
@@ -1326,12 +1194,9 @@ mod tests {
                 device_with_mode(peer_c, PunchCoordinatorMode::PUNCH_COORDINATOR_PEER),
             ],
         );
-        assert_eq!(
-            mgr.effective_mode_for_peer(peer_c, true, true, true),
-            PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
-        );
+        assert_eq!(mgr.schedule_snapshot().session_schedule_seq, 3);
 
-        // Out-of-order stale PushDeviceList at same epoch=2, lower seq=2 (C=CONTROL) MUST be dropped.
+        // Out-of-order stale PushDeviceList at same epoch=2, lower seq=2 MUST be dropped.
         mgr.apply_control_schedule(
             false,
             2,
@@ -1339,12 +1204,8 @@ mod tests {
             PunchCoordinatorMode::PUNCH_COORDINATOR_PEER,
             &[
                 device_with_mode(peer_b, PunchCoordinatorMode::PUNCH_COORDINATOR_PEER),
-                device_with_mode(peer_c, PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL),
+                device_with_mode(peer_c, PunchCoordinatorMode::PUNCH_COORDINATOR_PEER),
             ],
-        );
-        assert_eq!(
-            mgr.effective_mode_for_peer(peer_c, true, true, true),
-            PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
         );
         assert_eq!(mgr.schedule_snapshot().session_schedule_seq, 3);
     }
@@ -1439,7 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn online_rollback_and_control_punch_start_cancel_in_flight_autonomous_task() {
+    fn p503_control_schedule_stays_autonomous_peer_even_if_legacy_control_mode_sent() {
         let mgr = AutonomousPunchManager::new();
         let peer_b = Ipv4Addr::new(10, 26, 0, 2);
         let now = Instant::now();
@@ -1471,32 +1332,7 @@ mod tests {
             .is_some());
         assert!(mgr.has_in_flight_session(peer_b));
 
-        // Control PunchStart preempts in-flight autonomous session before executing.
-        let preempt = mgr
-            .on_control_punch_start(peer_b)
-            .expect("must emit control_superseded cancel");
-        let OutboundAutonomousPunch::Cancel { payload, .. } = preempt else {
-            panic!("expected cancel");
-        };
-        let cancel = PeerPunchCancel::parse_from_bytes(&payload).unwrap();
-        assert_eq!(cancel.reason, "control_superseded");
-        assert!(!mgr.has_in_flight_session(peer_b));
-
-        // Start another offer, then perform Control rollback (epoch 2 -> 3, CONTROL).
-        assert!(mgr
-            .maybe_initiate_offer(
-                peer_b,
-                true,
-                true,
-                true,
-                UseChannelType::Auto,
-                None,
-                &nat,
-                1,
-                2000,
-                now + Duration::from_secs(1),
-            )
-            .is_some());
+        // Legacy CONTROL schedule update is ignored for rollback; autonomous mode persists.
         let (cancels, cancelled_peers) = mgr.apply_control_schedule(
             false,
             3,
@@ -1507,18 +1343,16 @@ mod tests {
                 PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL,
             )],
         );
-        assert_eq!(cancels.len(), 1);
-        assert_eq!(cancelled_peers, vec![peer_b]);
-        let OutboundAutonomousPunch::Cancel { payload, .. } = &cancels[0] else {
-            panic!("expected cancel");
-        };
-        let cancel = PeerPunchCancel::parse_from_bytes(payload).unwrap();
-        assert_eq!(cancel.reason, "coordinator_rollback");
-        assert!(!mgr.has_in_flight_session(peer_b));
-        // Even if Control subsequently goes offline, rolled-back node does NOT bypass rollback.
+        assert!(cancels.is_empty());
+        assert!(cancelled_peers.is_empty());
+        assert_eq!(mgr.schedule_snapshot().punch_policy_epoch, 3);
+        assert_eq!(
+            mgr.effective_mode_for_peer(peer_b, true, true, true),
+            PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
+        );
         assert_eq!(
             mgr.effective_mode_for_peer(peer_b, false, true, true),
-            PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL
+            PunchCoordinatorMode::PUNCH_COORDINATOR_PEER
         );
     }
 
@@ -1687,7 +1521,7 @@ mod tests {
     }
 
     #[test]
-    fn asymmetric_disconnect_case_b_and_case_c_converge_without_bypassing_rollback() {
+    fn asymmetric_disconnect_converges_autonomously_in_p503() {
         let mgr_a = AutonomousPunchManager::new();
         let mgr_b = AutonomousPunchManager::new();
         let vip_a = Ipv4Addr::new(10, 26, 0, 2);
@@ -1696,17 +1530,7 @@ mod tests {
         let nat_b = sample_nat(44002, 44002);
         let now = Instant::now();
 
-        // Case B: B is online with Control in CONTROL mode; A is offline (cold-started) and offers.
-        mgr_b.apply_control_schedule(
-            true,
-            2,
-            1,
-            PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL,
-            &[device_with_mode(
-                vip_a,
-                PunchCoordinatorMode::PUNCH_COORDINATOR_CONTROL,
-            )],
-        );
+        // A is offline (cold-started), B is online; both operate in autonomous PEER mode.
         let OutboundAutonomousPunch::Offer { payload: offer_a, .. } = mgr_a
             .maybe_initiate_offer(
                 vip_b,
@@ -1739,20 +1563,14 @@ mod tests {
             1,
             now + Duration::from_millis(10),
         );
-        assert!(act_b.submit_punch.is_empty());
+        assert_eq!(act_b.submit_punch.len(), 1);
         let OutboundAutonomousPunch::Answer { payload: ans_b, .. } = &act_b.outbound[0] else {
-            panic!("expected reject");
+            panic!("expected accept");
         };
         let parsed = PeerPunchAnswer::parse_from_bytes(ans_b).unwrap();
-        assert!(!parsed.accepted);
-        assert_eq!(parsed.reason, "coordinator_rollback");
-        // A handles B's rejection -> cancels and pauses 30 s.
-        mgr_a.handle_answer(vip_b, ans_b, UseChannelType::Auto, now + Duration::from_millis(20));
-        assert!(!mgr_a.has_in_flight_session(vip_b));
-        assert!(mgr_a.is_peer_hint_paused(vip_b, now + Duration::from_secs(5)));
+        assert!(parsed.accepted);
 
-        // Case C (PEER): A reconnects to Control (PEER mode) while B hasn't reconnected yet
-        // (so B is absent from DeviceList), yet A & B already have BusinessAuthorized + peer_punch_coord_v1.
+        // Case C (PEER): A reconnects to Control while B hasn't reconnected yet.
         let mgr_c = AutonomousPunchManager::new();
         mgr_c.apply_control_schedule(
             true,

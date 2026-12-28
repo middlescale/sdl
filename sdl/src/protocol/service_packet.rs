@@ -13,11 +13,12 @@ pub enum Protocol {
     HandshakeResponse,
     /// 客户端上报状态
     ClientStatusInfo,
-    PunchRequest,
-    PunchAck,
-    PunchStart,
-    PunchResult,
-    PunchCancel,
+    // Permanently retired protocol numbers (Phase 5 P5-03): NEVER reuse.
+    ReservedRetiredPunchRequest,
+    ReservedRetiredPunchAck,
+    ReservedRetiredPunchStart,
+    ReservedRetiredPunchResult,
+    ReservedRetiredPunchCancel,
     DeviceAuthRequest,
     DeviceAuthAck,
     DeviceAuthChallenge,
@@ -31,8 +32,8 @@ pub enum Protocol {
     DebugWatchStopRequest,
     DebugWatchStopResponse,
     DebugWatchEvent,
-    GatewayReportRequest,
-    GatewayReportAck,
+    ReservedRetiredGatewayReportRequest,
+    ReservedRetiredGatewayReportAck,
     GatewayConnectHello,
     GatewayConnectAck,
     RefreshGatewayGrantRequest,
@@ -65,11 +66,11 @@ impl From<u8> for Protocol {
             5 => Self::HandshakeRequest,
             6 => Self::HandshakeResponse,
             9 => Self::ClientStatusInfo,
-            10 => Self::PunchRequest,
-            11 => Self::PunchAck,
-            12 => Self::PunchStart,
-            13 => Self::PunchResult,
-            14 => Self::PunchCancel,
+            10 => Self::ReservedRetiredPunchRequest,
+            11 => Self::ReservedRetiredPunchAck,
+            12 => Self::ReservedRetiredPunchStart,
+            13 => Self::ReservedRetiredPunchResult,
+            14 => Self::ReservedRetiredPunchCancel,
             15 => Self::DeviceAuthRequest,
             16 => Self::DeviceAuthAck,
             23 => Self::DeviceAuthChallenge,
@@ -83,8 +84,8 @@ impl From<u8> for Protocol {
             33 => Self::DebugWatchStopRequest,
             34 => Self::DebugWatchStopResponse,
             35 => Self::DebugWatchEvent,
-            17 => Self::GatewayReportRequest,
-            18 => Self::GatewayReportAck,
+            17 => Self::ReservedRetiredGatewayReportRequest,
+            18 => Self::ReservedRetiredGatewayReportAck,
             19 => Self::GatewayConnectHello,
             20 => Self::GatewayConnectAck,
             21 => Self::RefreshGatewayGrantRequest,
@@ -119,11 +120,11 @@ impl Into<u8> for Protocol {
             Self::HandshakeRequest => 5,
             Self::HandshakeResponse => 6,
             Self::ClientStatusInfo => 9,
-            Self::PunchRequest => 10,
-            Self::PunchAck => 11,
-            Self::PunchStart => 12,
-            Self::PunchResult => 13,
-            Self::PunchCancel => 14,
+            Self::ReservedRetiredPunchRequest => 10,
+            Self::ReservedRetiredPunchAck => 11,
+            Self::ReservedRetiredPunchStart => 12,
+            Self::ReservedRetiredPunchResult => 13,
+            Self::ReservedRetiredPunchCancel => 14,
             Self::DeviceAuthRequest => 15,
             Self::DeviceAuthAck => 16,
             Self::DeviceAuthChallenge => 23,
@@ -137,8 +138,8 @@ impl Into<u8> for Protocol {
             Self::DebugWatchStopRequest => 33,
             Self::DebugWatchStopResponse => 34,
             Self::DebugWatchEvent => 35,
-            Self::GatewayReportRequest => 17,
-            Self::GatewayReportAck => 18,
+            Self::ReservedRetiredGatewayReportRequest => 17,
+            Self::ReservedRetiredGatewayReportAck => 18,
             Self::GatewayConnectHello => 19,
             Self::GatewayConnectAck => 20,
             Self::RefreshGatewayGrantRequest => 21,
@@ -168,13 +169,22 @@ mod tests {
     use super::Protocol;
 
     #[test]
-    fn punch_protocol_mapping_roundtrip() {
-        let cases = [
-            (10u8, Protocol::PunchRequest),
-            (11u8, Protocol::PunchAck),
-            (12u8, Protocol::PunchStart),
-            (13u8, Protocol::PunchResult),
-            (14u8, Protocol::PunchCancel),
+    fn retired_protocol_numbers_are_permanently_locked() {
+        let retired = [
+            (10u8, Protocol::ReservedRetiredPunchRequest),
+            (11u8, Protocol::ReservedRetiredPunchAck),
+            (12u8, Protocol::ReservedRetiredPunchStart),
+            (13u8, Protocol::ReservedRetiredPunchResult),
+            (14u8, Protocol::ReservedRetiredPunchCancel),
+            (17u8, Protocol::ReservedRetiredGatewayReportRequest),
+            (18u8, Protocol::ReservedRetiredGatewayReportAck),
+        ];
+        for (raw, expect) in retired {
+            assert_eq!(Protocol::from(raw), expect);
+            let back: u8 = expect.into();
+            assert_eq!(back, raw);
+        }
+        let active = [
             (15u8, Protocol::DeviceAuthRequest),
             (16u8, Protocol::DeviceAuthAck),
             (23u8, Protocol::DeviceAuthChallenge),
@@ -188,17 +198,22 @@ mod tests {
             (33u8, Protocol::DebugWatchStopRequest),
             (34u8, Protocol::DebugWatchStopResponse),
             (35u8, Protocol::DebugWatchEvent),
-            (17u8, Protocol::GatewayReportRequest),
-            (18u8, Protocol::GatewayReportAck),
             (21u8, Protocol::RefreshGatewayGrantRequest),
             (22u8, Protocol::RefreshGatewayGrantResponse),
             (25u8, Protocol::DnsQueryRequest),
             (26u8, Protocol::DnsQueryResponse),
+            (36u8, Protocol::ManifestShadowPull),
+            (37u8, Protocol::ManifestShadowResponse),
         ];
-        for (raw, expect) in cases {
+        for (raw, expect) in active {
             assert_eq!(Protocol::from(raw), expect);
             let back: u8 = expect.into();
             assert_eq!(back, raw);
+            assert!(
+                !retired.iter().any(|(r, _)| *r == raw),
+                "active protocol {} collided with retired number",
+                raw
+            );
         }
     }
 

@@ -15,18 +15,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     response.server_time_unix_ms,
                 );
         }
-        let shadow_observation = self.runtime.control_session.shadow_enabled().then(|| {
-            crate::control::manifest_shadow::LegacyObservation {
-                self_device_id: self.runtime.config.device_id.clone(),
-                virtual_ip: current_device.virtual_ip,
-                virtual_gateway: current_device.virtual_gateway,
-                virtual_netmask: current_device.virtual_netmask,
-                dns_profile: None,
-                check_network_fields: false,
-                peers: response.device_info_list.clone(),
-                hint: response.manifest_shadow_hint.as_ref().cloned(),
-            }
-        });
+        let shadow_hint = response.manifest_shadow_hint.as_ref().cloned();
         let _device_list_update_guard = self.device_list_update_lock.lock();
         if self.runtime.control_session.manifest_authority_negotiated() {
             if let Some(hint) = response.manifest_shadow_hint.as_ref() {
@@ -107,9 +96,7 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             self.runtime.control_session.report_client_status();
         }
         drop(_device_list_update_guard);
-        if let Some(obs) = shadow_observation {
-            self.runtime.control_session.observe_shadow_legacy(obs);
-        }
+        self.runtime.control_session.observe_shadow_hint(shadow_hint);
         Ok(())
     }
 
@@ -135,16 +122,12 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 (authoritative_devices, ip_list)
             }
             None => {
-                let ip_list: Vec<PeerInfo> = device_info_list
-                    .into_iter()
-                    .map(PeerInfo::from_control_device)
-                    .collect();
-                let next_devices: HashMap<Ipv4Addr, PeerInfo> = ip_list
-                    .iter()
-                    .cloned()
-                    .map(|peer| (peer.virtual_ip, peer))
-                    .collect();
-                (next_devices, ip_list)
+                // P5-03: unsigned DeviceList static authority fallback is physically
+                // retired. Fail closed when manifest authority is not active.
+                log::warn!(
+                    "ignoring unsigned DeviceList because manifest authority is not active (fail-closed in P5-03)"
+                );
+                return None;
             }
         };
         let previous_peers = {
@@ -843,50 +826,9 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             .nat_info_map
             .write()
             .retain(|vip, _| active_vips.contains(vip) && !reset_vips.contains(vip));
-        // P5-01 (`noise_only_peer_crypto_v1`): in authoritative manifest mode with
-        // Noise_XX negotiated, peer data-plane ciphers are established exclusively
-        // by Phase 2 Noise_XX handshakes. Never derive legacy online_kx_pub keys
-        // or call `rotate_peer_session_ciphers`, which would wipe active Noise_XX
-        // ciphers when Control stops distributing `DeviceInfo.online_kx_pub`.
-        let skip_legacy_online_kx = self.runtime.state.manifest_authority.read().is_enabled()
-            && self
-                .runtime
-                .control_session
-                .peer_handshake_noise_xx_negotiated();
-        if !skip_legacy_online_kx {
-            let mut peer_session_ciphers = std::collections::HashMap::with_capacity(ip_list.len());
-            let local_online_session_key = self.runtime.state.peers.crypto.online_session_key();
-            for peer_info in &ip_list {
-                let Some(local_online_session_key) = local_online_session_key.as_ref() else {
-                    log::warn!("missing local online session key, skip deriving peer session ciphers");
-                    break;
-                };
-                match crate::util::derive_peer_session_key(
-                    local_online_session_key,
-                    &peer_info.online_kx_pub,
-                    &self.runtime.config.token,
-                )
-                .and_then(crate::cipher::Cipher::new_key)
-                {
-                    Ok(cipher) => {
-                        peer_session_ciphers.insert(peer_info.identity(), cipher);
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "derive peer session cipher failed peer={} device_id={} err={:?}",
-                            peer_info.virtual_ip,
-                            peer_info.device_id,
-                            err
-                        );
-                    }
-                }
-            }
-            self.runtime
-                .state
-                .peers
-                .crypto
-                .rotate_peer_session_ciphers(peer_session_ciphers);
-        }
+        // P5-03: legacy online_kx_pub key derivation and rotate_peer_session_ciphers
+        // are physically retired; peer data-plane ciphers are established exclusively
+        // via Noise_XX handshakes.
         self.runtime
             .state
             .peers
@@ -2436,6 +2378,44 @@ pub(in crate::handle::recv_data) mod tests {
             "Noise_XX cipher hard deadline must remain enforced"
         );
         let _ = retained_cipher;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p503_prepare_device_list_update_fails_closed_without_active_manifest_authority() {
+        let dir =
+            std::env::temp_dir().join(format!("sdl-p503-devlist-failclosed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let handler = build_test_handler(
+            "dev-self",
+            vec![0x11u8; 32],
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        // Manifest authority is intentionally NOT activated.
+        assert!(!handler.runtime.state.manifest_authority.read().is_enabled());
+
+        let mut peer_dev = crate::proto::message::DeviceInfo::new();
+        peer_dev.name = "unsigned-peer".to_string();
+        peer_dev.virtual_ip = u32::from(Ipv4Addr::new(10, 26, 0, 9));
+        peer_dev.device_id = "dev-unsigned".to_string();
+        peer_dev.device_pub_key = vec![0x42; 32];
+
+        // P5-03: unsigned DeviceList must fail closed and leave PeerTable empty.
+        let update = handler.prepare_device_list_update(vec![peer_dev], 1);
+        assert!(
+            update.is_none(),
+            "prepare_device_list_update must fail closed when manifest authority is inactive"
+        );
+        assert!(
+            handler.runtime.state.peers.list().is_empty(),
+            "peer table must remain empty when unsigned DeviceList is rejected"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
