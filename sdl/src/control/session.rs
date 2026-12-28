@@ -1042,13 +1042,20 @@ impl ControlSession {
                 let _ = wake_receiver.recv_timeout(sleep_dur);
                 continue;
             }
-            let ondemand_mode = self.sync_scheduler.lock().mode() == ControlSyncMode::OnDemand;
-            if ondemand_mode {
+            let (ondemand_mode, has_active_grants) = {
+                let sched = self.sync_scheduler.lock();
+                (
+                    sched.mode() == ControlSyncMode::OnDemand,
+                    sched.has_active_gateway_grants(),
+                )
+            };
+            if ondemand_mode && has_active_grants {
                 if self.try_enter_dormant_atomic() {
                     continue;
                 }
-                // In OnDemand mode, suppress 10s Control heartbeats and periodic
-                // ClientStatusInfo reports while waiting for the short 5s grace window.
+                // In OnDemand mode with active Gateway grants, suppress 10s Control
+                // heartbeats and periodic ClientStatusInfo reports while waiting for
+                // the short 5s grace window.
                 let _ = wake_receiver.recv_timeout(Duration::from_millis(250));
                 continue;
             }

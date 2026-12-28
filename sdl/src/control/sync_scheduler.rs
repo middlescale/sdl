@@ -692,6 +692,9 @@ impl ControlSyncScheduler {
     /// - mode != OnDemand
     /// - not currently Connected
     /// - any peer is still in `CONTROL` punch coordinator mode (`!all_peers_autonomous`)
+    /// - no active Gateway grant is installed (`self.grants.is_empty()`, e.g. right after
+    ///   Control restarts while Gateways are still reconnecting — entering Dormant would
+    ///   strand the client without any Gateway grant or Gateway wakeup path)
     /// - any interactive request or urgent wakeup is pending
     /// - idle grace period (`idle_disconnect_grace_secs`) has not elapsed
     pub fn try_enter_dormant(
@@ -702,6 +705,7 @@ impl ControlSyncScheduler {
         if self.mode != ControlSyncMode::OnDemand
             || self.conn_state != ControlConnectionState::Connected
             || !all_peers_autonomous
+            || self.grants.is_empty()
             || self.pending_interactive_requests > 0
             || self.urgent_wakeup_pending
         {
@@ -714,6 +718,10 @@ impl ControlSyncScheduler {
         self.flush_connected_duration(now_mono_ms);
         self.conn_state = ControlConnectionState::Dormant;
         true
+    }
+
+    pub fn has_active_gateway_grants(&self) -> bool {
+        !self.grants.is_empty()
     }
 
     /// Independent Timer A (`hard_deadline_timer`): enforces exact credential
@@ -1463,6 +1471,18 @@ mod tests {
             0,
         );
         sched.on_control_connected(1_760_000_000_000, 0);
+
+        // Guard: refuse Dormant when no active Gateway grant is installed yet.
+        assert!(!sched.try_enter_dormant(10_000, true));
+        sched.update_gateway_grants(
+            vec![GrantScheduleEntry {
+                gateway_id: "gw-1".into(),
+                hard_expire_unix_ms: 1_760_000_000_000 + 24 * 3_600_000,
+                soft_refresh_after_unix_ms: 1_760_000_000_000 + 12 * 3_600_000,
+            }],
+            1_760_000_000_000,
+            0,
+        );
 
         // Case 1: Request arrives right BEFORE Dormant transition -> cancels sleep & reuses active conn!
         assert_eq!(

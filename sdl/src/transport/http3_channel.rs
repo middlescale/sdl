@@ -31,6 +31,7 @@ const CONTROL_HTTP3_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Http3Command {
     Send(Vec<u8>),
+    Close,
 }
 
 enum Http3ReadEvent {
@@ -158,6 +159,7 @@ impl Http3Channel {
 
     pub fn reset_connection(&self) {
         self.config_rev.fetch_add(1, Ordering::Relaxed);
+        let _ = self.sender.try_send(Http3Command::Close);
     }
 
     pub fn send_packet<B: AsRef<[u8]>>(&self, packet: &NetPacket<B>) -> io::Result<()> {
@@ -199,6 +201,11 @@ async fn run_http3_worker(
                     break;
                 };
                 match command {
+                    Http3Command::Close => {
+                        if let Some(connection) = active.take() {
+                            connection.close();
+                        }
+                    }
                     Http3Command::Send(data) => {
                         let addr = server_addr.load();
                         let current_rev = config_rev.load(Ordering::Relaxed);
@@ -435,6 +442,7 @@ fn drain_pending_commands(receiver: &mut Receiver<Http3Command>) -> usize {
     loop {
         match receiver.try_recv() {
             Ok(Http3Command::Send(_)) => drained += 1,
+            Ok(Http3Command::Close) => {}
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return drained,
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return drained,
         }
@@ -582,12 +590,14 @@ mod tests {
     }
 
     #[test]
-    fn reset_connection_bumps_revision() {
+    fn reset_connection_bumps_revision_and_queues_close() {
         let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let channel = Http3Channel::new(addr, "https://control.example.com/control").unwrap();
         let before = channel.config_rev.load(Ordering::Relaxed);
         channel.reset_connection();
         assert_eq!(channel.config_rev.load(Ordering::Relaxed), before + 1);
+        let mut rx = channel.receiver.lock().take().expect("receiver");
+        assert!(matches!(rx.try_recv(), Ok(Http3Command::Close)));
     }
 
     #[test]
