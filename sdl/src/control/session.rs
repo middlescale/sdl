@@ -185,6 +185,15 @@ impl PendingControlClockRtt {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DormantQueuedPacket {
+    raw: Vec<u8>,
+    protocol: Protocol,
+    transport_protocol: u8,
+    request_id: Option<u64>,
+    deadline: Option<Instant>,
+}
+
 #[derive(Clone)]
 pub struct ControlSession {
     shadow: super::manifest_shadow::ShadowCoordinator,
@@ -210,7 +219,7 @@ pub struct ControlSession {
     pending_clock_rtt: Arc<Mutex<PendingControlClockRtt>>,
     sync_clock: Arc<TrustedSyncClock>,
     sync_scheduler: Arc<Mutex<ControlSyncScheduler>>,
-    dormant_queue: Arc<Mutex<Vec<Vec<u8>>>>,
+    dormant_queue: Arc<Mutex<Vec<DormantQueuedPacket>>>,
     all_peers_autonomous_check: Arc<RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
     on_control_dial_failed: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     wake_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -440,20 +449,24 @@ impl ControlSession {
 
     pub(crate) fn trigger_ondemand_sync(&self, pull_manifest: bool) {
         let now_mono = self.sync_clock.now_mono_ms();
-        if pull_manifest {
-            self.pending_manifest_pull_after_connect
-                .store(true, Ordering::SeqCst);
-        }
         let connected = {
             let mut sched = self.sync_scheduler.lock();
-            sched.request_urgent_wakeup(now_mono);
-            sched.connection_state() == ControlConnectionState::Connected && self.is_control_online()
+            let is_connected = sched.connection_state() == ControlConnectionState::Connected
+                && self.is_control_online();
+            if is_connected {
+                sched.touch_activity(now_mono);
+            } else {
+                if pull_manifest {
+                    self.pending_manifest_pull_after_connect
+                        .store(true, Ordering::SeqCst);
+                }
+                sched.request_urgent_wakeup(now_mono);
+            }
+            is_connected
         };
         if connected && pull_manifest {
-            self.pending_manifest_pull_after_connect
-                .store(false, Ordering::SeqCst);
             let _ = self.send_service_header_only(service_packet::Protocol::ManifestShadowPull);
-        } else {
+        } else if !connected {
             self.wake_scheduler();
         }
     }
@@ -509,17 +522,30 @@ impl ControlSession {
     }
 
     fn flush_dormant_queue(&self) {
-        let queued: Vec<Vec<u8>> = {
+        let queued: Vec<DormantQueuedPacket> = {
             let mut q = self.dormant_queue.lock();
             std::mem::take(&mut *q)
         };
-        for raw in queued {
-            if let Ok(pkt) = NetPacket::new(raw) {
-                let _ = self.send_packet_direct(&pkt);
+        let mut sent_status = false;
+        for entry in queued {
+            let expired = entry.deadline.is_some_and(|dl| Instant::now() >= dl);
+            if !expired {
+                if let Ok(pkt) = NetPacket::new(entry.raw) {
+                    if pkt.protocol() == Protocol::Service
+                        && service_packet::Protocol::from(pkt.transport_protocol())
+                            == service_packet::Protocol::ClientStatusInfo
+                    {
+                        sent_status = true;
+                    }
+                    let _ = self.send_packet_direct(&pkt);
+                }
             }
             self.sync_scheduler
                 .lock()
                 .on_interactive_request_done(self.sync_clock.now_mono_ms());
+        }
+        if !sent_status && self.exit_node_state.read().enabled {
+            let _ = self.send_client_status_report_packet();
         }
         if self
             .pending_manifest_pull_after_connect
@@ -537,7 +563,26 @@ impl ControlSession {
         }
     }
 
+    fn exit_node_requires_live_control(&self) -> bool {
+        exit_node_state_requires_live_control(&self.exit_node_state.read())
+    }
+
+    pub fn wake_for_interactive_control(&self) {
+        let now_mono = self.sync_clock.now_mono_ms();
+        let mut sched = self.sync_scheduler.lock();
+        if sched.is_dormant() {
+            sched.request_urgent_wakeup(now_mono);
+            drop(sched);
+            self.wake_scheduler();
+        } else {
+            sched.touch_activity(now_mono);
+        }
+    }
+
     fn try_enter_dormant_atomic(&self) -> bool {
+        if self.exit_node_requires_live_control() {
+            return false;
+        }
         let all_autonomous = self
             .all_peers_autonomous_check
             .read()
@@ -587,6 +632,9 @@ impl ControlSession {
 
     pub(crate) fn mark_control_offline(&self) {
         self.control_online.store(false, Ordering::Relaxed);
+        self.sync_scheduler
+            .lock()
+            .on_control_disconnected(self.sync_clock.now_mono_ms());
     }
 
     pub(crate) fn mark_offline_cold_start_active(&self) {
@@ -607,7 +655,47 @@ impl ControlSession {
         self.data_plane.current_device()
     }
 
+    pub(crate) fn cancel_dormant_request(
+        &self,
+        protocol: Protocol,
+        transport_protocol: u8,
+        request_id: u64,
+    ) -> usize {
+        let now_mono = self.sync_clock.now_mono_ms();
+        let mut sched = self.sync_scheduler.lock();
+        let mut q = self.dormant_queue.lock();
+        let before = q.len();
+        q.retain(|entry| {
+            !(entry.protocol == protocol
+                && entry.transport_protocol == transport_protocol
+                && entry.request_id == Some(request_id))
+        });
+        let removed = before.saturating_sub(q.len());
+        for _ in 0..removed {
+            sched.on_interactive_request_done(now_mono);
+        }
+        removed
+    }
+
     pub fn send_packet<B: AsRef<[u8]>>(&self, packet: &NetPacket<B>) -> io::Result<()> {
+        self.send_packet_with_interactive_meta(packet, false, None, None)
+    }
+
+    fn send_packet_with_interactive<B: AsRef<[u8]>>(
+        &self,
+        packet: &NetPacket<B>,
+        force_interactive: bool,
+    ) -> io::Result<()> {
+        self.send_packet_with_interactive_meta(packet, force_interactive, None, None)
+    }
+
+    fn send_packet_with_interactive_meta<B: AsRef<[u8]>>(
+        &self,
+        packet: &NetPacket<B>,
+        force_interactive: bool,
+        request_id: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
         let is_bootstrap = packet.protocol() == Protocol::Service
             && matches!(
                 service_packet::Protocol::from(packet.transport_protocol()),
@@ -617,28 +705,44 @@ impl ControlSession {
                     | service_packet::Protocol::DeviceAuthProof
             );
         if !is_bootstrap {
-            let is_interactive = packet.protocol() == Protocol::Service
-                && matches!(
-                    service_packet::Protocol::from(packet.transport_protocol()),
-                    service_packet::Protocol::DeviceRenameRequest
-                        | service_packet::Protocol::DnsQueryRequest
-                        | service_packet::Protocol::ManifestShadowPull
-                        | service_packet::Protocol::RefreshGatewayGrantRequest
-                        | service_packet::Protocol::DebugCollectResponse
-                );
+            let is_interactive = packet_is_interactive_for_dormant(
+                packet.protocol(),
+                packet.transport_protocol(),
+                force_interactive,
+            );
             let now_mono = self.sync_clock.now_mono_ms();
             let mut sched = self.sync_scheduler.lock();
-            if sched.is_dormant() {
+            let defer_for_offline_or_dormant = sched.is_dormant() || !self.is_control_online();
+            if defer_for_offline_or_dormant {
                 if !is_interactive {
                     // Never wake Dormant or write to closed stream for background status/ping.
                     return Ok(());
                 }
-                let dispatch = sched.on_interactive_request(now_mono);
-                if dispatch == InteractiveDispatch::WakeAndQueue {
-                    let mut q = self.dormant_queue.lock();
-                    if q.len() < 32 {
-                        q.push(packet.buffer().as_ref().to_vec());
+                let mut q = self.dormant_queue.lock();
+                // Prune any already-expired queued interactive entries so timed-out
+                // requests never occupy queue slots or leak pending_interactive_requests.
+                let now = Instant::now();
+                let before_prune = q.len();
+                q.retain(|entry| entry.deadline.is_none_or(|dl| now < dl));
+                for _ in 0..before_prune.saturating_sub(q.len()) {
+                    sched.on_interactive_request_done(now_mono);
+                }
+                if q.len() < 32 {
+                    let dispatch = sched.on_interactive_request(now_mono);
+                    if dispatch == InteractiveDispatch::WakeAndQueue {
+                        q.push(DormantQueuedPacket {
+                            raw: packet.buffer().as_ref().to_vec(),
+                            protocol: packet.protocol(),
+                            transport_protocol: packet.transport_protocol(),
+                            request_id,
+                            deadline,
+                        });
+                        drop(q);
+                        drop(sched);
+                        self.wake_scheduler();
+                        return Ok(());
                     }
+                } else {
                     drop(q);
                     drop(sched);
                     self.wake_scheduler();
@@ -938,6 +1042,9 @@ impl ControlSession {
 
     fn force_reconnect_without_callback(&self, reason: String) -> bool {
         let was_online = self.control_online.swap(false, Ordering::Relaxed);
+        self.sync_scheduler
+            .lock()
+            .on_control_disconnected(self.sync_clock.now_mono_ms());
         let offline_data_plane = self.offline_data_plane_active.load(Ordering::Relaxed);
         if !was_online && (offline_data_plane || self.current_device().status.offline()) {
             return false;
@@ -982,6 +1089,9 @@ impl ControlSession {
         let mut last_relay_repunch_at = Instant::now();
         let mut last_periodic_repunch_target = None;
         let mut last_mapping_report_at: Option<Instant> = None;
+        let mut last_initial_manifest_pull_at = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or_else(Instant::now);
         loop {
             if stop_receiver.try_recv().is_ok() {
                 break;
@@ -991,10 +1101,14 @@ impl ControlSession {
                 // scheduled Check-in, urgent wakeup, or interactive request.
                 if self.is_dormant() {
                     let now_unix = self.sync_clock.now_unix_ms();
+                    let now_mono = self.sync_clock.now_mono_ms();
                     let (due, wait_ms) = {
-                        let sched = self.sync_scheduler.lock();
+                        let mut sched = self.sync_scheduler.lock();
                         let next_at = sched.next_checkin_at_unix_ms(now_unix);
                         let due = sched.is_checkin_due(now_unix);
+                        if due {
+                            sched.begin_wakeup_dial(now_mono);
+                        }
                         (due, (next_at - now_unix).max(0) as u64)
                     };
                     if !due {
@@ -1038,22 +1152,37 @@ impl ControlSession {
                 let _ = wake_receiver.recv_timeout(sleep_dur);
                 continue;
             }
-            let (ondemand_mode, has_active_grants) = {
+            let (ondemand_mode, has_active_grants, has_verified_manifest) = {
                 let sched = self.sync_scheduler.lock();
                 (
                     sched.mode() == ControlSyncMode::OnDemand,
                     sched.has_active_gateway_grants(),
+                    sched.has_verified_manifest(),
                 )
             };
-            if ondemand_mode && has_active_grants {
+            if ondemand_mode
+                && has_active_grants
+                && has_verified_manifest
+                && !self.exit_node_requires_live_control()
+            {
                 if self.try_enter_dormant_atomic() {
                     continue;
                 }
-                // In OnDemand mode with active Gateway grants, suppress 10s Control
-                // heartbeats and periodic ClientStatusInfo reports while waiting for
-                // the short 5s grace window.
+                // In OnDemand mode with active Gateway grants and verified Manifest,
+                // suppress 10s Control heartbeats and periodic ClientStatusInfo reports
+                // while waiting for the short 5s grace window.
                 let _ = wake_receiver.recv_timeout(Duration::from_millis(250));
                 continue;
+            }
+            if ondemand_mode
+                && !has_verified_manifest
+                && last_initial_manifest_pull_at.elapsed() >= Duration::from_secs(2)
+            {
+                last_initial_manifest_pull_at = Instant::now();
+                // Request a DeviceList snapshot so Control returns the full
+                // ManifestShadowHint (including network_key + instance_id scope)
+                // once all initial members finish binding and rev=1 is published.
+                let _ = self.send_service_header_only(service_packet::Protocol::PullDeviceList);
             }
             let unanswered = self.unanswered_heartbeats.load(Ordering::Relaxed);
             if unanswered >= CONTROL_UNANSWERED_HEARTBEATS_BEFORE_RECONNECT {
@@ -1197,6 +1326,15 @@ impl ControlSession {
         transport: service_packet::Protocol,
         payload: &[u8],
     ) -> anyhow::Result<()> {
+        self.send_service_payload_with_interactive(transport, payload, false)
+    }
+
+    fn send_service_payload_with_interactive(
+        &self,
+        transport: service_packet::Protocol,
+        payload: &[u8],
+        force_interactive: bool,
+    ) -> anyhow::Result<()> {
         let mut packet = NetPacket::new(vec![0u8; HEAD_LEN + payload.len()])?;
         let current_device = self.current_device();
         packet.set_source(current_device.virtual_ip);
@@ -1206,7 +1344,7 @@ impl ControlSession {
         packet.set_protocol(Protocol::Service);
         packet.set_transport_protocol(transport.into());
         packet.set_payload(payload)?;
-        self.send_packet(&packet)?;
+        self.send_packet_with_interactive(&packet, force_interactive)?;
         Ok(())
     }
 
@@ -1321,6 +1459,7 @@ impl ControlSession {
         &self,
         request_id: u64,
         new_name: String,
+        timeout: Option<Duration>,
     ) -> anyhow::Result<()> {
         let current_device = self.current_device();
         if current_device.virtual_ip.is_unspecified() {
@@ -1332,7 +1471,8 @@ impl ControlSession {
             self.config.device_id.clone(),
             new_name,
         )?;
-        self.send_packet(&packet)?;
+        let deadline = timeout.map(|dur| Instant::now() + dur);
+        self.send_packet_with_interactive_meta(&packet, true, Some(request_id), deadline)?;
         Ok(())
     }
 
@@ -1367,6 +1507,16 @@ impl ControlSession {
 
     pub fn report_client_status(&self) {
         if let Err(e) = self.send_client_status_report_packet() {
+            log::warn!("{:?}", e)
+        }
+    }
+
+    pub fn report_interactive_client_status(&self) {
+        if let Err(e) = self.send_status_report_packet_for_target_internal(
+            PunchTriggerReason::StatusReportOnly,
+            None,
+            true,
+        ) {
             log::warn!("{:?}", e)
         }
     }
@@ -1567,6 +1717,15 @@ impl ControlSession {
         reason: PunchTriggerReason,
         recovery_punch_target: Option<std::net::Ipv4Addr>,
     ) -> io::Result<()> {
+        self.send_status_report_packet_for_target_internal(reason, recovery_punch_target, false)
+    }
+
+    fn send_status_report_packet_for_target_internal(
+        &self,
+        reason: PunchTriggerReason,
+        recovery_punch_target: Option<std::net::Ipv4Addr>,
+        force_interactive: bool,
+    ) -> io::Result<()> {
         let device_info = self.current_device();
         if device_info.status.offline() {
             return Ok(());
@@ -1645,8 +1804,12 @@ impl ControlSession {
             .write_to_bytes()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("up_status_packet {:?}", e)))
             .and_then(|buf| {
-                self.send_service_payload(service_packet::Protocol::ClientStatusInfo, &buf)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+                self.send_service_payload_with_interactive(
+                    service_packet::Protocol::ClientStatusInfo,
+                    &buf,
+                    force_interactive,
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
             });
         if result.is_err() && mapping_changed {
             self.nat_test.mark_mapping_changed();
@@ -1961,11 +2124,34 @@ fn control_reconnect_delay(
     initial_delay.saturating_mul(multiplier).min(max_delay)
 }
 
+fn exit_node_state_requires_live_control(state: &ExitNodeLocalState) -> bool {
+    state.enabled || state.selected_identity.is_some()
+}
+
+fn packet_is_interactive_for_dormant(
+    protocol: Protocol,
+    transport_protocol: u8,
+    force_interactive: bool,
+) -> bool {
+    force_interactive
+        || (protocol == Protocol::Service
+            && matches!(
+                service_packet::Protocol::from(transport_protocol),
+                service_packet::Protocol::DeviceRenameRequest
+                    | service_packet::Protocol::DnsQueryRequest
+                    | service_packet::Protocol::ManifestShadowPull
+                    | service_packet::Protocol::RefreshGatewayGrantRequest
+                    | service_packet::Protocol::DebugCollectResponse
+            ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        control_reconnect_delay, gateway_grant_refresh_mode, next_periodic_repunch_target,
-        registration_ip_policy, remaining_interval, retry_cooldown_elapsed,
+        control_reconnect_delay, exit_node_state_requires_live_control,
+        gateway_grant_refresh_mode, next_periodic_repunch_target,
+        packet_is_interactive_for_dormant, registration_ip_policy, remaining_interval,
+        retry_cooldown_elapsed,
     };
     use std::net::Ipv4Addr;
     use std::time::Duration;
@@ -2165,5 +2351,170 @@ mod tests {
                 .on_response(),
             Some(t40)
         );
+    }
+
+    #[test]
+    fn exit_node_requires_live_control_for_provider_or_consumer_only() {
+        use crate::core::ExitNodeLocalState;
+
+        let idle = ExitNodeLocalState::default();
+        assert!(!exit_node_state_requires_live_control(&idle));
+
+        let provider = ExitNodeLocalState {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(exit_node_state_requires_live_control(&provider));
+
+        let consumer = ExitNodeLocalState {
+            selected_identity: Some(crate::core::PeerIdentity::from_device_public_key(
+                b"exit-peer-1",
+            )),
+            ..Default::default()
+        };
+        assert!(exit_node_state_requires_live_control(&consumer));
+    }
+
+    #[test]
+    fn interactive_client_status_wakes_dormant_but_background_status_does_not() {
+        use crate::protocol::{service_packet, Protocol};
+
+        assert!(!packet_is_interactive_for_dormant(
+            Protocol::Service,
+            service_packet::Protocol::ClientStatusInfo.into(),
+            false,
+        ));
+        assert!(packet_is_interactive_for_dormant(
+            Protocol::Service,
+            service_packet::Protocol::ClientStatusInfo.into(),
+            true,
+        ));
+        assert!(packet_is_interactive_for_dormant(
+            Protocol::Service,
+            service_packet::Protocol::DeviceRenameRequest.into(),
+            false,
+        ));
+    }
+
+    #[test]
+    fn urgent_wakeup_from_dormant_allows_redormant_after_reconnect() {
+        use crate::control::sync_scheduler::{
+            ControlConnectionState, ControlSyncScheduler, GrantScheduleEntry, SchedulerPolicyUpdate,
+        };
+
+        let mut sched = ControlSyncScheduler::new(None, "dev-exit-node", 1_000);
+        sched.apply_policy_update(
+            SchedulerPolicyUpdate {
+                ondemand_control_effective: true,
+                sync_policy_epoch: 2,
+                sync_min_interval_secs: 60,
+                sync_max_interval_secs: 120,
+                idle_disconnect_grace_secs: 5,
+            },
+            1_000,
+        );
+        sched.update_gateway_grants(
+            vec![GrantScheduleEntry {
+                gateway_id: "gw-1".to_string(),
+                soft_refresh_after_unix_ms: 1_000_000,
+                hard_expire_unix_ms: 2_000_000,
+            }],
+            10_000,
+            1_000,
+        );
+        sched.on_verified_manifest_window(
+            1,
+            1,
+            10_000,
+            2_000_000,
+            2_000_000,
+            10_000,
+            1_000,
+        );
+        sched.on_control_connected(10_000, 1_000);
+        assert!(sched.try_enter_dormant(7_000, true));
+        assert_eq!(sched.connection_state(), ControlConnectionState::Dormant);
+
+        // Consumer wake_for_interactive_control uses request_urgent_wakeup (does not
+        // leak pending_interactive_requests).
+        sched.request_urgent_wakeup(8_000);
+        assert_eq!(sched.next_checkin_at_unix_ms(20_000), 20_000);
+        sched.begin_wakeup_dial(8_001);
+        assert_eq!(
+            sched.connection_state(),
+            ControlConnectionState::Reconnecting
+        );
+        assert!(!sched.is_dormant());
+
+        sched.on_control_connected(21_000, 9_000);
+        // After exit node is cleared and idle grace elapses, client can enter Dormant again.
+        assert!(sched.try_enter_dormant(15_000, true));
+        assert_eq!(sched.connection_state(), ControlConnectionState::Dormant);
+    }
+
+    #[test]
+    fn control_disconnect_transitions_scheduler_to_reconnecting_for_interactive_queueing() {
+        use crate::control::sync_scheduler::{
+            ControlConnectionState, ControlSyncScheduler, InteractiveDispatch,
+        };
+
+        let mut sched = ControlSyncScheduler::new(None, "dev-disconnect", 0);
+        sched.on_control_connected(10_000, 1_000);
+        assert_eq!(sched.connection_state(), ControlConnectionState::Connected);
+
+        sched.on_control_disconnected(2_000);
+        assert_eq!(
+            sched.connection_state(),
+            ControlConnectionState::Reconnecting
+        );
+        assert_eq!(
+            sched.on_interactive_request(2_100),
+            InteractiveDispatch::WakeAndQueue
+        );
+    }
+
+    #[test]
+    fn ondemand_sync_while_connected_does_not_block_dormant_transition() {
+        use crate::control::sync_scheduler::{
+            ControlConnectionState, ControlSyncScheduler, GrantScheduleEntry,
+            SchedulerPolicyUpdate,
+        };
+
+        let mut sched = ControlSyncScheduler::new(None, "dev-sync-connected", 0);
+        sched.apply_policy_update(
+            SchedulerPolicyUpdate {
+                ondemand_control_effective: true,
+                sync_policy_epoch: 2,
+                sync_min_interval_secs: 60,
+                sync_max_interval_secs: 120,
+                idle_disconnect_grace_secs: 5,
+            },
+            1_000,
+        );
+        sched.update_gateway_grants(
+            vec![GrantScheduleEntry {
+                gateway_id: "gw-1".to_string(),
+                soft_refresh_after_unix_ms: 1_000_000,
+                hard_expire_unix_ms: 2_000_000,
+            }],
+            10_000,
+            1_000,
+        );
+        sched.on_verified_manifest_window(
+            2,
+            2,
+            10_000,
+            2_000_000,
+            2_000_000,
+            10_000,
+            1_000,
+        );
+        sched.on_control_connected(10_000, 1_000);
+        // Simulate receiving a GatewayManifestHint while already Connected:
+        // touch_activity resets grace without sticking urgent_wakeup_pending=true.
+        sched.touch_activity(3_000);
+        assert!(!sched.try_enter_dormant(7_999, true));
+        assert!(sched.try_enter_dormant(8_000, true));
+        assert_eq!(sched.connection_state(), ControlConnectionState::Dormant);
     }
 }

@@ -653,8 +653,25 @@ impl ControlSyncScheduler {
         self.persist_state();
     }
 
+    pub fn on_control_disconnected(&mut self, now_mono_ms: u64) {
+        if self.conn_state == ControlConnectionState::Connected {
+            self.flush_connected_duration(now_mono_ms);
+            self.conn_state = ControlConnectionState::Reconnecting;
+        }
+    }
+
     pub fn request_urgent_wakeup(&mut self, now_mono_ms: u64) {
         self.urgent_wakeup_pending = true;
+        self.last_activity_mono_ms = now_mono_ms;
+    }
+
+    /// Transitions `Dormant -> Reconnecting` once the Control worker starts a
+    /// wakeup dial so in-flight handshake/registration packets are not spammed
+    /// on subsequent wakeup signals before `on_control_connected` runs.
+    pub fn begin_wakeup_dial(&mut self, now_mono_ms: u64) {
+        if self.conn_state == ControlConnectionState::Dormant {
+            self.conn_state = ControlConnectionState::Reconnecting;
+        }
         self.last_activity_mono_ms = now_mono_ms;
     }
 
@@ -695,6 +712,10 @@ impl ControlSyncScheduler {
     /// - no active Gateway grant is installed (`self.grants.is_empty()`, e.g. right after
     ///   Control restarts while Gateways are still reconnecting — entering Dormant would
     ///   strand the client without any Gateway grant or Gateway wakeup path)
+    /// - no verified NetworkManifest has been installed yet (`self.manifest_revision == 0`,
+    ///   e.g. a node booting into a fresh network moments before its peer finishes first
+    ///   registration — entering Dormant would strand the node with an empty peer table
+    ///   until the next 6-12h check-in)
     /// - any interactive request or urgent wakeup is pending
     /// - idle grace period (`idle_disconnect_grace_secs`) has not elapsed
     pub fn try_enter_dormant(
@@ -706,6 +727,7 @@ impl ControlSyncScheduler {
             || self.conn_state != ControlConnectionState::Connected
             || !all_peers_autonomous
             || self.grants.is_empty()
+            || self.manifest_revision == 0
             || self.pending_interactive_requests > 0
             || self.urgent_wakeup_pending
         {
@@ -722,6 +744,10 @@ impl ControlSyncScheduler {
 
     pub fn has_active_gateway_grants(&self) -> bool {
         !self.grants.is_empty()
+    }
+
+    pub fn has_verified_manifest(&self) -> bool {
+        self.manifest_revision > 0
     }
 
     /// Independent Timer A (`hard_deadline_timer`): enforces exact credential
@@ -1480,6 +1506,17 @@ mod tests {
                 hard_expire_unix_ms: 1_760_000_000_000 + 24 * 3_600_000,
                 soft_refresh_after_unix_ms: 1_760_000_000_000 + 12 * 3_600_000,
             }],
+            1_760_000_000_000,
+            0,
+        );
+        // Guard: refuse Dormant until at least one verified NetworkManifest (rev >= 1) is installed.
+        assert!(!sched.try_enter_dormant(10_000, true));
+        sched.on_verified_manifest_window(
+            1,
+            1,
+            1_760_000_000_000,
+            1_760_000_000_000 + 7 * 86_400_000,
+            1_760_000_000_000 + 7 * 86_400_000,
             1_760_000_000_000,
             0,
         );

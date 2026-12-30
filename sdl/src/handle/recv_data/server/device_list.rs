@@ -89,6 +89,8 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             );
         }
         let Some(device_list_update) = device_list_update else {
+            drop(_device_list_update_guard);
+            self.runtime.control_session.observe_shadow_hint(shadow_hint);
             return Ok(());
         };
         self.set_device_info_list(device_list_update);
@@ -629,6 +631,9 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     .write()
                     .retain_peers(&allowed_vips);
                 let ip_list: Vec<PeerInfo> = peers.values().cloned().collect();
+                let approved_exit_node_needs_dynamic = ip_list
+                    .iter()
+                    .any(|p| p.exit_node_approved() && !p.exit_node_usable());
                 let previous_peers = self
                     .runtime
                     .state
@@ -638,6 +643,15 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                     previous_peers,
                     ip_list,
                 });
+                if approved_exit_node_needs_dynamic
+                    && source == ManifestEnvelopeSource::OnlineControl
+                    && self.runtime.control_session.is_control_online()
+                {
+                    let _ = self
+                        .runtime
+                        .control_session
+                        .send_service_header_only(service_packet::Protocol::PullDeviceList);
+                }
                 let outcome = self.sync_authoritative_system_config(
                     self_vip,
                     virtual_gateway,

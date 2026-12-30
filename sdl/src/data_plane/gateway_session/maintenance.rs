@@ -10,8 +10,9 @@ use crate::transport::TransportEndpoint;
 use crate::util::StopManager;
 
 use super::{
-    GatewaySession, GatewaySessions, GatewayTickOutcome, GatewayWorkerSignal,
-    GATEWAY_PROBE_INTERVAL_MS, NO_GATEWAY_MAINTENANCE_DELAY, STANDBY_GATEWAY_PROBE_INTERVAL_MS,
+    effective_gateway_probe_interval_ms, GatewaySession, GatewaySessions, GatewayTickOutcome,
+    GatewayWorkerSignal, GATEWAY_ACTIVE_TRAFFIC_WINDOW_MS, GATEWAY_PROBE_INTERVAL_MS,
+    NO_GATEWAY_MAINTENANCE_DELAY, STANDBY_GATEWAY_PROBE_INTERVAL_MS,
     UDP_GATEWAY_REBUILD_BASE_DELAY_MS, UDP_GATEWAY_REBUILD_MAX_DELAY_MS,
 };
 
@@ -99,7 +100,17 @@ impl GatewaySession {
             if state.last_probe_sent_unix_ms == 0 || now_ms < state.last_probe_sent_unix_ms {
                 0
             } else {
-                (state.last_probe_sent_unix_ms + probe_interval_ms - now_ms).max(0)
+                let active_traffic = state.last_relay_tx_unix_ms > 0
+                    && now_ms >= state.last_relay_tx_unix_ms
+                    && now_ms - state.last_relay_tx_unix_ms <= GATEWAY_ACTIVE_TRAFFIC_WINDOW_MS;
+                let awaiting_reply =
+                    state.last_probe_sent_unix_ms > state.last_probe_reply_unix_ms;
+                let effective_interval_ms = effective_gateway_probe_interval_ms(
+                    probe_interval_ms,
+                    active_traffic,
+                    awaiting_reply,
+                );
+                (state.last_probe_sent_unix_ms + effective_interval_ms - now_ms).max(0)
             }
         } else {
             i64::MAX
@@ -312,6 +323,7 @@ impl GatewaySessions {
             return;
         }
         registry.install_session(replacement);
+        registry.refresh_selection();
         drop(registry);
         self.wake_maintenance();
     }

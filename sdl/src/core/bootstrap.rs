@@ -864,14 +864,13 @@ impl Sdl {
         }
         self.runtime.routes().set_use_channel_type(use_channel_type);
         if use_channel_type.is_only_relay() {
-            if let Err(err) = self
-                .runtime
+            self.runtime
                 .control_session
-                .send_client_status_report_packet()
-            {
-                log::warn!("failed to report relay channel mode: {:?}", err);
-            }
+                .report_interactive_client_status();
         } else {
+            self.runtime
+                .control_session
+                .report_interactive_client_status();
             self.runtime
                 .control_session
                 .request_punch_status_report_with_nat_ready(
@@ -910,12 +909,17 @@ impl Sdl {
         if let Err(err) = self
             .runtime
             .control_session
-            .send_device_rename_request(request_id, new_name)
+            .send_device_rename_request(request_id, new_name, Some(timeout))
         {
             self.runtime
                 .state
                 .pending_rename_requests
                 .forget(request_id);
+            self.runtime.control_session.cancel_dormant_request(
+                crate::protocol::Protocol::Service,
+                crate::protocol::service_packet::Protocol::DeviceRenameRequest.into(),
+                request_id,
+            );
             return Err(err);
         }
         match receiver.recv_timeout(timeout) {
@@ -926,6 +930,11 @@ impl Sdl {
                     .state
                     .pending_rename_requests
                     .forget(request_id);
+                self.runtime.control_session.cancel_dormant_request(
+                    crate::protocol::Protocol::Service,
+                    crate::protocol::service_packet::Protocol::DeviceRenameRequest.into(),
+                    request_id,
+                );
                 anyhow::bail!("rename request timed out")
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -933,14 +942,26 @@ impl Sdl {
                     .state
                     .pending_rename_requests
                     .forget(request_id);
+                self.runtime.control_session.cancel_dormant_request(
+                    crate::protocol::Protocol::Service,
+                    crate::protocol::service_packet::Protocol::DeviceRenameRequest.into(),
+                    request_id,
+                );
                 anyhow::bail!("rename response channel disconnected")
             }
         }
     }
     pub fn set_exit_node_state(&self, state: ExitNodeLocalState) {
+        let selected = state.selected_identity.is_some();
         let should_report_status = self.runtime.set_exit_node_state(state);
         if should_report_status {
-            self.runtime.control_session.report_client_status();
+            self.runtime
+                .control_session
+                .report_interactive_client_status();
+        } else if selected {
+            self.runtime
+                .control_session
+                .wake_for_interactive_control();
         }
     }
     pub fn exit_node_state(&self) -> ExitNodeLocalState {

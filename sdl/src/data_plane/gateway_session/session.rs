@@ -19,8 +19,8 @@ use crate::transport::quic_channel::{PacketCallback, QuicChannel};
 use crate::util::StopManager;
 
 use super::{
-    GatewaySession, GatewaySessionState, GatewayTransport, UdpStopHandle, GATEWAY_RUNTIME_ID,
-    GATEWAY_UDP_STOP_TIMEOUT,
+    GatewaySession, GatewaySessionState, GatewayTransport, UdpStopHandle,
+    ACTIVE_TRAFFIC_GATEWAY_PROBE_INTERVAL_MS, GATEWAY_RUNTIME_ID, GATEWAY_UDP_STOP_TIMEOUT,
 };
 
 impl UdpStopHandle {
@@ -375,6 +375,24 @@ impl GatewaySession {
         self.stats
             .record_transport_up(self.endpoint.ip(), packet.buffer().as_ref().len());
         Ok(())
+    }
+
+    pub(super) fn note_relay_tx_and_check_probe_wake(&self) -> bool {
+        let now_ms = self.now_logical_ms();
+        let mut state = self.state.lock();
+        state.last_relay_tx_unix_ms = now_ms;
+        let probe_due = state.last_probe_sent_unix_ms > 0
+            && now_ms >= state.last_probe_sent_unix_ms
+            && now_ms - state.last_probe_sent_unix_ms >= ACTIVE_TRAFFIC_GATEWAY_PROBE_INTERVAL_MS;
+        let wake_throttled = state.last_active_probe_wake_unix_ms > 0
+            && now_ms >= state.last_active_probe_wake_unix_ms
+            && now_ms - state.last_active_probe_wake_unix_ms < 1_000;
+        if probe_due && !wake_throttled {
+            state.last_active_probe_wake_unix_ms = now_ms;
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn send_packet<B: AsRef<[u8]>>(&self, packet: &NetPacket<B>) -> io::Result<()> {

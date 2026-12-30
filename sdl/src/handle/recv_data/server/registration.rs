@@ -151,6 +151,13 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
         }
         let recovering_from_auth_pending =
             self.runtime.reset_peer_epoch_for_auth_pending_recovery();
+        if !self.runtime.control_session.is_control_online() {
+            // A fresh RegistrationResponse on a newly established Control session
+            // (e.g. waking from Dormant after Control restarted with epoch=1) is
+            // always authoritative; reset any pre-disconnect in-memory epoch so
+            // it is never dropped as "stale".
+            self.runtime.state.peers.reset_epoch();
+        }
         let Some(device_list_update) =
             self.prepare_device_list_update(response.device_info_list.clone(), response.epoch as _)
         else {

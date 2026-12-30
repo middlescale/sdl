@@ -95,7 +95,11 @@ impl GatewaySessions {
         packet: &NetPacket<B>,
     ) -> io::Result<()> {
         if let Some(session) = self.relay_session_at(endpoint) {
-            return session.send_relay(packet);
+            let res = session.send_relay(packet);
+            if res.is_ok() && session.note_relay_tx_and_check_probe_wake() {
+                self.wake_maintenance();
+            }
+            return res;
         }
         self.send_relay(packet)
     }
@@ -109,7 +113,11 @@ impl GatewaySessions {
             return self.send_relay(packet);
         }
         if let Some(session) = peer.and_then(|peer| self.peer_ingress_session(peer)) {
-            return session.send_relay(packet);
+            let res = session.send_relay(packet);
+            if res.is_ok() && session.note_relay_tx_and_check_probe_wake() {
+                self.wake_maintenance();
+            }
+            return res;
         }
         self.send_relay(packet)
     }
@@ -355,7 +363,12 @@ impl GatewaySessions {
         let mut last_err = None;
         for session in sessions {
             match session.send_relay(packet) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if session.note_relay_tx_and_check_probe_wake() {
+                        self.wake_maintenance();
+                    }
+                    return Ok(());
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotConnected => {
                     log::debug!(
                         "gateway relay send skipped endpoint={}: {}",

@@ -9,8 +9,9 @@ use crate::protocol::{NetPacket, Protocol, MAX_TTL};
 use crate::transport::TransportEndpoint;
 
 use super::{
-    GatewayErrorKind, GatewayRelayHealth, GatewaySession, GatewaySessionState,
-    GatewaySessionSummary, GATEWAY_HELLOS_BEFORE_TIMEOUT, GATEWAY_PROBE_UNREACHABLE_AFTER,
+    effective_gateway_probe_interval_ms, GatewayErrorKind, GatewayRelayHealth, GatewaySession,
+    GatewaySessionState, GatewaySessionSummary, GATEWAY_ACTIVE_TRAFFIC_WINDOW_MS,
+    GATEWAY_HELLOS_BEFORE_TIMEOUT, GATEWAY_PROBE_UNREACHABLE_AFTER,
 };
 
 impl GatewaySessionState {
@@ -155,14 +156,20 @@ impl GatewaySession {
     ) -> anyhow::Result<Option<NetPacket<Vec<u8>>>> {
         let mut state = self.state.lock();
         let now_ms = self.now_logical_ms();
+        let active_traffic = state.last_relay_tx_unix_ms > 0
+            && now_ms >= state.last_relay_tx_unix_ms
+            && now_ms - state.last_relay_tx_unix_ms <= GATEWAY_ACTIVE_TRAFFIC_WINDOW_MS;
+        let awaiting_reply = state.last_probe_sent_unix_ms > state.last_probe_reply_unix_ms;
+        let effective_interval_ms =
+            effective_gateway_probe_interval_ms(probe_interval_ms, active_traffic, awaiting_reply);
         if !state.is_available(now_ms)
             || (state.last_probe_sent_unix_ms > 0
                 && now_ms >= state.last_probe_sent_unix_ms
-                && now_ms - state.last_probe_sent_unix_ms < probe_interval_ms)
+                && now_ms - state.last_probe_sent_unix_ms < effective_interval_ms)
         {
             return Ok(None);
         }
-        if state.last_probe_sent_unix_ms > state.last_probe_reply_unix_ms {
+        if awaiting_reply {
             state.consecutive_probe_failures = state.consecutive_probe_failures.saturating_add(1);
             if state.consecutive_probe_failures >= GATEWAY_PROBE_UNREACHABLE_AFTER {
                 state.record_gateway_error(
@@ -395,5 +402,34 @@ mod tests {
         assert_eq!(rep_state.consecutive_probe_failures, 0);
         assert_eq!(rep_state.last_probe_sent_unix_ms, 0);
         assert_eq!(rep_state.last_probe_reply_unix_ms, 0);
+    }
+
+    #[test]
+    fn active_gateway_fast_reprobes_only_during_active_traffic_without_speeding_idle_or_standby() {
+        use super::super::{
+            effective_gateway_probe_interval_ms, ACTIVE_TRAFFIC_GATEWAY_PROBE_INTERVAL_MS,
+            GATEWAY_PROBE_RETRY_INTERVAL_MS,
+        };
+
+        assert_eq!(
+            effective_gateway_probe_interval_ms(GATEWAY_PROBE_INTERVAL_MS, false, false),
+            GATEWAY_PROBE_INTERVAL_MS
+        );
+        assert_eq!(
+            effective_gateway_probe_interval_ms(GATEWAY_PROBE_INTERVAL_MS, false, true),
+            GATEWAY_PROBE_INTERVAL_MS
+        );
+        assert_eq!(
+            effective_gateway_probe_interval_ms(GATEWAY_PROBE_INTERVAL_MS, true, false),
+            ACTIVE_TRAFFIC_GATEWAY_PROBE_INTERVAL_MS
+        );
+        assert_eq!(
+            effective_gateway_probe_interval_ms(GATEWAY_PROBE_INTERVAL_MS, true, true),
+            GATEWAY_PROBE_RETRY_INTERVAL_MS
+        );
+        assert_eq!(
+            effective_gateway_probe_interval_ms(STANDBY_GATEWAY_PROBE_INTERVAL_MS, true, true),
+            STANDBY_GATEWAY_PROBE_INTERVAL_MS
+        );
     }
 }

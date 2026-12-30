@@ -41,11 +41,29 @@ const UDP_GATEWAY_REBUILD_BASE_DELAY_MS: i64 = 5_000;
 const UDP_GATEWAY_REBUILD_MAX_DELAY_MS: i64 = 60_000;
 const PEER_INGRESS_GATEWAY_TTL: Duration = Duration::from_secs(60);
 const GATEWAY_PROBE_INTERVAL_MS: i64 = 10_000;
+const ACTIVE_TRAFFIC_GATEWAY_PROBE_INTERVAL_MS: i64 = 2_000;
+const GATEWAY_PROBE_RETRY_INTERVAL_MS: i64 = 1_000;
+const GATEWAY_ACTIVE_TRAFFIC_WINDOW_MS: i64 = 5_000;
 // Standby sessions still send GatewayConnectHello at the gateway-provided
 // keepalive interval, so their lease and authentication recovery remain fast.
 // Only their independent health probe is less frequent.
 const STANDBY_GATEWAY_PROBE_INTERVAL_MS: i64 = 60_000;
 const GATEWAY_PROBE_UNREACHABLE_AFTER: u32 = 3;
+
+pub(super) fn effective_gateway_probe_interval_ms(
+    probe_interval_ms: i64,
+    active_traffic: bool,
+    awaiting_reply: bool,
+) -> i64 {
+    if probe_interval_ms > GATEWAY_PROBE_INTERVAL_MS || !active_traffic {
+        return probe_interval_ms;
+    }
+    if awaiting_reply {
+        probe_interval_ms.min(GATEWAY_PROBE_RETRY_INTERVAL_MS)
+    } else {
+        probe_interval_ms.min(ACTIVE_TRAFFIC_GATEWAY_PROBE_INTERVAL_MS)
+    }
+}
 const PEER_RELAY_PROBE_INTERVAL_MS: i64 = 30_000;
 const NO_GATEWAY_MAINTENANCE_DELAY: Duration = Duration::from_secs(60);
 static GATEWAY_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
@@ -160,6 +178,8 @@ struct GatewaySessionState {
     last_probe_rtt_ms: Option<i64>,
     probe_epoch: u16,
     consecutive_probe_failures: u32,
+    last_relay_tx_unix_ms: i64,
+    last_active_probe_wake_unix_ms: i64,
     // Stream gateway authentication is bound to one transport connection on
     // the gateway. Never reuse an ACK after that connection has been replaced.
     authenticated_transport_generation: u64,
