@@ -125,6 +125,27 @@ pub(crate) fn ensure_service_device_key_path() -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn ensure_service_manifest_cache_dir() -> io::Result<()> {
+    let has_dir = std::env::var_os("SDL_MANIFEST_SHADOW_CACHE_DIR")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let has_file = std::env::var_os("SDL_MANIFEST_SHADOW_CACHE")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if has_dir || has_file {
+        return Ok(());
+    }
+    let dir = app_home()?.join("manifest-cache");
+    #[cfg(unix)]
+    crate::fs_access::trusted_dir(&dir, Some(0o700))?;
+    #[cfg(not(unix))]
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)?;
+    }
+    std::env::set_var("SDL_MANIFEST_SHADOW_CACHE_DIR", dir);
+    Ok(())
+}
+
 fn default_service_file_config() -> config::FileConfig {
     let mut file_conf = config::FileConfig::default();
     file_conf.normalize_defaults();

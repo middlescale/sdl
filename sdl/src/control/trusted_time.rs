@@ -78,30 +78,39 @@ fn continuous_clock_now_ms() -> u64 {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn continuous_clock_now_ms() -> u64 {
     use std::sync::OnceLock;
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+        fn mach_continuous_time() -> u64;
+    }
     static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
     let &(numer, denom) = TIMEBASE.get_or_init(|| {
-        let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
-        let rc = unsafe { libc::mach_timebase_info(&mut info) };
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+        let rc = unsafe { mach_timebase_info(&mut info) };
         if rc == 0 && info.denom > 0 {
             (u64::from(info.numer), u64::from(info.denom))
         } else {
             (1, 1)
         }
     });
-    let ticks = unsafe { libc::mach_continuous_time() };
+    let ticks = unsafe { mach_continuous_time() };
     let nanos = (u128::from(ticks) * u128::from(numer)) / u128::from(denom);
     u64::try_from(nanos / 1_000_000).unwrap_or(u64::MAX)
 }
 
 #[cfg(target_os = "windows")]
 fn continuous_clock_now_ms() -> u64 {
+    #[link(name = "kernel32")]
     extern "system" {
-        fn QueryInterruptTime(lp_interrupt_time: *mut u64);
+        fn GetTickCount64() -> u64;
     }
-    let mut ticks_100ns: u64 = 0;
-    unsafe { QueryInterruptTime(&mut ticks_100ns) };
-    // 1 ms = 10_000 units of 100 ns.
-    ticks_100ns / 10_000
+    // GetTickCount64 returns monotonic milliseconds since boot, including time
+    // spent in sleep or hibernation, and is always provided by kernel32.dll.
+    unsafe { GetTickCount64() }
 }
 
 #[cfg(not(any(
