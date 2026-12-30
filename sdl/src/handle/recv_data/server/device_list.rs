@@ -843,44 +843,55 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             .nat_info_map
             .write()
             .retain(|vip, _| active_vips.contains(vip) && !reset_vips.contains(vip));
-        // P5-01 (`noise_only_peer_crypto_v1`): in authoritative manifest mode with
-        // Noise_XX negotiated, peer data-plane ciphers are established exclusively
-        // by Phase 2 Noise_XX handshakes. Never derive legacy online_kx_pub keys
-        // or call `rotate_peer_session_ciphers`, which would wipe active Noise_XX
-        // ciphers when Control stops distributing `DeviceInfo.online_kx_pub`.
-        let skip_legacy_online_kx = self.runtime.state.manifest_authority.read().is_enabled()
+        // P5-01 (`noise_only_peer_crypto_v1`) + mixed-fleet compatibility:
+        // In authoritative manifest mode with Noise_XX negotiated, never wipe
+        // active Noise_XX ciphers (and when Control stops distributing
+        // `DeviceInfo.online_kx_pub` in `ModernOnly`, skip derivation cleanly).
+        // When a peer still carries a non-empty `online_kx_pub` during mixed
+        // 0.11.x / 0.9.x transition, merge its legacy cipher without touching
+        // any peer that already established a Noise_XX session cipher.
+        let preserve_noise_xx = self.runtime.state.manifest_authority.read().is_enabled()
             && self
                 .runtime
                 .control_session
                 .peer_handshake_noise_xx_negotiated();
-        if !skip_legacy_online_kx {
-            let mut peer_session_ciphers = std::collections::HashMap::with_capacity(ip_list.len());
-            let local_online_session_key = self.runtime.state.peers.crypto.online_session_key();
-            for peer_info in &ip_list {
-                let Some(local_online_session_key) = local_online_session_key.as_ref() else {
-                    log::warn!("missing local online session key, skip deriving peer session ciphers");
-                    break;
-                };
-                match crate::util::derive_peer_session_key(
-                    local_online_session_key,
-                    &peer_info.online_kx_pub,
-                    &self.runtime.config.token,
-                )
-                .and_then(crate::cipher::Cipher::new_key)
-                {
-                    Ok(cipher) => {
-                        peer_session_ciphers.insert(peer_info.identity(), cipher);
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "derive peer session cipher failed peer={} device_id={} err={:?}",
-                            peer_info.virtual_ip,
-                            peer_info.device_id,
-                            err
-                        );
-                    }
+        let mut peer_session_ciphers = std::collections::HashMap::with_capacity(ip_list.len());
+        let local_online_session_key = self.runtime.state.peers.crypto.online_session_key();
+        for peer_info in &ip_list {
+            if preserve_noise_xx && peer_info.online_kx_pub.is_empty() {
+                continue;
+            }
+            let Some(local_online_session_key) = local_online_session_key.as_ref() else {
+                log::warn!("missing local online session key, skip deriving peer session ciphers");
+                break;
+            };
+            match crate::util::derive_peer_session_key(
+                local_online_session_key,
+                &peer_info.online_kx_pub,
+                &self.runtime.config.token,
+            )
+            .and_then(crate::cipher::Cipher::new_key)
+            {
+                Ok(cipher) => {
+                    peer_session_ciphers.insert(peer_info.identity(), cipher);
+                }
+                Err(err) => {
+                    log::warn!(
+                        "derive peer session cipher failed peer={} device_id={} err={:?}",
+                        peer_info.virtual_ip,
+                        peer_info.device_id,
+                        err
+                    );
                 }
             }
+        }
+        if preserve_noise_xx {
+            self.runtime
+                .state
+                .peers
+                .crypto
+                .update_legacy_peer_session_ciphers(peer_session_ciphers);
+        } else {
             self.runtime
                 .state
                 .peers
@@ -2436,6 +2447,142 @@ pub(in crate::handle::recv_data) mod tests {
             "Noise_XX cipher hard deadline must remain enforced"
         );
         let _ = retained_cipher;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_fleet_preserves_noise_xx_and_derives_legacy_cipher_for_non_noise_peer() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-mixed-peer-crypto-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let self_pub = vec![0x11u8; 32];
+        let noise_peer_pub = vec![0x22u8; 32];
+        let legacy_peer_pub = vec![0x33u8; 32];
+        let pin = serde_json::json!({
+            "version": 1,
+            "enabled": true,
+            "issuer": "ctrl-test",
+            "network_key": "sales.ms.net",
+            "network_instance_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revision_floor": 1,
+            "issuance_seq_floor": 1,
+        });
+        crate::util::private_files::write_private(
+            &dir.join("manifest-authority-state.json"),
+            &serde_json::to_vec(&pin).unwrap(),
+        )
+        .unwrap();
+
+        let handler = build_test_handler(
+            "dev-self",
+            self_pub,
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        handler.runtime.state.peers.crypto.ensure_online_session_key();
+        handler.runtime.control_session.set_negotiated_capabilities(&[
+            crate::control::manifest_shadow::MANIFEST_SHADOW_CAPABILITY.to_string(),
+            crate::control::manifest_authority::MANIFEST_AUTHORITY_CAPABILITY.to_string(),
+            crate::data_plane::peer_handshake::PEER_HANDSHAKE_NOISE_XX_CAPABILITY.to_string(),
+            crate::data_plane::peer_handshake::NOISE_ONLY_PEER_CRYPTO_CAPABILITY.to_string(),
+        ]);
+
+        let noise_peer_id = crate::core::PeerIdentity::from_device_public_key(&noise_peer_pub);
+        let legacy_peer_id = crate::core::PeerIdentity::from_device_public_key(&legacy_peer_pub);
+        let noise_peer_kx = crate::util::OnlineSessionKeyMaterial::generate()
+            .public_key()
+            .to_vec();
+        let legacy_peer_kx = crate::util::OnlineSessionKeyMaterial::generate()
+            .public_key()
+            .to_vec();
+
+        // Install established Noise_XX cipher with hard deadline for peer A.
+        let now_ms = crate::handle::now_time() as i64;
+        let hard_deadline = now_ms + 3_600_000;
+        let noise_cipher = crate::cipher::Cipher::new_key([0xAAu8; 32]).unwrap();
+        handler
+            .runtime
+            .state
+            .peers
+            .crypto
+            .install_peer_session_cipher_with_deadline(
+                noise_peer_id,
+                noise_cipher,
+                Some(hard_deadline),
+            );
+
+        let peer_a = PeerInfo::new(
+            Ipv4Addr::new(10, 26, 0, 10),
+            "noise-peer".to_string(),
+            0,
+            "dev-noise".to_string(),
+            noise_peer_pub,
+            noise_peer_kx,
+            ChannelMode::CHANNEL_MODE_AUTO,
+            false,
+            false,
+            false,
+        );
+        let peer_b = PeerInfo::new(
+            Ipv4Addr::new(10, 26, 0, 7),
+            "legacy-peer".to_string(),
+            0,
+            "dev-legacy".to_string(),
+            legacy_peer_pub,
+            legacy_peer_kx,
+            ChannelMode::CHANNEL_MODE_AUTO,
+            false,
+            false,
+            false,
+        );
+
+        handler.set_device_info_list(DeviceListUpdate {
+            previous_peers: HashMap::new(),
+            ip_list: vec![peer_a, peer_b],
+        });
+
+        // 1. Legacy peer B MUST have a derived session cipher so 0.11.x <-> 0.9.x stays connected.
+        assert!(
+            handler
+                .runtime
+                .state
+                .peers
+                .crypto
+                .current_cipher(&legacy_peer_id)
+                .is_ok(),
+            "legacy peer with non-empty online_kx_pub must receive derived cipher"
+        );
+        // 2. Noise_XX peer A MUST keep its Noise_XX cipher & hard deadline untouched (NOT overwritten by legacy kx).
+        assert!(
+            handler
+                .runtime
+                .state
+                .peers
+                .crypto
+                .current_cipher_at(&noise_peer_id, hard_deadline - 1_000, std::time::Instant::now())
+                .is_ok(),
+            "Noise_XX peer cipher must remain valid before hard deadline"
+        );
+        assert!(
+            handler
+                .runtime
+                .state
+                .peers
+                .crypto
+                .current_cipher_at(&noise_peer_id, hard_deadline + 1_000, std::time::Instant::now())
+                .is_err(),
+            "Noise_XX peer cipher hard deadline must not be overwritten by legacy derivation"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

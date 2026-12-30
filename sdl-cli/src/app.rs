@@ -2103,6 +2103,11 @@ pub fn run_service_from_args(args: Vec<String>) -> i32 {
         println!("{}", style(format!("Error {:?}", e)).red());
         return 1;
     }
+    if let Err(e) = crate::cli::ensure_service_manifest_cache_dir() {
+        log::error!("prepare manifest cache dir failed: {:?}", e);
+        println!("{}", style(format!("Error {:?}", e)).red());
+        return 1;
+    }
     let (config, saved_config) = match crate::cli::parse_args_config_from(args) {
         Ok(rs) => match rs {
             Some(rs) => rs,

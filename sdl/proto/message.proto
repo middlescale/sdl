@@ -5,6 +5,10 @@ message HandshakeRequest {
     string key_finger = 3;
     repeated string capabilities = 4;
 }
+message ManifestTrustKey {
+    string key_id = 1;
+    bytes public_key = 2;
+}
 message HandshakeResponse {
     string version = 1;
     bytes public_key = 3;
@@ -12,6 +16,8 @@ message HandshakeResponse {
     repeated string capabilities = 5;
     bytes registration_nonce = 6;
     int64 server_time_unix_ms = 7;
+    string manifest_issuer = 8;
+    repeated ManifestTrustKey manifest_public_keys = 9;
 }
 message RegistrationRequest {
     string token = 1;

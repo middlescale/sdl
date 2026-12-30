@@ -270,6 +270,11 @@ impl ControlSession {
         let sync_state_path = std::env::var("SDL_MANIFEST_CACHE_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("SDL_MANIFEST_SHADOW_CACHE_DIR")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
             .map(|dir| {
                 super::sync_scheduler::default_sync_state_path(std::path::Path::new(dir.trim()))
             });
@@ -1394,6 +1399,19 @@ impl ControlSession {
 
     pub fn set_registration_nonce(&self, nonce: Vec<u8>) {
         *self.registration_nonce.write() = (!nonce.is_empty()).then_some(nonce);
+    }
+
+    pub(crate) fn record_manifest_trust_roots(
+        &self,
+        issuer: &str,
+        keys: &[crate::proto::message::ManifestTrustKey],
+    ) {
+        if let Err(err) = self
+            .shadow
+            .record_control_manifest_trust_roots(issuer, keys)
+        {
+            log::warn!("manifest trust root update rejected: {}", err);
+        }
     }
 
     fn clear_negotiated_capabilities(&self) {

@@ -71,6 +71,7 @@ pub struct PeerCryptoManager {
     online_session_key: RwLock<Option<OnlineSessionKeyMaterial>>,
     current_ciphers: RwLock<HashMap<PeerIdentity, Cipher>>,
     current_hard_deadlines: RwLock<HashMap<PeerIdentity, SessionHardDeadline>>,
+    noise_peers: RwLock<HashSet<PeerIdentity>>,
     previous_ciphers: RwLock<HashMap<PeerIdentity, PreviousPeerCipher>>,
     trusted_time: Arc<TrustedTimeState>,
 }
@@ -88,6 +89,7 @@ impl PeerCryptoManager {
             online_session_key: RwLock::new(None),
             current_ciphers: RwLock::new(HashMap::with_capacity(capacity)),
             current_hard_deadlines: RwLock::new(HashMap::with_capacity(capacity)),
+            noise_peers: RwLock::new(HashSet::with_capacity(capacity)),
             previous_ciphers: RwLock::new(HashMap::with_capacity(capacity)),
             trusted_time,
         }
@@ -111,6 +113,7 @@ impl PeerCryptoManager {
     pub fn clear_peer_session_ciphers(&self) {
         self.current_ciphers.write().clear();
         self.current_hard_deadlines.write().clear();
+        self.noise_peers.write().clear();
         self.previous_ciphers.write().clear();
     }
 
@@ -233,6 +236,37 @@ impl PeerCryptoManager {
         *current = next;
     }
 
+    /// Updates legacy `online_kx_pub`-derived session ciphers ONLY for peers
+    /// that do not already have an active Phase 2 Noise_XX session cipher.
+    /// When `next_legacy` is empty (e.g., Control is in `ModernOnly` and omits
+    /// `DeviceInfo.online_kx_pub`), this is a complete no-op and preserves all
+    /// active Noise_XX ciphers and deadlines untouched.
+    pub fn update_legacy_peer_session_ciphers(&self, next_legacy: HashMap<PeerIdentity, Cipher>) {
+        if next_legacy.is_empty() {
+            return;
+        }
+        let now_instant = Instant::now();
+        let grace_until = now_instant + PEER_SESSION_CIPHER_GRACE_WINDOW;
+        let noise_peers = self.noise_peers.read();
+        let mut current = self.current_ciphers.write();
+        let mut previous = self.previous_ciphers.write();
+        for (peer_id, cipher) in next_legacy {
+            if noise_peers.contains(&peer_id) {
+                continue;
+            }
+            if let Some(old) = current.insert(peer_id.clone(), cipher) {
+                previous.insert(
+                    peer_id,
+                    PreviousPeerCipher {
+                        cipher: old,
+                        grace_until,
+                        hard_deadline: None,
+                    },
+                );
+            }
+        }
+    }
+
     /// Returns peers whose current session cipher has entered the proactive
     /// rekey lead window (`min(5 min, 10% * lifetime)` before original
     /// `hard_deadline_unix_ms`) without extending the old key's hard deadline.
@@ -279,6 +313,7 @@ impl PeerCryptoManager {
                 peer_identity.clone(),
                 SessionHardDeadline::from_wall_deadline(dl_ms, now_ms, now_instant),
             );
+            self.noise_peers.write().insert(peer_identity.clone());
         }
         if let Some(old) = current.insert(peer_identity.clone(), cipher) {
             self.previous_ciphers.write().insert(
@@ -299,6 +334,9 @@ impl PeerCryptoManager {
         self.current_hard_deadlines
             .write()
             .retain(|peer_identity, _| valid_peers.contains(peer_identity));
+        self.noise_peers
+            .write()
+            .retain(|peer_identity| valid_peers.contains(peer_identity));
         self.previous_ciphers
             .write()
             .retain(|peer_identity, _| valid_peers.contains(peer_identity));

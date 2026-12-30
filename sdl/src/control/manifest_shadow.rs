@@ -226,7 +226,7 @@ fn dns_profiles_equal(
 }
 
 pub(crate) fn pilot_enabled() -> bool {
-    std::env::var("SDL_MANIFEST_SHADOW_CLIENT").as_deref() == Ok("1")
+    std::env::var("SDL_MANIFEST_SHADOW_CLIENT").as_deref() != Ok("0")
 }
 
 #[derive(Debug, Clone)]
@@ -779,6 +779,288 @@ fn load_pilot_env_config() -> Result<PilotEnvConfig, ShadowVerifyError> {
     })
 }
 
+const MANIFEST_TRUST_ROOTS_FILENAME: &str = "manifest-trust-roots.json";
+const MAX_TRUST_ROOTS_FILE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+struct PinnedManifestTrustRoot {
+    issuer: String,
+    trusted_keys: BTreeMap<String, VerifyingKey>,
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn has_explicit_manifest_trust_env() -> bool {
+    [
+        "SDL_MANIFEST_SHADOW_ISSUER",
+        "SDL_MANIFEST_SHADOW_PUBLIC_KEYS",
+        "SDL_MANIFEST_SHADOW_KEY_ID",
+        "SDL_MANIFEST_SHADOW_PUBLIC_KEY",
+    ]
+    .iter()
+    .any(|name| {
+        std::env::var(name)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+fn resolve_manifest_cache_paths() -> Result<(Option<PathBuf>, Option<PathBuf>), ShadowVerifyError> {
+    let fixed_cache_file = std::env::var("SDL_MANIFEST_SHADOW_CACHE")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
+    let cache_dir = std::env::var("SDL_MANIFEST_SHADOW_CACHE_DIR")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(ref p) = fixed_cache_file {
+        if !p.is_absolute() || p.file_name().is_none() {
+            return Err(ShadowVerifyError::new(
+                ShadowVerifyErrorKind::CacheIO,
+                "SDL_MANIFEST_SHADOW_CACHE must be an absolute file path",
+            ));
+        }
+    }
+    if let Some(ref d) = cache_dir {
+        if !d.is_absolute() {
+            return Err(ShadowVerifyError::new(
+                ShadowVerifyErrorKind::CacheIO,
+                "SDL_MANIFEST_SHADOW_CACHE_DIR must be an absolute directory path",
+            ));
+        }
+    }
+    if fixed_cache_file.is_none() && cache_dir.is_none() {
+        return Err(ShadowVerifyError::new(
+            ShadowVerifyErrorKind::CacheIO,
+            "missing SDL_MANIFEST_SHADOW_CACHE_DIR or SDL_MANIFEST_SHADOW_CACHE",
+        ));
+    }
+    Ok((fixed_cache_file, cache_dir))
+}
+
+fn trust_roots_storage_dir(
+    fixed_cache_file: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = cache_dir {
+        return Some(dir.to_path_buf());
+    }
+    fixed_cache_file
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+}
+
+fn parse_persisted_trust_store(
+    raw: &[u8],
+) -> Result<BTreeMap<String, PinnedManifestTrustRoot>, ShadowVerifyError> {
+    let doc: serde_json::Value = serde_json::from_slice(raw).map_err(|e| {
+        ShadowVerifyError::new(
+            ShadowVerifyErrorKind::CacheIO,
+            format!("parse manifest trust roots failed: {e}"),
+        )
+    })?;
+    let Some(by_origin) = doc.get("by_origin").and_then(|v| v.as_object()) else {
+        return Err(ShadowVerifyError::new(
+            ShadowVerifyErrorKind::CacheIO,
+            "manifest trust roots missing by_origin map",
+        ));
+    };
+    let mut out = BTreeMap::new();
+    for (origin, entry) in by_origin {
+        let issuer = entry
+            .get("issuer")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ShadowVerifyError::new(
+                    ShadowVerifyErrorKind::InvalidConfig,
+                    "persisted manifest trust root missing issuer",
+                )
+            })?
+            .to_string();
+        let Some(keys_obj) = entry.get("public_keys").and_then(|v| v.as_object()) else {
+            return Err(ShadowVerifyError::new(
+                ShadowVerifyErrorKind::UntrustedKey,
+                "persisted manifest trust root missing public_keys",
+            ));
+        };
+        let mut trusted_keys = BTreeMap::new();
+        for (kid, val) in keys_obj {
+            let kid = kid.trim();
+            let Some(hex_pub) = val.as_str() else {
+                return Err(ShadowVerifyError::new(
+                    ShadowVerifyErrorKind::InvalidConfig,
+                    "persisted manifest public key must be hex string",
+                ));
+            };
+            if kid.is_empty() {
+                return Err(ShadowVerifyError::new(
+                    ShadowVerifyErrorKind::InvalidConfig,
+                    "persisted manifest key_id must not be empty",
+                ));
+            }
+            let pub_bytes = decode_hex_exact::<32>(hex_pub)?;
+            let key = VerifyingKey::from_bytes(&pub_bytes).map_err(|_| {
+                ShadowVerifyError::new(ShadowVerifyErrorKind::InvalidConfig, "invalid ed25519 key")
+            })?;
+            trusted_keys.insert(kid.to_string(), key);
+        }
+        if trusted_keys.is_empty() {
+            return Err(ShadowVerifyError::new(
+                ShadowVerifyErrorKind::UntrustedKey,
+                "persisted manifest trust root has no public keys",
+            ));
+        }
+        out.insert(
+            origin.clone(),
+            PinnedManifestTrustRoot {
+                issuer,
+                trusted_keys,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn load_persisted_trust_root(
+    dir: &Path,
+    control_origin: &str,
+) -> Result<Option<PinnedManifestTrustRoot>, ShadowVerifyError> {
+    let path = dir.join(MANIFEST_TRUST_ROOTS_FILENAME);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = crate::util::private_files::read_private_bytes(&path, MAX_TRUST_ROOTS_FILE_BYTES)
+        .map_err(|e| ShadowVerifyError::new(ShadowVerifyErrorKind::CacheIO, e.to_string()))?;
+    let mut store = parse_persisted_trust_store(&raw)?;
+    Ok(store.remove(control_origin))
+}
+
+fn save_persisted_trust_root(
+    dir: &Path,
+    control_origin: &str,
+    root: &PinnedManifestTrustRoot,
+) -> Result<bool, ShadowVerifyError> {
+    let path = dir.join(MANIFEST_TRUST_ROOTS_FILENAME);
+    let mut store = if path.exists() {
+        let raw =
+            crate::util::private_files::read_private_bytes(&path, MAX_TRUST_ROOTS_FILE_BYTES)
+                .map_err(|e| {
+                    ShadowVerifyError::new(ShadowVerifyErrorKind::CacheIO, e.to_string())
+                })?;
+        parse_persisted_trust_store(&raw)?
+    } else {
+        BTreeMap::new()
+    };
+    if let Some(existing) = store.get(control_origin) {
+        if existing.issuer != root.issuer {
+            return Err(ShadowVerifyError::new(
+                ShadowVerifyErrorKind::ScopeMismatch,
+                format!(
+                    "manifest trust root issuer mismatch for {}: pinned={}, advertised={}",
+                    control_origin, existing.issuer, root.issuer
+                ),
+            ));
+        }
+        let same_keys = existing.trusted_keys.len() == root.trusted_keys.len()
+            && existing.trusted_keys.iter().all(|(kid, k)| {
+                root.trusted_keys
+                    .get(kid)
+                    .map(|rk| rk.as_bytes() == k.as_bytes())
+                    .unwrap_or(false)
+            });
+        if same_keys {
+            return Ok(false);
+        }
+    }
+    store.insert(control_origin.to_string(), root.clone());
+    let mut by_origin = serde_json::Map::new();
+    for (origin, entry) in &store {
+        let mut keys_json = serde_json::Map::new();
+        for (kid, vk) in &entry.trusted_keys {
+            keys_json.insert(
+                kid.clone(),
+                serde_json::Value::String(encode_hex_lower(vk.as_bytes())),
+            );
+        }
+        by_origin.insert(
+            origin.clone(),
+            serde_json::json!({
+                "issuer": entry.issuer,
+                "public_keys": keys_json,
+            }),
+        );
+    }
+    let doc = serde_json::json!({
+        "schema_version": 1,
+        "by_origin": by_origin,
+    });
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| {
+        ShadowVerifyError::new(
+            ShadowVerifyErrorKind::CacheIO,
+            format!("encode manifest trust roots failed: {e}"),
+        )
+    })?;
+    crate::util::private_files::write_private(&path, &bytes)
+        .map_err(|e| ShadowVerifyError::new(ShadowVerifyErrorKind::CacheIO, e.to_string()))?;
+    Ok(true)
+}
+
+fn load_pilot_config_for_origin(
+    control_origin: &str,
+    in_mem_pinned: Option<&PinnedManifestTrustRoot>,
+) -> Result<PilotEnvConfig, ShadowVerifyError> {
+    if has_explicit_manifest_trust_env() {
+        return load_pilot_env_config();
+    }
+    let (fixed_cache_file, cache_dir) = resolve_manifest_cache_paths()?;
+    let pinned_network_key = std::env::var("SDL_MANIFEST_SHADOW_NETWORK")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pinned_instance_id = match std::env::var("SDL_MANIFEST_SHADOW_INSTANCE") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let cleaned = raw.trim().replace('-', "");
+            Some(decode_hex_exact::<16>(&cleaned)?)
+        }
+        _ => None,
+    };
+    let root = if let Some(pin) = in_mem_pinned {
+        pin.clone()
+    } else if let Some(dir) = trust_roots_storage_dir(fixed_cache_file.as_deref(), cache_dir.as_deref())
+    {
+        load_persisted_trust_root(&dir, control_origin)?.ok_or_else(|| {
+            ShadowVerifyError::new(
+                ShadowVerifyErrorKind::InvalidConfig,
+                "missing SDL_MANIFEST_SHADOW_ISSUER and no pinned Control trust root",
+            )
+        })?
+    } else {
+        return Err(ShadowVerifyError::new(
+            ShadowVerifyErrorKind::InvalidConfig,
+            "missing SDL_MANIFEST_SHADOW_ISSUER and no pinned Control trust root",
+        ));
+    };
+    Ok(PilotEnvConfig {
+        issuer: root.issuer,
+        pinned_network_key,
+        pinned_instance_id,
+        trusted_keys: root.trusted_keys,
+        cache_dir,
+        fixed_cache_file,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ManifestEnvelopeSource {
     /// Received directly from the authenticated online Control channel
@@ -861,6 +1143,7 @@ pub(crate) struct ShadowCoordinator {
     tx: Option<SyncSender<ShadowCommand>>,
     diag: Arc<RwLock<ManifestShadowDiagnostics>>,
     on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>>,
+    pinned_trust_root: Arc<RwLock<Option<PinnedManifestTrustRoot>>>,
     control_origin: String,
     account_scope: String,
 }
@@ -879,11 +1162,14 @@ impl ShadowCoordinator {
         }));
         let on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>> =
             Arc::new(RwLock::new(None));
+        let pinned_trust_root: Arc<RwLock<Option<PinnedManifestTrustRoot>>> =
+            Arc::new(RwLock::new(None));
         if !enabled {
             return Self {
                 tx: None,
                 diag,
                 on_verified,
+                pinned_trust_root,
                 control_origin,
                 account_scope,
             };
@@ -891,6 +1177,7 @@ impl ShadowCoordinator {
         let (tx, rx) = mpsc::sync_channel::<ShadowCommand>(32);
         let worker_diag = diag.clone();
         let worker_cb = on_verified.clone();
+        let worker_pinned = pinned_trust_root.clone();
         let worker_origin = control_origin.clone();
         let worker_scope = account_scope.clone();
         if let Err(err) = thread::Builder::new()
@@ -903,6 +1190,7 @@ impl ShadowCoordinator {
                     request_pull,
                     worker_diag,
                     worker_cb,
+                    worker_pinned,
                     trusted_time,
                 );
             })
@@ -912,6 +1200,7 @@ impl ShadowCoordinator {
                 tx: None,
                 diag,
                 on_verified,
+                pinned_trust_root,
                 control_origin,
                 account_scope,
             };
@@ -920,9 +1209,94 @@ impl ShadowCoordinator {
             tx: Some(tx),
             diag,
             on_verified,
+            pinned_trust_root,
             control_origin,
             account_scope,
         }
+    }
+
+    /// Pins (TOFU) or updates (same-issuer key rotation) the Control-advertised
+    /// manifest trust roots received over the TLS-authenticated Control channel.
+    /// Explicit environment configuration always takes precedence; an issuer
+    /// change for an already-pinned `control_origin` fails closed.
+    pub(crate) fn record_control_manifest_trust_roots(
+        &self,
+        issuer: &str,
+        keys: &[crate::proto::message::ManifestTrustKey],
+    ) -> Result<(), ShadowVerifyError> {
+        let issuer = issuer.trim();
+        if issuer.is_empty() || keys.is_empty() {
+            return Ok(());
+        }
+        if has_explicit_manifest_trust_env() {
+            return Ok(());
+        }
+        let mut trusted_keys = BTreeMap::new();
+        for item in keys {
+            let kid = item.key_id.trim();
+            if kid.is_empty() {
+                return Err(ShadowVerifyError::new(
+                    ShadowVerifyErrorKind::InvalidConfig,
+                    "advertised manifest key_id is empty",
+                ));
+            }
+            let pub_bytes: [u8; 32] = item.public_key.as_slice().try_into().map_err(|_| {
+                ShadowVerifyError::new(
+                    ShadowVerifyErrorKind::InvalidConfig,
+                    format!("advertised manifest public key for {kid} must be 32 bytes"),
+                )
+            })?;
+            let vk = VerifyingKey::from_bytes(&pub_bytes).map_err(|_| {
+                ShadowVerifyError::new(
+                    ShadowVerifyErrorKind::InvalidConfig,
+                    format!("invalid advertised ed25519 manifest key for {kid}"),
+                )
+            })?;
+            trusted_keys.insert(kid.to_string(), vk);
+        }
+        if trusted_keys.is_empty() {
+            return Err(ShadowVerifyError::new(
+                ShadowVerifyErrorKind::UntrustedKey,
+                "no valid manifest public keys advertised by control",
+            ));
+        }
+        let candidate = PinnedManifestTrustRoot {
+            issuer: issuer.to_string(),
+            trusted_keys,
+        };
+        if let Some(existing) = self.pinned_trust_root.read().as_ref() {
+            if existing.issuer != candidate.issuer {
+                return Err(ShadowVerifyError::new(
+                    ShadowVerifyErrorKind::ScopeMismatch,
+                    format!(
+                        "manifest trust root issuer mismatch for {}: pinned={}, advertised={}",
+                        self.control_origin, existing.issuer, candidate.issuer
+                    ),
+                ));
+            }
+        }
+        let mut persisted_changed = false;
+        if let Ok((fixed_cache_file, cache_dir)) = resolve_manifest_cache_paths() {
+            if let Some(dir) =
+                trust_roots_storage_dir(fixed_cache_file.as_deref(), cache_dir.as_deref())
+            {
+                persisted_changed =
+                    save_persisted_trust_root(&dir, &self.control_origin, &candidate)?;
+            }
+        }
+        let mut guard = self.pinned_trust_root.write();
+        let mem_changed = guard.is_none() || persisted_changed;
+        let key_ids: Vec<&str> = candidate.trusted_keys.keys().map(|s| s.as_str()).collect();
+        if mem_changed {
+            log::info!(
+                "manifest trust root pinned from control origin={} issuer={} keys={:?}",
+                self.control_origin,
+                candidate.issuer,
+                key_ids
+            );
+        }
+        *guard = Some(candidate);
+        Ok(())
     }
 
     pub(crate) fn seed_offline_scope(&self, network_key: String, instance_id: [u8; 16]) {
@@ -943,7 +1317,10 @@ impl ShadowCoordinator {
         instance_id: &[u8; 16],
         now_ms: i64,
     ) -> Result<Option<StagedShadowManifest>, ShadowVerifyError> {
-        let cfg = load_pilot_env_config()?;
+        let cfg = load_pilot_config_for_origin(
+            &self.control_origin,
+            self.pinned_trust_root.read().as_ref(),
+        )?;
         if !issuer.is_empty() && cfg.issuer != issuer {
             return Err(ShadowVerifyError::new(
                 ShadowVerifyErrorKind::ScopeMismatch,
@@ -1118,6 +1495,7 @@ fn run_shadow_worker(
     request_pull: Arc<dyn Fn() -> bool + Send + Sync>,
     diag: Arc<RwLock<ManifestShadowDiagnostics>>,
     on_verified: Arc<RwLock<Option<VerifiedManifestCallback>>>,
+    pinned_trust_root: Arc<RwLock<Option<PinnedManifestTrustRoot>>>,
     trusted_time: Arc<crate::control::trusted_time::TrustedTimeState>,
 ) {
     let mut state = WorkerState::new();
@@ -1173,7 +1551,7 @@ fn run_shadow_worker(
             &account_scope,
             &diag,
             &on_verified,
-            load_pilot_env_config,
+            || load_pilot_config_for_origin(&control_origin, pinned_trust_root.read().as_ref()),
             || Some(trusted_time.now_unix_ms()),
         );
     }
@@ -4156,5 +4534,72 @@ mod tests {
         let wire_exp = make_wire(now_ms - 60_000, now_ms);
         let err_exp = stage_shadow_manifest(&wire_exp, &trusted, &scope, None).unwrap_err();
         assert_eq!(err_exp.kind, ShadowVerifyErrorKind::Expired);
+    }
+
+    #[test]
+    fn persisted_trust_roots_tofu_rotation_and_issuer_mismatch_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-trust-roots-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let k1 = SigningKey::from_bytes(&[0x31u8; 32]).verifying_key();
+        let k2 = SigningKey::from_bytes(&[0x32u8; 32]).verifying_key();
+        let origin = "https://control.middlescale.net/control";
+
+        // 1. Initial TOFU pin persists cleanly.
+        let mut keys_v1 = BTreeMap::new();
+        keys_v1.insert("man-k1".to_string(), k1);
+        let root_v1 = PinnedManifestTrustRoot {
+            issuer: "control.middlescale.net".into(),
+            trusted_keys: keys_v1,
+        };
+        assert!(save_persisted_trust_root(&dir, origin, &root_v1).unwrap());
+        // Idempotent re-save reports no change.
+        assert!(!save_persisted_trust_root(&dir, origin, &root_v1).unwrap());
+
+        let loaded = load_persisted_trust_root(&dir, origin)
+            .unwrap()
+            .expect("pinned trust root must reload for cold start");
+        assert_eq!(loaded.issuer, "control.middlescale.net");
+        assert_eq!(loaded.trusted_keys.get("man-k1").unwrap().as_bytes(), k1.as_bytes());
+
+        // 2. Same-issuer key rotation updates the pinned key set cleanly.
+        let mut keys_v2 = BTreeMap::new();
+        keys_v2.insert("man-k1".to_string(), k1);
+        keys_v2.insert("man-k2".to_string(), k2);
+        let root_v2 = PinnedManifestTrustRoot {
+            issuer: "control.middlescale.net".into(),
+            trusted_keys: keys_v2,
+        };
+        assert!(save_persisted_trust_root(&dir, origin, &root_v2).unwrap());
+        let loaded_v2 = load_persisted_trust_root(&dir, origin).unwrap().unwrap();
+        assert_eq!(loaded_v2.trusted_keys.len(), 2);
+        assert_eq!(loaded_v2.trusted_keys.get("man-k2").unwrap().as_bytes(), k2.as_bytes());
+
+        // 3. Different issuer for the same origin MUST fail closed (ScopeMismatch) and preserve pin.
+        let mut evil_keys = BTreeMap::new();
+        evil_keys.insert("evil-k1".to_string(), k2);
+        let evil_root = PinnedManifestTrustRoot {
+            issuer: "evil.example.net".into(),
+            trusted_keys: evil_keys,
+        };
+        let err = save_persisted_trust_root(&dir, origin, &evil_root).unwrap_err();
+        assert_eq!(err.kind, ShadowVerifyErrorKind::ScopeMismatch);
+        let still_pinned = load_persisted_trust_root(&dir, origin).unwrap().unwrap();
+        assert_eq!(still_pinned.issuer, "control.middlescale.net");
+        assert_eq!(still_pinned.trusted_keys.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -185,6 +185,14 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
             self.runtime
                 .control_session
                 .set_negotiated_capabilities(&response.capabilities);
+            if !response.manifest_issuer.trim().is_empty()
+                && !response.manifest_public_keys.is_empty()
+            {
+                self.runtime.control_session.record_manifest_trust_roots(
+                    &response.manifest_issuer,
+                    &response.manifest_public_keys,
+                );
+            }
             self.runtime
                 .control_session
                 .set_registration_nonce(response.registration_nonce.clone());

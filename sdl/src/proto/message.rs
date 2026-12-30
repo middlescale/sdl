@@ -183,6 +183,146 @@ impl ::protobuf::reflect::ProtobufValue for HandshakeRequest {
 }
 
 #[derive(PartialEq,Clone,Default,Debug)]
+// @@protoc_insertion_point(message:ManifestTrustKey)
+pub struct ManifestTrustKey {
+    // message fields
+    // @@protoc_insertion_point(field:ManifestTrustKey.key_id)
+    pub key_id: ::std::string::String,
+    // @@protoc_insertion_point(field:ManifestTrustKey.public_key)
+    pub public_key: ::std::vec::Vec<u8>,
+    // special fields
+    // @@protoc_insertion_point(special_field:ManifestTrustKey.special_fields)
+    pub special_fields: ::protobuf::SpecialFields,
+}
+
+impl<'a> ::std::default::Default for &'a ManifestTrustKey {
+    fn default() -> &'a ManifestTrustKey {
+        <ManifestTrustKey as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl ManifestTrustKey {
+    pub fn new() -> ManifestTrustKey {
+        ::std::default::Default::default()
+    }
+
+    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
+        let mut fields = ::std::vec::Vec::with_capacity(2);
+        let mut oneofs = ::std::vec::Vec::with_capacity(0);
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "key_id",
+            |m: &ManifestTrustKey| { &m.key_id },
+            |m: &mut ManifestTrustKey| { &mut m.key_id },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "public_key",
+            |m: &ManifestTrustKey| { &m.public_key },
+            |m: &mut ManifestTrustKey| { &mut m.public_key },
+        ));
+        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<ManifestTrustKey>(
+            "ManifestTrustKey",
+            fields,
+            oneofs,
+        )
+    }
+}
+
+impl ::protobuf::Message for ManifestTrustKey {
+    const NAME: &'static str = "ManifestTrustKey";
+
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
+        while let Some(tag) = is.read_raw_tag_or_eof()? {
+            match tag {
+                10 => {
+                    self.key_id = is.read_string()?;
+                },
+                18 => {
+                    self.public_key = is.read_bytes()?;
+                },
+                tag => {
+                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u64 {
+        let mut my_size = 0;
+        if !self.key_id.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.key_id);
+        }
+        if !self.public_key.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(2, &self.public_key);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
+        self.special_fields.cached_size().set(my_size as u32);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
+        if !self.key_id.is_empty() {
+            os.write_string(1, &self.key_id)?;
+        }
+        if !self.public_key.is_empty() {
+            os.write_bytes(2, &self.public_key)?;
+        }
+        os.write_unknown_fields(self.special_fields.unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn special_fields(&self) -> &::protobuf::SpecialFields {
+        &self.special_fields
+    }
+
+    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
+        &mut self.special_fields
+    }
+
+    fn new() -> ManifestTrustKey {
+        ManifestTrustKey::new()
+    }
+
+    fn clear(&mut self) {
+        self.key_id.clear();
+        self.public_key.clear();
+        self.special_fields.clear();
+    }
+
+    fn default_instance() -> &'static ManifestTrustKey {
+        static instance: ManifestTrustKey = ManifestTrustKey {
+            key_id: ::std::string::String::new(),
+            public_key: ::std::vec::Vec::new(),
+            special_fields: ::protobuf::SpecialFields::new(),
+        };
+        &instance
+    }
+}
+
+impl ::protobuf::MessageFull for ManifestTrustKey {
+    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
+        descriptor.get(|| file_descriptor().message_by_package_relative_name("ManifestTrustKey").unwrap()).clone()
+    }
+}
+
+impl ::std::fmt::Display for ManifestTrustKey {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for ManifestTrustKey {
+    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
+}
+
+#[derive(PartialEq,Clone,Default,Debug)]
 // @@protoc_insertion_point(message:HandshakeResponse)
 pub struct HandshakeResponse {
     // message fields
@@ -198,6 +338,10 @@ pub struct HandshakeResponse {
     pub registration_nonce: ::std::vec::Vec<u8>,
     // @@protoc_insertion_point(field:HandshakeResponse.server_time_unix_ms)
     pub server_time_unix_ms: i64,
+    // @@protoc_insertion_point(field:HandshakeResponse.manifest_issuer)
+    pub manifest_issuer: ::std::string::String,
+    // @@protoc_insertion_point(field:HandshakeResponse.manifest_public_keys)
+    pub manifest_public_keys: ::std::vec::Vec<ManifestTrustKey>,
     // special fields
     // @@protoc_insertion_point(special_field:HandshakeResponse.special_fields)
     pub special_fields: ::protobuf::SpecialFields,
@@ -215,7 +359,7 @@ impl HandshakeResponse {
     }
 
     fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
-        let mut fields = ::std::vec::Vec::with_capacity(6);
+        let mut fields = ::std::vec::Vec::with_capacity(8);
         let mut oneofs = ::std::vec::Vec::with_capacity(0);
         fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
             "version",
@@ -246,6 +390,16 @@ impl HandshakeResponse {
             "server_time_unix_ms",
             |m: &HandshakeResponse| { &m.server_time_unix_ms },
             |m: &mut HandshakeResponse| { &mut m.server_time_unix_ms },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
+            "manifest_issuer",
+            |m: &HandshakeResponse| { &m.manifest_issuer },
+            |m: &mut HandshakeResponse| { &mut m.manifest_issuer },
+        ));
+        fields.push(::protobuf::reflect::rt::v2::make_vec_simpler_accessor::<_, _>(
+            "manifest_public_keys",
+            |m: &HandshakeResponse| { &m.manifest_public_keys },
+            |m: &mut HandshakeResponse| { &mut m.manifest_public_keys },
         ));
         ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<HandshakeResponse>(
             "HandshakeResponse",
@@ -283,6 +437,12 @@ impl ::protobuf::Message for HandshakeResponse {
                 56 => {
                     self.server_time_unix_ms = is.read_int64()?;
                 },
+                66 => {
+                    self.manifest_issuer = is.read_string()?;
+                },
+                74 => {
+                    self.manifest_public_keys.push(is.read_message()?);
+                },
                 tag => {
                     ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                 },
@@ -313,6 +473,13 @@ impl ::protobuf::Message for HandshakeResponse {
         if self.server_time_unix_ms != 0 {
             my_size += ::protobuf::rt::int64_size(7, self.server_time_unix_ms);
         }
+        if !self.manifest_issuer.is_empty() {
+            my_size += ::protobuf::rt::string_size(8, &self.manifest_issuer);
+        }
+        for value in &self.manifest_public_keys {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint64_size(len) + len;
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
         self.special_fields.cached_size().set(my_size as u32);
         my_size
@@ -337,6 +504,12 @@ impl ::protobuf::Message for HandshakeResponse {
         if self.server_time_unix_ms != 0 {
             os.write_int64(7, self.server_time_unix_ms)?;
         }
+        if !self.manifest_issuer.is_empty() {
+            os.write_string(8, &self.manifest_issuer)?;
+        }
+        for v in &self.manifest_public_keys {
+            ::protobuf::rt::write_message_field_with_cached_size(9, v, os)?;
+        };
         os.write_unknown_fields(self.special_fields.unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -360,6 +533,8 @@ impl ::protobuf::Message for HandshakeResponse {
         self.capabilities.clear();
         self.registration_nonce.clear();
         self.server_time_unix_ms = 0;
+        self.manifest_issuer.clear();
+        self.manifest_public_keys.clear();
         self.special_fields.clear();
     }
 
@@ -371,6 +546,8 @@ impl ::protobuf::Message for HandshakeResponse {
             capabilities: ::std::vec::Vec::new(),
             registration_nonce: ::std::vec::Vec::new(),
             server_time_unix_ms: 0,
+            manifest_issuer: ::std::string::String::new(),
+            manifest_public_keys: ::std::vec::Vec::new(),
             special_fields: ::protobuf::SpecialFields::new(),
         };
         &instance
@@ -13209,14 +13386,18 @@ impl PunchResultCode {
 static file_descriptor_proto_data: &'static [u8] = b"\
     \n\rmessage.proto\"o\n\x10HandshakeRequest\x12\x18\n\x07version\x18\x01\
     \x20\x01(\tR\x07version\x12\x1d\n\nkey_finger\x18\x03\x20\x01(\tR\tkeyFi\
-    nger\x12\"\n\x0ccapabilities\x18\x04\x20\x03(\tR\x0ccapabilities\"\xed\
-    \x01\n\x11HandshakeResponse\x12\x18\n\x07version\x18\x01\x20\x01(\tR\x07\
-    version\x12\x1d\n\npublic_key\x18\x03\x20\x01(\x0cR\tpublicKey\x12\x1d\n\
-    \nkey_finger\x18\x04\x20\x01(\tR\tkeyFinger\x12\"\n\x0ccapabilities\x18\
-    \x05\x20\x03(\tR\x0ccapabilities\x12-\n\x12registration_nonce\x18\x06\
-    \x20\x01(\x0cR\x11registrationNonce\x12-\n\x13server_time_unix_ms\x18\
-    \x07\x20\x01(\x03R\x10serverTimeUnixMs\"\xd7\x02\n\x13RegistrationReques\
-    t\x12\x14\n\x05token\x18\x01\x20\x01(\tR\x05token\x12\x1b\n\tdevice_id\
+    nger\x12\"\n\x0ccapabilities\x18\x04\x20\x03(\tR\x0ccapabilities\"H\n\
+    \x10ManifestTrustKey\x12\x15\n\x06key_id\x18\x01\x20\x01(\tR\x05keyId\
+    \x12\x1d\n\npublic_key\x18\x02\x20\x01(\x0cR\tpublicKey\"\xdb\x02\n\x11H\
+    andshakeResponse\x12\x18\n\x07version\x18\x01\x20\x01(\tR\x07version\x12\
+    \x1d\n\npublic_key\x18\x03\x20\x01(\x0cR\tpublicKey\x12\x1d\n\nkey_finge\
+    r\x18\x04\x20\x01(\tR\tkeyFinger\x12\"\n\x0ccapabilities\x18\x05\x20\x03\
+    (\tR\x0ccapabilities\x12-\n\x12registration_nonce\x18\x06\x20\x01(\x0cR\
+    \x11registrationNonce\x12-\n\x13server_time_unix_ms\x18\x07\x20\x01(\x03\
+    R\x10serverTimeUnixMs\x12'\n\x0fmanifest_issuer\x18\x08\x20\x01(\tR\x0em\
+    anifestIssuer\x12C\n\x14manifest_public_keys\x18\t\x20\x03(\x0b2\x11.Man\
+    ifestTrustKeyR\x12manifestPublicKeys\"\xd7\x02\n\x13RegistrationRequest\
+    \x12\x14\n\x05token\x18\x01\x20\x01(\tR\x05token\x12\x1b\n\tdevice_id\
     \x18\x02\x20\x01(\tR\x08deviceId\x12\x12\n\x04name\x18\x03\x20\x01(\tR\
     \x04name\x12\x17\n\x07is_fast\x18\x04\x20\x01(\x08R\x06isFast\x12\x18\n\
     \x07version\x18\x05\x20\x01(\tR\x07version\x12\x1d\n\nvirtual_ip\x18\x06\
@@ -13628,8 +13809,9 @@ pub fn file_descriptor() -> &'static ::protobuf::reflect::FileDescriptor {
     file_descriptor.get(|| {
         let generated_file_descriptor = generated_file_descriptor_lazy.get(|| {
             let mut deps = ::std::vec::Vec::with_capacity(0);
-            let mut messages = ::std::vec::Vec::with_capacity(54);
+            let mut messages = ::std::vec::Vec::with_capacity(55);
             messages.push(HandshakeRequest::generated_message_descriptor_data());
+            messages.push(ManifestTrustKey::generated_message_descriptor_data());
             messages.push(HandshakeResponse::generated_message_descriptor_data());
             messages.push(RegistrationRequest::generated_message_descriptor_data());
             messages.push(DnsProfile::generated_message_descriptor_data());
