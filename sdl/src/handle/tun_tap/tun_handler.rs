@@ -18,7 +18,6 @@ use crate::protocol;
 use crate::protocol::body::ENCRYPTION_RESERVED;
 use crate::protocol::{ip_turn_packet, NetPacket};
 use crate::tun_device::io::write_full_sync_device;
-use crate::util::icmp_debug::parse_icmp_echo_meta;
 use crate::util::StopManager;
 fn icmp(device_writer: &SyncDevice, mut ipv4_packet: IpV4Packet<&mut [u8]>) -> anyhow::Result<()> {
     if ipv4_packet.protocol() == Protocol::Icmp {
@@ -167,25 +166,6 @@ pub(crate) fn handle(
     };
     let src_ip = ipv4_packet.source_ip();
     let dest_ip = ipv4_packet.destination_ip();
-    let protocol = ipv4_packet.protocol();
-    if protocol == Protocol::Icmp {
-        let icmp_meta = IcmpPacket::new(ipv4_packet.payload())
-            .ok()
-            .and_then(|packet| parse_icmp_echo_meta(&packet));
-        runtime.state.debug_watch.emit(
-            "icmp",
-            "tun_outbound",
-            serde_json::json!({
-                "src": src_ip.to_string(),
-                "dst": dest_ip.to_string(),
-                "bytes": data_len.saturating_sub(12),
-                "icmp_kind": icmp_meta.map(|meta| meta.kind_label()),
-                "icmp_id": icmp_meta.map(|meta| meta.identifier),
-                "icmp_seq": icmp_meta.map(|meta| meta.sequence),
-                "icmp_checksum_valid": icmp_meta.map(|meta| meta.checksum_valid),
-            }),
-        );
-    }
     if src_ip == dest_ip {
         return icmp(device_writer, ipv4_packet);
     }
@@ -246,17 +226,6 @@ pub(crate) fn handle(
     net_packet.set_source(overlay_src_ip);
     net_packet.set_destination(dest_ip);
     if dest_ip == current_device.virtual_gateway {
-        if protocol == Protocol::Icmp {
-            runtime.state.debug_watch.emit(
-                "icmp",
-                "gateway_relay_forward",
-                serde_json::json!({
-                    "src": src_ip.to_string(),
-                    "dst": dest_ip.to_string(),
-                    "bytes": data_len.saturating_sub(12),
-                }),
-            );
-        }
         runtime.data_plane.send_gateway_relay(&net_packet)?;
         runtime
             .state

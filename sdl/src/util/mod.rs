@@ -10,9 +10,6 @@ mod dns_query;
 pub use dns_query::*;
 mod device_identity;
 pub use device_identity::*;
-mod debug_watch;
-pub use debug_watch::*;
-pub(crate) mod icmp_debug;
 mod peer_probe_tracker;
 pub use peer_probe_tracker::*;
 

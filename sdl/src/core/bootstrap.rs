@@ -34,7 +34,7 @@ use crate::transport::http3_channel::Http3Channel;
 use crate::transport::udp_channel::UdpChannel;
 use crate::transport::TransportEndpoint;
 use crate::tun_device::TunSubsystem;
-use crate::util::{load_or_create_device_signing_key, DebugWatch, StopManager};
+use crate::util::{load_or_create_device_signing_key, StopManager};
 use crate::{ensure_rustls_crypto_provider, nat, DnsProfile, SdlCallback};
 
 #[derive(Clone)]
@@ -114,13 +114,11 @@ impl Sdl {
         );
         let exit_node_route = ExitNodeRoute::new();
         let punch_coordinator = PunchCoordinator::new();
-        let debug_watch = DebugWatch::default();
         let trusted_time = Arc::new(
             crate::control::trusted_time::TrustedTimeState::load_from_env(),
         );
         let gateway_sessions = GatewaySessions::new_with_trusted_time(
             current_device.clone(),
-            debug_watch.clone(),
             data_plane_stats.clone(),
             trusted_time.clone(),
         );
@@ -157,44 +155,10 @@ impl Sdl {
         );
         {
             let control_session = control_session.clone();
-            debug_watch.set_sender(move |event| {
-                use protobuf::Message;
-
-                let mut message = crate::proto::message::DebugWatchEvent::new();
-                message.watch_id = event.watch_id;
-                message.section = event.section;
-                message.event_type = event.event_type;
-                message.event_unix_ms = event.event_unix_ms;
-                message.payload_json = event.payload_json;
-                match message.write_to_bytes() {
-                    Ok(bytes) => {
-                        if let Err(err) = control_session.send_service_payload(
-                            crate::protocol::service_packet::Protocol::DebugWatchEvent,
-                            &bytes,
-                        ) {
-                            log::debug!("send debug watch event failed: {:?}", err);
-                        }
-                    }
-                    Err(err) => {
-                        log::debug!("encode debug watch event failed: {:?}", err);
-                    }
-                }
-            });
-        }
-        {
-            let control_session = control_session.clone();
-            let debug_watch = debug_watch.clone();
             route_manager.set_direct_route_timeout_handler(Arc::new(move |peer_ip| {
                 log::info!(
                     "last direct route expired for {}, triggering repunch",
                     peer_ip
-                );
-                debug_watch.emit(
-                    "route",
-                    "direct_route_expired",
-                    serde_json::json!({
-                        "peer_ip": peer_ip.to_string(),
-                    }),
                 );
                 control_session.request_direct_recovery_for(peer_ip);
             }));
@@ -270,7 +234,6 @@ impl Sdl {
                         crate::core::reachability::PeerReachabilityTracker::new(),
                     )),
                     data_plane_stats: data_plane_stats.clone(),
-                    debug_watch: debug_watch.clone(),
                     tun,
                 },
                 data_plane: DataPlaneRuntime {

@@ -243,7 +243,6 @@ mod tests {
     use crate::handle::{now_time, CurrentDeviceInfo};
     use crate::transport::ConnectProtocol;
     use crate::transport::TransportEndpoint;
-    use crate::util::DebugWatch;
 
     use super::super::{
         GatewayErrorKind, GatewayRelayHealth, GatewaySession, GatewaySessionState,
@@ -273,7 +272,7 @@ mod tests {
     fn standby_gateway_probe_interval_is_longer_without_affecting_authentication() {
         let endpoint = "127.0.0.1:29900".parse().unwrap();
         let session =
-            GatewaySession::new_quic(endpoint, DebugWatch::default(), DataPlaneStats::new(true));
+            GatewaySession::new_quic(endpoint, DataPlaneStats::new(true));
         let now_ms = now_time() as i64;
         {
             let mut state = session.state.lock();
@@ -300,7 +299,7 @@ mod tests {
     fn matching_gateway_probe_pong_marks_the_session_healthy() {
         let endpoint = "127.0.0.1:29900".parse().unwrap();
         let session =
-            GatewaySession::new_quic(endpoint, DebugWatch::default(), DataPlaneStats::new(true));
+            GatewaySession::new_quic(endpoint, DataPlaneStats::new(true));
         {
             let mut state = session.state.lock();
             state.gateway_virtual_ip = Some(Ipv4Addr::new(10, 26, 0, 1));
@@ -324,7 +323,6 @@ mod tests {
     fn gateway_send_failure_is_exposed_as_a_gateway_error() {
         let session = GatewaySession::new_quic(
             "127.0.0.1:29900".parse().unwrap(),
-            Default::default(),
             DataPlaneStats::new(true),
         );
 
@@ -357,7 +355,6 @@ mod tests {
             endpoint,
             &grant,
             &ch,
-            DebugWatch::default(),
             DataPlaneStats::new(true),
         )
         .unwrap();

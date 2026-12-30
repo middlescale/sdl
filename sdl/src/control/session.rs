@@ -625,9 +625,6 @@ impl ControlSession {
                         | service_packet::Protocol::ManifestShadowPull
                         | service_packet::Protocol::RefreshGatewayGrantRequest
                         | service_packet::Protocol::DebugCollectResponse
-                        | service_packet::Protocol::DebugWatchStartResponse
-                        | service_packet::Protocol::DebugWatchStopResponse
-                        | service_packet::Protocol::DebugWatchEvent
                 );
             let now_mono = self.sync_clock.now_mono_ms();
             let mut sched = self.sync_scheduler.lock();

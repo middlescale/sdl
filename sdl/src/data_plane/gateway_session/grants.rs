@@ -168,7 +168,6 @@ impl GatewaySessions {
                                 .gateway_channel
                                 .as_ref()
                                 .expect("parsed gateway channel"),
-                            self.debug_watch.clone(),
                             self.stats.clone(),
                         ) {
                             Ok(session) => session
@@ -191,14 +190,12 @@ impl GatewaySessions {
                             .clone()
                             .unwrap_or_else(|| format!("https://{}/gateway", endpoint)),
                         resolved_channel.server_name.clone(),
-                        self.debug_watch.clone(),
                         self.stats.clone(),
                     )
                     .with_device_signing_key(self.device_signing_key.clone())
                     .with_trusted_time(self.trusted_time.clone()),
                     _ => GatewaySession::new_quic(
                         endpoint,
-                        self.debug_watch.clone(),
                         self.stats.clone(),
                     )
                     .with_device_signing_key(self.device_signing_key.clone())

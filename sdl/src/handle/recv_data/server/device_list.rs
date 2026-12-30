@@ -1023,7 +1023,7 @@ pub(in crate::handle::recv_data) mod tests {
         use crate::transport::http3_channel::Http3Channel;
         use crate::transport::udp_channel::UdpChannel;
         use crate::tun_device::TunSubsystem;
-        use crate::util::{DebugWatch, StopManager};
+        use crate::util::StopManager;
         use ed25519_dalek::SigningKey;
         use parking_lot::RwLock;
 
@@ -1068,7 +1068,6 @@ pub(in crate::handle::recv_data) mod tests {
             false,
             config.punch_model,
         );
-        let debug_watch = DebugWatch::default();
         let trusted_time = Arc::new(
             crate::control::trusted_time::TrustedTimeState::load_from_path(
                 pin_dir.join("trusted-time.json"),
@@ -1076,7 +1075,6 @@ pub(in crate::handle::recv_data) mod tests {
         );
         let gateway_sessions = GatewaySessions::new_with_trusted_time(
             current_device.clone(),
-            debug_watch.clone(),
             stats.clone(),
             trusted_time.clone(),
         );
@@ -1177,7 +1175,6 @@ pub(in crate::handle::recv_data) mod tests {
                         crate::core::reachability::PeerReachabilityTracker::new(),
                     )),
                     data_plane_stats: stats.clone(),
-                    debug_watch: debug_watch.clone(),
                     tun,
                 },
                 data_plane: DataPlaneRuntime {

@@ -309,7 +309,6 @@ mod tests {
     fn test_session(port: u16, rtt_ms: i64) -> GatewaySession {
         let session = GatewaySession::new_quic(
             format!("127.0.0.1:{port}").parse().unwrap(),
-            Default::default(),
             crate::data_plane::stats::DataPlaneStats::new(false),
         );
         {

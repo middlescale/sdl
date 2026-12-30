@@ -271,18 +271,6 @@ impl GatewaySession {
                 ack.grace_expire_unix_ms,
                 ack.reauth_required
             );
-            self.debug_watch.emit(
-                "gateway",
-                "authenticated",
-                serde_json::json!({
-                    "session_id": ack.session_id,
-                    "endpoint": self.endpoint.to_string(),
-                    "keepalive_secs": ack.keepalive_secs,
-                    "lease_expire_unix_ms": ack.lease_expire_unix_ms,
-                    "grace_expire_unix_ms": ack.grace_expire_unix_ms,
-                    "reauth_required": ack.reauth_required,
-                }),
-            );
         } else {
             let now_ms = self.now_logical_ms();
             state.keepalive_secs = 0;
@@ -305,16 +293,6 @@ impl GatewaySession {
                 self.endpoint,
                 ack.reason,
                 ack.reauth_required
-            );
-            self.debug_watch.emit(
-                "gateway",
-                "auth_rejected",
-                serde_json::json!({
-                    "session_id": ack.session_id,
-                    "endpoint": self.endpoint.to_string(),
-                    "reason": ack.reason,
-                    "reauth_required": ack.reauth_required,
-                }),
             );
         }
     }
@@ -476,7 +454,6 @@ mod tests {
     use crate::proto::message::{
         GatewayAccessGrant, GatewayChannel, GatewayChannelKind, GatewayConnectAck,
     };
-    use crate::util::DebugWatch;
 
     use super::super::{
         GatewayErrorKind, GatewayGrantPhase, GatewayGrantState, GatewaySession,
@@ -619,7 +596,6 @@ mod tests {
     fn stale_quic_authentication_is_not_relay_routable() {
         let session = GatewaySession::new_quic(
             "127.0.0.1:29900".parse().unwrap(),
-            DebugWatch::default(),
             DataPlaneStats::new(true),
         );
         session.active.store(true);
@@ -698,7 +674,6 @@ mod tests {
     fn rejected_gateway_ack_records_error_until_a_successful_ack() {
         let session = GatewaySession::new_quic(
             "127.0.0.1:29900".parse().unwrap(),
-            Default::default(),
             DataPlaneStats::new(true),
         );
         session.state.lock().session_id = 7;
@@ -828,7 +803,6 @@ mod tests {
                         Ipv4Addr::new(10, 26, 0, 1),
                     ),
                 )),
-                DebugWatch::default(),
                 DataPlaneStats::new(true),
                 trusted_time.clone(),
             );
@@ -933,7 +907,6 @@ mod tests {
                     Ipv4Addr::new(10, 26, 0, 1),
                 ),
             )),
-            DebugWatch::default(),
             DataPlaneStats::new(true),
             trusted_time.clone(),
         );

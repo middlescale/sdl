@@ -345,7 +345,6 @@ mod tests {
     fn test_session(port: u16) -> GatewaySession {
         GatewaySession::new_quic(
             format!("127.0.0.1:{port}").parse().unwrap(),
-            Default::default(),
             DataPlaneStats::new(false),
         )
     }

@@ -16,7 +16,7 @@ use crate::handle::CurrentDeviceInfo;
 use crate::transport::gateway_udp_channel::GatewayUdpChannel;
 use crate::transport::http2_channel::Http2Channel;
 use crate::transport::quic_channel::{PacketCallback, QuicChannel};
-use crate::util::{DebugWatch, StopManager};
+use crate::util::StopManager;
 
 mod auth;
 mod endpoint;
@@ -195,7 +195,6 @@ struct GatewaySession {
     udp_stop_handle: Arc<Mutex<Option<UdpStopHandle>>>,
     device_signing_key: Arc<Mutex<Option<Arc<ed25519_dalek::SigningKey>>>>,
     trusted_time: Arc<TrustedTimeState>,
-    debug_watch: DebugWatch,
     stats: DataPlaneStats,
 }
 
@@ -288,19 +287,16 @@ pub struct GatewaySessions {
     rendezvous_explorer: Arc<Mutex<hrw::RendezvousExplorer>>,
     rendezvous_probe_cb: Arc<Mutex<Option<Arc<dyn Fn(Ipv4Addr, SocketAddr) + Send + Sync>>>>,
     trusted_time: Arc<TrustedTimeState>,
-    debug_watch: DebugWatch,
     stats: DataPlaneStats,
 }
 
 impl GatewaySessions {
     pub fn new(
         current_device: Arc<AtomicCell<CurrentDeviceInfo>>,
-        debug_watch: DebugWatch,
         stats: DataPlaneStats,
     ) -> Self {
         Self::new_with_trusted_time(
             current_device,
-            debug_watch,
             stats,
             Arc::new(TrustedTimeState::in_memory()),
         )
@@ -308,7 +304,6 @@ impl GatewaySessions {
 
     pub(crate) fn new_with_trusted_time(
         current_device: Arc<AtomicCell<CurrentDeviceInfo>>,
-        debug_watch: DebugWatch,
         stats: DataPlaneStats,
         trusted_time: Arc<TrustedTimeState>,
     ) -> Self {
@@ -329,7 +324,6 @@ impl GatewaySessions {
             rendezvous_explorer: Arc::new(Mutex::new(hrw::RendezvousExplorer::default())),
             rendezvous_probe_cb: Arc::new(Mutex::new(None)),
             trusted_time,
-            debug_watch,
             stats,
         }
     }
@@ -347,7 +341,6 @@ impl Default for GatewaySessions {
     fn default() -> Self {
         Self::new(
             Arc::new(AtomicCell::new(CurrentDeviceInfo::new0())),
-            DebugWatch::default(),
             DataPlaneStats::new(true),
         )
     }

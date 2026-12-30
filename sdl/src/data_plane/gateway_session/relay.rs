@@ -538,7 +538,6 @@ mod tests {
     use crate::data_plane::stats::DataPlaneStats;
     use crate::handle::now_time;
     use crate::proto::message::{GatewayAccessGrant, GatewayChannel, GatewayChannelKind};
-    use crate::util::DebugWatch;
 
     use super::super::{GatewaySession, GatewaySessions, PeerIngressGateway};
 
@@ -613,7 +612,6 @@ mod tests {
             ingress_endpoint,
             &grant,
             &channel_meta,
-            DebugWatch::default(),
             DataPlaneStats::new(true),
         )
         .expect("create ingress UDP session");
@@ -621,7 +619,6 @@ mod tests {
             active_endpoint,
             &grant,
             &channel_meta,
-            DebugWatch::default(),
             DataPlaneStats::new(true),
         )
         .expect("create active UDP session");
@@ -689,7 +686,6 @@ mod tests {
                 endpoint,
                 &grant,
                 &channel_meta,
-                DebugWatch::default(),
                 DataPlaneStats::new(true),
             )
             .expect("create UDP session");
@@ -809,7 +805,6 @@ mod tests {
                 endpoint,
                 &grant,
                 &channel_meta,
-                DebugWatch::default(),
                 DataPlaneStats::new(true),
             )
             .expect("create session");

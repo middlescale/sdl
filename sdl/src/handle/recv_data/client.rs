@@ -30,7 +30,6 @@ use crate::protocol::{
 use crate::transport::TransportEndpoint;
 use crate::tun_device::io::write_full_device;
 use crate::tun_device::TunDeviceWriter;
-use crate::util::icmp_debug::{parse_icmp_echo_meta, IcmpEchoMeta};
 
 static UNKNOWN_PEER_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
 static UNKNOWN_PEER_DROP_LOG_LIMITER: OnceLock<crate::util::limit::ConcurrentRateLimiter> =
@@ -636,15 +635,12 @@ impl ClientPacketHandler {
         let source = net_packet.source();
         match ip_turn_packet::Protocol::from(net_packet.transport_protocol()) {
             ip_turn_packet::Protocol::Ipv4 => {
-                let mut log_peer_echo_reply = None;
-                let mut echo_meta: Option<IcmpEchoMeta> = None;
                 {
                     let mut ipv4 = IpV4Packet::new(net_packet.payload_mut())?;
                     if ipv4.protocol() == ipv4::protocol::Protocol::Icmp
                         && ipv4.destination_ip() == destination
                     {
                         let mut icmp_packet = icmp::IcmpPacket::new(ipv4.payload_mut())?;
-                        echo_meta = parse_icmp_echo_meta(&icmp_packet);
                         if icmp_packet.kind() == Kind::EchoRequest {
                             //开启ping
                             icmp_packet.set_kind(Kind::EchoReply);
@@ -657,8 +653,6 @@ impl ClientPacketHandler {
                             encrypt_by_route(self.runtime.as_ref(), &source, &mut net_packet)?;
                             send_reply_by_route(self.runtime.as_ref(), &net_packet, endpoint)?;
                             return Ok(());
-                        } else if icmp_packet.kind() == Kind::EchoReply {
-                            log_peer_echo_reply = Some((ipv4.source_ip(), ipv4.destination_ip()));
                         }
                     }
                     // ip代理只关心实际目标
@@ -706,39 +700,7 @@ impl ClientPacketHandler {
                 )? {
                     return Ok(());
                 }
-                if let Some((icmp_source, icmp_destination)) = log_peer_echo_reply {
-                    self.runtime.state.debug_watch.emit(
-                        "icmp",
-                        "peer_echo_reply_received",
-                        serde_json::json!({
-                            "src": icmp_source.to_string(),
-                            "dst": icmp_destination.to_string(),
-                            "via": endpoint.addr.to_string(),
-                            "bytes": net_packet.payload().len(),
-                            "icmp_kind": echo_meta.map(|meta| meta.kind_label()),
-                            "icmp_id": echo_meta.map(|meta| meta.identifier),
-                            "icmp_seq": echo_meta.map(|meta| meta.sequence),
-                            "icmp_checksum_valid": echo_meta.map(|meta| meta.checksum_valid),
-                        }),
-                    );
-                }
-                let written =
-                    write_full_device(&self.device, net_packet.payload(), "peer ip packet inject")?;
-                if let Some((icmp_source, icmp_destination)) = log_peer_echo_reply {
-                    self.runtime.state.debug_watch.emit(
-                        "icmp",
-                        "peer_echo_reply_injected",
-                        serde_json::json!({
-                            "src": icmp_source.to_string(),
-                            "dst": icmp_destination.to_string(),
-                            "written_bytes": written,
-                            "icmp_kind": echo_meta.map(|meta| meta.kind_label()),
-                            "icmp_id": echo_meta.map(|meta| meta.identifier),
-                            "icmp_seq": echo_meta.map(|meta| meta.sequence),
-                            "icmp_checksum_valid": echo_meta.map(|meta| meta.checksum_valid),
-                        }),
-                    );
-                }
+                write_full_device(&self.device, net_packet.payload(), "peer ip packet inject")?;
             }
             ip_turn_packet::Protocol::WGIpv4 => {
                 // WG客户端的数据不会直接发过来，不用处理

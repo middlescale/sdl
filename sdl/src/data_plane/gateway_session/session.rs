@@ -16,7 +16,7 @@ use crate::protocol::{service_packet, NetPacket, Protocol};
 use crate::transport::gateway_udp_channel::GatewayUdpChannel;
 use crate::transport::http2_channel::Http2Channel;
 use crate::transport::quic_channel::{PacketCallback, QuicChannel};
-use crate::util::{DebugWatch, StopManager};
+use crate::util::StopManager;
 
 use super::{
     GatewaySession, GatewaySessionState, GatewayTransport, UdpStopHandle, GATEWAY_RUNTIME_ID,
@@ -68,7 +68,6 @@ impl GatewaySession {
 
     pub(super) fn new_quic(
         endpoint: SocketAddr,
-        debug_watch: DebugWatch,
         stats: DataPlaneStats,
     ) -> Self {
         Self {
@@ -80,7 +79,6 @@ impl GatewaySession {
             udp_stop_handle: Arc::new(Mutex::new(None)),
             device_signing_key: Arc::new(Mutex::new(None)),
             trusted_time: Arc::new(TrustedTimeState::in_memory()),
-            debug_watch,
             stats,
         }
     }
@@ -89,7 +87,6 @@ impl GatewaySession {
         endpoint: SocketAddr,
         grant: &GatewayAccessGrant,
         channel_meta: &crate::proto::message::GatewayChannel,
-        debug_watch: DebugWatch,
         stats: DataPlaneStats,
     ) -> anyhow::Result<Self> {
         let gateway_udp_public_key: [u8; 32] = channel_meta
@@ -111,7 +108,6 @@ impl GatewaySession {
             udp_stop_handle: Arc::new(Mutex::new(None)),
             device_signing_key: Arc::new(Mutex::new(None)),
             trusted_time: Arc::new(TrustedTimeState::in_memory()),
-            debug_watch,
             stats,
         })
     }
@@ -120,7 +116,6 @@ impl GatewaySession {
         endpoint: SocketAddr,
         request_uri: String,
         server_name: String,
-        debug_watch: DebugWatch,
         stats: DataPlaneStats,
     ) -> Self {
         Self {
@@ -132,7 +127,6 @@ impl GatewaySession {
             udp_stop_handle: Arc::new(Mutex::new(None)),
             device_signing_key: Arc::new(Mutex::new(None)),
             trusted_time: Arc::new(TrustedTimeState::in_memory()),
-            debug_watch,
             stats,
         }
     }
@@ -340,7 +334,6 @@ impl GatewaySession {
             udp_stop_handle: Arc::new(Mutex::new(None)),
             device_signing_key: self.device_signing_key.clone(),
             trusted_time: self.trusted_time.clone(),
-            debug_watch: self.debug_watch.clone(),
             stats: self.stats.clone(),
         })
     }
@@ -462,7 +455,6 @@ mod tests {
             "127.0.0.1:443".parse().unwrap(),
             "https://127.0.0.1:443/gateway".into(),
             "127.0.0.1".into(),
-            Default::default(),
             crate::data_plane::stats::DataPlaneStats::new(true),
         );
         let packet = NetPacket::new(vec![0u8; 12]).expect("packet");

@@ -32,8 +32,7 @@ use crate::handle::callback::{ErrorInfo, ErrorType, HandshakeInfo, RegisterInfo,
 use crate::handle::recv_data::PacketHandler;
 use crate::handle::{ConnectStatus, CurrentDeviceInfo};
 use crate::proto::message::{
-    DebugCollectRequest, DebugCollectResponse, DebugWatchStartRequest, DebugWatchStartResponse,
-    DebugWatchStopRequest, DebugWatchStopResponse, DeviceAuthAck, DeviceAuthChallenge,
+    DebugCollectRequest, DebugCollectResponse, DeviceAuthAck, DeviceAuthChallenge,
     DeviceAuthErrorReason, DeviceList, DeviceRenameResponse, DnsQueryResponse, GatewayConnectAck,
     HandshakeResponse, RefreshGatewayGrantResponse, RefreshGatewayGrantResult,
     RegistrationErrorReason, RegistrationResponse,
@@ -44,7 +43,6 @@ use crate::protocol::{ip_turn_packet, service_packet, NetPacket, Protocol};
 use crate::transport::TransportEndpoint;
 use crate::tun_device::io::write_full_device;
 use crate::tun_device::TunDeviceWriter;
-use crate::util::icmp_debug::parse_icmp_echo_meta;
 use crate::{proto, DnsProfile, PeerClientInfo};
 
 const CAPABILITY_UDP_ENDPOINT_REPORT_V1: &str = "udp_endpoint_report_v1";
@@ -220,16 +218,13 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
                                     .remember_peer_ingress_gateway(peer, endpoint.addr);
                             }
                         }
-                        let mut gateway_echo_reply = None;
-                        let mut peer_echo_reply = None;
-                        let mut echo_meta = None;
+                        let mut gateway_echo_reply = false;
                         {
                             let mut ipv4 = IpV4Packet::new(net_packet.payload_mut())?;
                             if ipv4.protocol() == ipv4::protocol::Protocol::Icmp
                                 && ipv4.destination_ip() == destination
                             {
                                 let icmp_packet = icmp::IcmpPacket::new(ipv4.payload_mut())?;
-                                echo_meta = parse_icmp_echo_meta(&icmp_packet);
                                 if from_gateway_peer && icmp_packet.kind() == Kind::EchoRequest {
                                     drop(icmp_packet);
                                     drop(ipv4);
@@ -245,89 +240,24 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
                                     )?;
                                     return Ok(());
                                 }
-                                if icmp_packet.kind() == Kind::EchoReply {
-                                    if source == current_device.virtual_gateway {
-                                        gateway_echo_reply =
-                                            Some((ipv4.source_ip(), ipv4.destination_ip()));
-                                    } else if from_gateway_peer {
-                                        peer_echo_reply =
-                                            Some((ipv4.source_ip(), ipv4.destination_ip()));
-                                    }
-                                }
+                                gateway_echo_reply = source == current_device.virtual_gateway
+                                    && icmp_packet.kind() == Kind::EchoReply;
                             }
                         }
-                        if let Some((icmp_source, icmp_destination)) = gateway_echo_reply {
-                            self.runtime.state.debug_watch.emit(
-                                "icmp",
-                                "gateway_echo_reply_received",
-                                serde_json::json!({
-                                    "src": icmp_source.to_string(),
-                                    "dst": icmp_destination.to_string(),
-                                    "via": endpoint.addr.to_string(),
-                                    "bytes": net_packet.payload().len(),
-                                    "icmp_kind": echo_meta.map(|meta| meta.kind_label()),
-                                    "icmp_id": echo_meta.map(|meta| meta.identifier),
-                                    "icmp_seq": echo_meta.map(|meta| meta.sequence),
-                                    "icmp_checksum_valid": echo_meta.map(|meta| meta.checksum_valid),
-                                }),
-                            );
-                            let written = write_full_device(
+                        if gateway_echo_reply {
+                            write_full_device(
                                 &self.device,
                                 net_packet.payload(),
                                 "gateway ip packet inject",
                             )?;
-                            self.runtime.state.debug_watch.emit(
-                                "icmp",
-                                "gateway_echo_reply_injected",
-                                serde_json::json!({
-                                    "src": icmp_source.to_string(),
-                                    "dst": icmp_destination.to_string(),
-                                    "written_bytes": written,
-                                    "icmp_kind": echo_meta.map(|meta| meta.kind_label()),
-                                    "icmp_id": echo_meta.map(|meta| meta.identifier),
-                                    "icmp_seq": echo_meta.map(|meta| meta.sequence),
-                                    "icmp_checksum_valid": echo_meta.map(|meta| meta.checksum_valid),
-                                }),
-                            );
                             return Ok(());
                         }
                         if from_gateway_peer {
-                            if let Some((icmp_source, icmp_destination)) = peer_echo_reply {
-                                self.runtime.state.debug_watch.emit(
-                                    "icmp",
-                                    "peer_echo_reply_received",
-                                    serde_json::json!({
-                                        "src": icmp_source.to_string(),
-                                        "dst": icmp_destination.to_string(),
-                                        "via": endpoint.addr.to_string(),
-                                        "bytes": net_packet.payload().len(),
-                                        "icmp_kind": echo_meta.map(|meta| meta.kind_label()),
-                                        "icmp_id": echo_meta.map(|meta| meta.identifier),
-                                        "icmp_seq": echo_meta.map(|meta| meta.sequence),
-                                        "icmp_checksum_valid": echo_meta.map(|meta| meta.checksum_valid),
-                                    }),
-                                );
-                            }
-                            let written = write_full_device(
+                            write_full_device(
                                 &self.device,
                                 net_packet.payload(),
                                 "gateway peer ip packet inject",
                             )?;
-                            if let Some((icmp_source, icmp_destination)) = peer_echo_reply {
-                                self.runtime.state.debug_watch.emit(
-                                    "icmp",
-                                    "peer_echo_reply_injected",
-                                    serde_json::json!({
-                                        "src": icmp_source.to_string(),
-                                        "dst": icmp_destination.to_string(),
-                                        "written_bytes": written,
-                                        "icmp_kind": echo_meta.map(|meta| meta.kind_label()),
-                                        "icmp_id": echo_meta.map(|meta| meta.identifier),
-                                        "icmp_seq": echo_meta.map(|meta| meta.sequence),
-                                        "icmp_checksum_valid": echo_meta.map(|meta| meta.checksum_valid),
-                                    }),
-                                );
-                            }
                             return Ok(());
                         }
                     }
@@ -402,12 +332,6 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             }
             service_packet::Protocol::DebugCollectRequest => {
                 self.handle_debug_collect_request(current_device, net_packet)?
-            }
-            service_packet::Protocol::DebugWatchStartRequest => {
-                self.handle_debug_watch_start_request(current_device, net_packet)?
-            }
-            service_packet::Protocol::DebugWatchStopRequest => {
-                self.handle_debug_watch_stop_request(current_device, net_packet)?
             }
             service_packet::Protocol::DnsQueryResponse => {
                 self.handle_dns_query_response(net_packet)?

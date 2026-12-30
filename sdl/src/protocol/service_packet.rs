@@ -27,11 +27,7 @@ pub enum Protocol {
     DeviceRenameResponse,
     DebugCollectRequest,
     DebugCollectResponse,
-    DebugWatchStartRequest,
-    DebugWatchStartResponse,
-    DebugWatchStopRequest,
-    DebugWatchStopResponse,
-    DebugWatchEvent,
+    // Service IDs 31–35 are retired; never reuse them.
     ReservedRetiredGatewayReportRequest,
     ReservedRetiredGatewayReportAck,
     GatewayConnectHello,
@@ -79,11 +75,6 @@ impl From<u8> for Protocol {
             28 => Self::DeviceRenameResponse,
             29 => Self::DebugCollectRequest,
             30 => Self::DebugCollectResponse,
-            31 => Self::DebugWatchStartRequest,
-            32 => Self::DebugWatchStartResponse,
-            33 => Self::DebugWatchStopRequest,
-            34 => Self::DebugWatchStopResponse,
-            35 => Self::DebugWatchEvent,
             17 => Self::ReservedRetiredGatewayReportRequest,
             18 => Self::ReservedRetiredGatewayReportAck,
             19 => Self::GatewayConnectHello,
@@ -133,11 +124,6 @@ impl Into<u8> for Protocol {
             Self::DeviceRenameResponse => 28,
             Self::DebugCollectRequest => 29,
             Self::DebugCollectResponse => 30,
-            Self::DebugWatchStartRequest => 31,
-            Self::DebugWatchStartResponse => 32,
-            Self::DebugWatchStopRequest => 33,
-            Self::DebugWatchStopResponse => 34,
-            Self::DebugWatchEvent => 35,
             Self::ReservedRetiredGatewayReportRequest => 17,
             Self::ReservedRetiredGatewayReportAck => 18,
             Self::GatewayConnectHello => 19,
@@ -193,11 +179,6 @@ mod tests {
             (28u8, Protocol::DeviceRenameResponse),
             (29u8, Protocol::DebugCollectRequest),
             (30u8, Protocol::DebugCollectResponse),
-            (31u8, Protocol::DebugWatchStartRequest),
-            (32u8, Protocol::DebugWatchStartResponse),
-            (33u8, Protocol::DebugWatchStopRequest),
-            (34u8, Protocol::DebugWatchStopResponse),
-            (35u8, Protocol::DebugWatchEvent),
             (21u8, Protocol::RefreshGatewayGrantRequest),
             (22u8, Protocol::RefreshGatewayGrantResponse),
             (25u8, Protocol::DnsQueryRequest),
@@ -219,6 +200,9 @@ mod tests {
 
     #[test]
     fn unknown_protocol_passthrough() {
+        for id in 31..=35 {
+            assert_eq!(Protocol::from(id), Protocol::Unknown(id));
+        }
         let p = Protocol::from(200);
         assert_eq!(p, Protocol::Unknown(200));
         let back: u8 = p.into();

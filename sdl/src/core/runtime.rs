@@ -27,7 +27,6 @@ use crate::transport::ConnectProtocol;
 use crate::transport::TransportEndpoint;
 use crate::tun_device::create_device;
 use crate::tun_device::{TunSubsystem, TunTransition};
-use crate::util::DebugWatch;
 use crate::{DeviceConfig, SdlCallback};
 use crate::{DnsProfile, ErrorInfo, ErrorType};
 
@@ -429,7 +428,6 @@ pub(crate) struct SdlNodeState {
     pub(crate) manifest_sync: Arc<Mutex<crate::control::manifest_sync::ManifestSyncCoordinator>>,
     pub(crate) reachability: Arc<RwLock<crate::core::reachability::PeerReachabilityTracker>>,
     pub(crate) data_plane_stats: DataPlaneStats,
-    pub(crate) debug_watch: DebugWatch,
     pub(crate) tun: TunSubsystem,
 }
 

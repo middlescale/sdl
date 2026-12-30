@@ -192,6 +192,7 @@ sdl resume
 Command summary:
 
 - `sdl status` shows local service, authentication, network, route, and gateway state.
+- For local diagnostics, use `sdl list`, `sdl route`, `sdl gateway` and service logs. A dormant Control connection is normal in on-demand mode. Live DebugWatch streaming has been retired; an administrator can request a one-time `collectDebug` snapshot while the client is connected to Control.
 - `sdl auth` submits a device auth ticket to the running local service.
 - `sdl rename` updates the display name stored by control; restart `sdl-service` to apply it locally.
 - `sdl suspend` pauses local traffic handling without exiting the service process.

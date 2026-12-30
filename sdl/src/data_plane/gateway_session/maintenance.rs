@@ -35,15 +35,6 @@ impl GatewaySession {
                 current_device.virtual_ip,
                 current_device.virtual_gateway
             );
-            self.debug_watch.emit(
-                "gateway",
-                "connect_hello",
-                serde_json::json!({
-                    "endpoint": self.endpoint.to_string(),
-                    "source": current_device.virtual_ip.to_string(),
-                    "gateway": current_device.virtual_gateway.to_string(),
-                }),
-            );
             if let Err(e) = self.send_packet(&packet) {
                 if self.record_send_failure(e.kind()) {
                     return Ok(GatewayTickOutcome::RebuildUdp);
@@ -358,7 +349,7 @@ mod tests {
     use crate::proto::message::{
         GatewayAccessGrant, GatewayChannel, GatewayChannelKind, GatewayConnectAck,
     };
-    use crate::util::{DebugWatch, StopManager};
+    use crate::util::StopManager;
 
     use super::super::{
         GatewayErrorKind, GatewaySession, GatewaySessions, GATEWAY_HELLOS_BEFORE_TIMEOUT,
@@ -369,7 +360,7 @@ mod tests {
     fn connected_gateway_maintenance_waits_for_the_next_probe_not_one_second() {
         let endpoint = "127.0.0.1:29900".parse().unwrap();
         let session =
-            GatewaySession::new_quic(endpoint, DebugWatch::default(), DataPlaneStats::new(true));
+            GatewaySession::new_quic(endpoint, DataPlaneStats::new(true));
         let now_ms = now_time() as i64;
         {
             let mut state = session.state.lock();
@@ -490,7 +481,6 @@ mod tests {
                 udp_key_id: "key-1".into(),
                 ..Default::default()
             },
-            Default::default(),
             DataPlaneStats::new(true),
         )
         .unwrap();

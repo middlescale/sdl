@@ -6349,940 +6349,6 @@ impl ::protobuf::reflect::ProtobufValue for DebugCollectResponse {
 }
 
 #[derive(PartialEq,Clone,Default,Debug)]
-// @@protoc_insertion_point(message:DebugWatchStartRequest)
-pub struct DebugWatchStartRequest {
-    // message fields
-    // @@protoc_insertion_point(field:DebugWatchStartRequest.request_id)
-    pub request_id: u64,
-    // @@protoc_insertion_point(field:DebugWatchStartRequest.sections)
-    pub sections: ::std::vec::Vec<::std::string::String>,
-    // @@protoc_insertion_point(field:DebugWatchStartRequest.duration_sec)
-    pub duration_sec: u32,
-    // @@protoc_insertion_point(field:DebugWatchStartRequest.reason)
-    pub reason: ::std::string::String,
-    // special fields
-    // @@protoc_insertion_point(special_field:DebugWatchStartRequest.special_fields)
-    pub special_fields: ::protobuf::SpecialFields,
-}
-
-impl<'a> ::std::default::Default for &'a DebugWatchStartRequest {
-    fn default() -> &'a DebugWatchStartRequest {
-        <DebugWatchStartRequest as ::protobuf::Message>::default_instance()
-    }
-}
-
-impl DebugWatchStartRequest {
-    pub fn new() -> DebugWatchStartRequest {
-        ::std::default::Default::default()
-    }
-
-    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
-        let mut fields = ::std::vec::Vec::with_capacity(4);
-        let mut oneofs = ::std::vec::Vec::with_capacity(0);
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "request_id",
-            |m: &DebugWatchStartRequest| { &m.request_id },
-            |m: &mut DebugWatchStartRequest| { &mut m.request_id },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_vec_simpler_accessor::<_, _>(
-            "sections",
-            |m: &DebugWatchStartRequest| { &m.sections },
-            |m: &mut DebugWatchStartRequest| { &mut m.sections },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "duration_sec",
-            |m: &DebugWatchStartRequest| { &m.duration_sec },
-            |m: &mut DebugWatchStartRequest| { &mut m.duration_sec },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "reason",
-            |m: &DebugWatchStartRequest| { &m.reason },
-            |m: &mut DebugWatchStartRequest| { &mut m.reason },
-        ));
-        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<DebugWatchStartRequest>(
-            "DebugWatchStartRequest",
-            fields,
-            oneofs,
-        )
-    }
-}
-
-impl ::protobuf::Message for DebugWatchStartRequest {
-    const NAME: &'static str = "DebugWatchStartRequest";
-
-    fn is_initialized(&self) -> bool {
-        true
-    }
-
-    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
-        while let Some(tag) = is.read_raw_tag_or_eof()? {
-            match tag {
-                8 => {
-                    self.request_id = is.read_uint64()?;
-                },
-                18 => {
-                    self.sections.push(is.read_string()?);
-                },
-                24 => {
-                    self.duration_sec = is.read_uint32()?;
-                },
-                34 => {
-                    self.reason = is.read_string()?;
-                },
-                tag => {
-                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
-                },
-            };
-        }
-        ::std::result::Result::Ok(())
-    }
-
-    // Compute sizes of nested messages
-    #[allow(unused_variables)]
-    fn compute_size(&self) -> u64 {
-        let mut my_size = 0;
-        if self.request_id != 0 {
-            my_size += ::protobuf::rt::uint64_size(1, self.request_id);
-        }
-        for value in &self.sections {
-            my_size += ::protobuf::rt::string_size(2, &value);
-        };
-        if self.duration_sec != 0 {
-            my_size += ::protobuf::rt::uint32_size(3, self.duration_sec);
-        }
-        if !self.reason.is_empty() {
-            my_size += ::protobuf::rt::string_size(4, &self.reason);
-        }
-        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
-        self.special_fields.cached_size().set(my_size as u32);
-        my_size
-    }
-
-    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
-        if self.request_id != 0 {
-            os.write_uint64(1, self.request_id)?;
-        }
-        for v in &self.sections {
-            os.write_string(2, &v)?;
-        };
-        if self.duration_sec != 0 {
-            os.write_uint32(3, self.duration_sec)?;
-        }
-        if !self.reason.is_empty() {
-            os.write_string(4, &self.reason)?;
-        }
-        os.write_unknown_fields(self.special_fields.unknown_fields())?;
-        ::std::result::Result::Ok(())
-    }
-
-    fn special_fields(&self) -> &::protobuf::SpecialFields {
-        &self.special_fields
-    }
-
-    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
-        &mut self.special_fields
-    }
-
-    fn new() -> DebugWatchStartRequest {
-        DebugWatchStartRequest::new()
-    }
-
-    fn clear(&mut self) {
-        self.request_id = 0;
-        self.sections.clear();
-        self.duration_sec = 0;
-        self.reason.clear();
-        self.special_fields.clear();
-    }
-
-    fn default_instance() -> &'static DebugWatchStartRequest {
-        static instance: DebugWatchStartRequest = DebugWatchStartRequest {
-            request_id: 0,
-            sections: ::std::vec::Vec::new(),
-            duration_sec: 0,
-            reason: ::std::string::String::new(),
-            special_fields: ::protobuf::SpecialFields::new(),
-        };
-        &instance
-    }
-}
-
-impl ::protobuf::MessageFull for DebugWatchStartRequest {
-    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
-        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
-        descriptor.get(|| file_descriptor().message_by_package_relative_name("DebugWatchStartRequest").unwrap()).clone()
-    }
-}
-
-impl ::std::fmt::Display for DebugWatchStartRequest {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        ::protobuf::text_format::fmt(self, f)
-    }
-}
-
-impl ::protobuf::reflect::ProtobufValue for DebugWatchStartRequest {
-    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
-}
-
-#[derive(PartialEq,Clone,Default,Debug)]
-// @@protoc_insertion_point(message:DebugWatchStartResponse)
-pub struct DebugWatchStartResponse {
-    // message fields
-    // @@protoc_insertion_point(field:DebugWatchStartResponse.request_id)
-    pub request_id: u64,
-    // @@protoc_insertion_point(field:DebugWatchStartResponse.ok)
-    pub ok: bool,
-    // @@protoc_insertion_point(field:DebugWatchStartResponse.reason)
-    pub reason: ::std::string::String,
-    // @@protoc_insertion_point(field:DebugWatchStartResponse.watch_id)
-    pub watch_id: u64,
-    // @@protoc_insertion_point(field:DebugWatchStartResponse.started_at_unix_ms)
-    pub started_at_unix_ms: i64,
-    // @@protoc_insertion_point(field:DebugWatchStartResponse.expire_at_unix_ms)
-    pub expire_at_unix_ms: i64,
-    // special fields
-    // @@protoc_insertion_point(special_field:DebugWatchStartResponse.special_fields)
-    pub special_fields: ::protobuf::SpecialFields,
-}
-
-impl<'a> ::std::default::Default for &'a DebugWatchStartResponse {
-    fn default() -> &'a DebugWatchStartResponse {
-        <DebugWatchStartResponse as ::protobuf::Message>::default_instance()
-    }
-}
-
-impl DebugWatchStartResponse {
-    pub fn new() -> DebugWatchStartResponse {
-        ::std::default::Default::default()
-    }
-
-    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
-        let mut fields = ::std::vec::Vec::with_capacity(6);
-        let mut oneofs = ::std::vec::Vec::with_capacity(0);
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "request_id",
-            |m: &DebugWatchStartResponse| { &m.request_id },
-            |m: &mut DebugWatchStartResponse| { &mut m.request_id },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "ok",
-            |m: &DebugWatchStartResponse| { &m.ok },
-            |m: &mut DebugWatchStartResponse| { &mut m.ok },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "reason",
-            |m: &DebugWatchStartResponse| { &m.reason },
-            |m: &mut DebugWatchStartResponse| { &mut m.reason },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "watch_id",
-            |m: &DebugWatchStartResponse| { &m.watch_id },
-            |m: &mut DebugWatchStartResponse| { &mut m.watch_id },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "started_at_unix_ms",
-            |m: &DebugWatchStartResponse| { &m.started_at_unix_ms },
-            |m: &mut DebugWatchStartResponse| { &mut m.started_at_unix_ms },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "expire_at_unix_ms",
-            |m: &DebugWatchStartResponse| { &m.expire_at_unix_ms },
-            |m: &mut DebugWatchStartResponse| { &mut m.expire_at_unix_ms },
-        ));
-        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<DebugWatchStartResponse>(
-            "DebugWatchStartResponse",
-            fields,
-            oneofs,
-        )
-    }
-}
-
-impl ::protobuf::Message for DebugWatchStartResponse {
-    const NAME: &'static str = "DebugWatchStartResponse";
-
-    fn is_initialized(&self) -> bool {
-        true
-    }
-
-    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
-        while let Some(tag) = is.read_raw_tag_or_eof()? {
-            match tag {
-                8 => {
-                    self.request_id = is.read_uint64()?;
-                },
-                16 => {
-                    self.ok = is.read_bool()?;
-                },
-                26 => {
-                    self.reason = is.read_string()?;
-                },
-                32 => {
-                    self.watch_id = is.read_uint64()?;
-                },
-                40 => {
-                    self.started_at_unix_ms = is.read_int64()?;
-                },
-                48 => {
-                    self.expire_at_unix_ms = is.read_int64()?;
-                },
-                tag => {
-                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
-                },
-            };
-        }
-        ::std::result::Result::Ok(())
-    }
-
-    // Compute sizes of nested messages
-    #[allow(unused_variables)]
-    fn compute_size(&self) -> u64 {
-        let mut my_size = 0;
-        if self.request_id != 0 {
-            my_size += ::protobuf::rt::uint64_size(1, self.request_id);
-        }
-        if self.ok != false {
-            my_size += 1 + 1;
-        }
-        if !self.reason.is_empty() {
-            my_size += ::protobuf::rt::string_size(3, &self.reason);
-        }
-        if self.watch_id != 0 {
-            my_size += ::protobuf::rt::uint64_size(4, self.watch_id);
-        }
-        if self.started_at_unix_ms != 0 {
-            my_size += ::protobuf::rt::int64_size(5, self.started_at_unix_ms);
-        }
-        if self.expire_at_unix_ms != 0 {
-            my_size += ::protobuf::rt::int64_size(6, self.expire_at_unix_ms);
-        }
-        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
-        self.special_fields.cached_size().set(my_size as u32);
-        my_size
-    }
-
-    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
-        if self.request_id != 0 {
-            os.write_uint64(1, self.request_id)?;
-        }
-        if self.ok != false {
-            os.write_bool(2, self.ok)?;
-        }
-        if !self.reason.is_empty() {
-            os.write_string(3, &self.reason)?;
-        }
-        if self.watch_id != 0 {
-            os.write_uint64(4, self.watch_id)?;
-        }
-        if self.started_at_unix_ms != 0 {
-            os.write_int64(5, self.started_at_unix_ms)?;
-        }
-        if self.expire_at_unix_ms != 0 {
-            os.write_int64(6, self.expire_at_unix_ms)?;
-        }
-        os.write_unknown_fields(self.special_fields.unknown_fields())?;
-        ::std::result::Result::Ok(())
-    }
-
-    fn special_fields(&self) -> &::protobuf::SpecialFields {
-        &self.special_fields
-    }
-
-    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
-        &mut self.special_fields
-    }
-
-    fn new() -> DebugWatchStartResponse {
-        DebugWatchStartResponse::new()
-    }
-
-    fn clear(&mut self) {
-        self.request_id = 0;
-        self.ok = false;
-        self.reason.clear();
-        self.watch_id = 0;
-        self.started_at_unix_ms = 0;
-        self.expire_at_unix_ms = 0;
-        self.special_fields.clear();
-    }
-
-    fn default_instance() -> &'static DebugWatchStartResponse {
-        static instance: DebugWatchStartResponse = DebugWatchStartResponse {
-            request_id: 0,
-            ok: false,
-            reason: ::std::string::String::new(),
-            watch_id: 0,
-            started_at_unix_ms: 0,
-            expire_at_unix_ms: 0,
-            special_fields: ::protobuf::SpecialFields::new(),
-        };
-        &instance
-    }
-}
-
-impl ::protobuf::MessageFull for DebugWatchStartResponse {
-    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
-        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
-        descriptor.get(|| file_descriptor().message_by_package_relative_name("DebugWatchStartResponse").unwrap()).clone()
-    }
-}
-
-impl ::std::fmt::Display for DebugWatchStartResponse {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        ::protobuf::text_format::fmt(self, f)
-    }
-}
-
-impl ::protobuf::reflect::ProtobufValue for DebugWatchStartResponse {
-    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
-}
-
-#[derive(PartialEq,Clone,Default,Debug)]
-// @@protoc_insertion_point(message:DebugWatchStopRequest)
-pub struct DebugWatchStopRequest {
-    // message fields
-    // @@protoc_insertion_point(field:DebugWatchStopRequest.request_id)
-    pub request_id: u64,
-    // @@protoc_insertion_point(field:DebugWatchStopRequest.watch_id)
-    pub watch_id: u64,
-    // @@protoc_insertion_point(field:DebugWatchStopRequest.reason)
-    pub reason: ::std::string::String,
-    // special fields
-    // @@protoc_insertion_point(special_field:DebugWatchStopRequest.special_fields)
-    pub special_fields: ::protobuf::SpecialFields,
-}
-
-impl<'a> ::std::default::Default for &'a DebugWatchStopRequest {
-    fn default() -> &'a DebugWatchStopRequest {
-        <DebugWatchStopRequest as ::protobuf::Message>::default_instance()
-    }
-}
-
-impl DebugWatchStopRequest {
-    pub fn new() -> DebugWatchStopRequest {
-        ::std::default::Default::default()
-    }
-
-    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
-        let mut fields = ::std::vec::Vec::with_capacity(3);
-        let mut oneofs = ::std::vec::Vec::with_capacity(0);
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "request_id",
-            |m: &DebugWatchStopRequest| { &m.request_id },
-            |m: &mut DebugWatchStopRequest| { &mut m.request_id },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "watch_id",
-            |m: &DebugWatchStopRequest| { &m.watch_id },
-            |m: &mut DebugWatchStopRequest| { &mut m.watch_id },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "reason",
-            |m: &DebugWatchStopRequest| { &m.reason },
-            |m: &mut DebugWatchStopRequest| { &mut m.reason },
-        ));
-        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<DebugWatchStopRequest>(
-            "DebugWatchStopRequest",
-            fields,
-            oneofs,
-        )
-    }
-}
-
-impl ::protobuf::Message for DebugWatchStopRequest {
-    const NAME: &'static str = "DebugWatchStopRequest";
-
-    fn is_initialized(&self) -> bool {
-        true
-    }
-
-    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
-        while let Some(tag) = is.read_raw_tag_or_eof()? {
-            match tag {
-                8 => {
-                    self.request_id = is.read_uint64()?;
-                },
-                16 => {
-                    self.watch_id = is.read_uint64()?;
-                },
-                26 => {
-                    self.reason = is.read_string()?;
-                },
-                tag => {
-                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
-                },
-            };
-        }
-        ::std::result::Result::Ok(())
-    }
-
-    // Compute sizes of nested messages
-    #[allow(unused_variables)]
-    fn compute_size(&self) -> u64 {
-        let mut my_size = 0;
-        if self.request_id != 0 {
-            my_size += ::protobuf::rt::uint64_size(1, self.request_id);
-        }
-        if self.watch_id != 0 {
-            my_size += ::protobuf::rt::uint64_size(2, self.watch_id);
-        }
-        if !self.reason.is_empty() {
-            my_size += ::protobuf::rt::string_size(3, &self.reason);
-        }
-        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
-        self.special_fields.cached_size().set(my_size as u32);
-        my_size
-    }
-
-    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
-        if self.request_id != 0 {
-            os.write_uint64(1, self.request_id)?;
-        }
-        if self.watch_id != 0 {
-            os.write_uint64(2, self.watch_id)?;
-        }
-        if !self.reason.is_empty() {
-            os.write_string(3, &self.reason)?;
-        }
-        os.write_unknown_fields(self.special_fields.unknown_fields())?;
-        ::std::result::Result::Ok(())
-    }
-
-    fn special_fields(&self) -> &::protobuf::SpecialFields {
-        &self.special_fields
-    }
-
-    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
-        &mut self.special_fields
-    }
-
-    fn new() -> DebugWatchStopRequest {
-        DebugWatchStopRequest::new()
-    }
-
-    fn clear(&mut self) {
-        self.request_id = 0;
-        self.watch_id = 0;
-        self.reason.clear();
-        self.special_fields.clear();
-    }
-
-    fn default_instance() -> &'static DebugWatchStopRequest {
-        static instance: DebugWatchStopRequest = DebugWatchStopRequest {
-            request_id: 0,
-            watch_id: 0,
-            reason: ::std::string::String::new(),
-            special_fields: ::protobuf::SpecialFields::new(),
-        };
-        &instance
-    }
-}
-
-impl ::protobuf::MessageFull for DebugWatchStopRequest {
-    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
-        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
-        descriptor.get(|| file_descriptor().message_by_package_relative_name("DebugWatchStopRequest").unwrap()).clone()
-    }
-}
-
-impl ::std::fmt::Display for DebugWatchStopRequest {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        ::protobuf::text_format::fmt(self, f)
-    }
-}
-
-impl ::protobuf::reflect::ProtobufValue for DebugWatchStopRequest {
-    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
-}
-
-#[derive(PartialEq,Clone,Default,Debug)]
-// @@protoc_insertion_point(message:DebugWatchStopResponse)
-pub struct DebugWatchStopResponse {
-    // message fields
-    // @@protoc_insertion_point(field:DebugWatchStopResponse.request_id)
-    pub request_id: u64,
-    // @@protoc_insertion_point(field:DebugWatchStopResponse.ok)
-    pub ok: bool,
-    // @@protoc_insertion_point(field:DebugWatchStopResponse.reason)
-    pub reason: ::std::string::String,
-    // @@protoc_insertion_point(field:DebugWatchStopResponse.watch_id)
-    pub watch_id: u64,
-    // @@protoc_insertion_point(field:DebugWatchStopResponse.stopped_at_unix_ms)
-    pub stopped_at_unix_ms: i64,
-    // special fields
-    // @@protoc_insertion_point(special_field:DebugWatchStopResponse.special_fields)
-    pub special_fields: ::protobuf::SpecialFields,
-}
-
-impl<'a> ::std::default::Default for &'a DebugWatchStopResponse {
-    fn default() -> &'a DebugWatchStopResponse {
-        <DebugWatchStopResponse as ::protobuf::Message>::default_instance()
-    }
-}
-
-impl DebugWatchStopResponse {
-    pub fn new() -> DebugWatchStopResponse {
-        ::std::default::Default::default()
-    }
-
-    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
-        let mut fields = ::std::vec::Vec::with_capacity(5);
-        let mut oneofs = ::std::vec::Vec::with_capacity(0);
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "request_id",
-            |m: &DebugWatchStopResponse| { &m.request_id },
-            |m: &mut DebugWatchStopResponse| { &mut m.request_id },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "ok",
-            |m: &DebugWatchStopResponse| { &m.ok },
-            |m: &mut DebugWatchStopResponse| { &mut m.ok },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "reason",
-            |m: &DebugWatchStopResponse| { &m.reason },
-            |m: &mut DebugWatchStopResponse| { &mut m.reason },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "watch_id",
-            |m: &DebugWatchStopResponse| { &m.watch_id },
-            |m: &mut DebugWatchStopResponse| { &mut m.watch_id },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "stopped_at_unix_ms",
-            |m: &DebugWatchStopResponse| { &m.stopped_at_unix_ms },
-            |m: &mut DebugWatchStopResponse| { &mut m.stopped_at_unix_ms },
-        ));
-        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<DebugWatchStopResponse>(
-            "DebugWatchStopResponse",
-            fields,
-            oneofs,
-        )
-    }
-}
-
-impl ::protobuf::Message for DebugWatchStopResponse {
-    const NAME: &'static str = "DebugWatchStopResponse";
-
-    fn is_initialized(&self) -> bool {
-        true
-    }
-
-    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
-        while let Some(tag) = is.read_raw_tag_or_eof()? {
-            match tag {
-                8 => {
-                    self.request_id = is.read_uint64()?;
-                },
-                16 => {
-                    self.ok = is.read_bool()?;
-                },
-                26 => {
-                    self.reason = is.read_string()?;
-                },
-                32 => {
-                    self.watch_id = is.read_uint64()?;
-                },
-                40 => {
-                    self.stopped_at_unix_ms = is.read_int64()?;
-                },
-                tag => {
-                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
-                },
-            };
-        }
-        ::std::result::Result::Ok(())
-    }
-
-    // Compute sizes of nested messages
-    #[allow(unused_variables)]
-    fn compute_size(&self) -> u64 {
-        let mut my_size = 0;
-        if self.request_id != 0 {
-            my_size += ::protobuf::rt::uint64_size(1, self.request_id);
-        }
-        if self.ok != false {
-            my_size += 1 + 1;
-        }
-        if !self.reason.is_empty() {
-            my_size += ::protobuf::rt::string_size(3, &self.reason);
-        }
-        if self.watch_id != 0 {
-            my_size += ::protobuf::rt::uint64_size(4, self.watch_id);
-        }
-        if self.stopped_at_unix_ms != 0 {
-            my_size += ::protobuf::rt::int64_size(5, self.stopped_at_unix_ms);
-        }
-        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
-        self.special_fields.cached_size().set(my_size as u32);
-        my_size
-    }
-
-    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
-        if self.request_id != 0 {
-            os.write_uint64(1, self.request_id)?;
-        }
-        if self.ok != false {
-            os.write_bool(2, self.ok)?;
-        }
-        if !self.reason.is_empty() {
-            os.write_string(3, &self.reason)?;
-        }
-        if self.watch_id != 0 {
-            os.write_uint64(4, self.watch_id)?;
-        }
-        if self.stopped_at_unix_ms != 0 {
-            os.write_int64(5, self.stopped_at_unix_ms)?;
-        }
-        os.write_unknown_fields(self.special_fields.unknown_fields())?;
-        ::std::result::Result::Ok(())
-    }
-
-    fn special_fields(&self) -> &::protobuf::SpecialFields {
-        &self.special_fields
-    }
-
-    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
-        &mut self.special_fields
-    }
-
-    fn new() -> DebugWatchStopResponse {
-        DebugWatchStopResponse::new()
-    }
-
-    fn clear(&mut self) {
-        self.request_id = 0;
-        self.ok = false;
-        self.reason.clear();
-        self.watch_id = 0;
-        self.stopped_at_unix_ms = 0;
-        self.special_fields.clear();
-    }
-
-    fn default_instance() -> &'static DebugWatchStopResponse {
-        static instance: DebugWatchStopResponse = DebugWatchStopResponse {
-            request_id: 0,
-            ok: false,
-            reason: ::std::string::String::new(),
-            watch_id: 0,
-            stopped_at_unix_ms: 0,
-            special_fields: ::protobuf::SpecialFields::new(),
-        };
-        &instance
-    }
-}
-
-impl ::protobuf::MessageFull for DebugWatchStopResponse {
-    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
-        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
-        descriptor.get(|| file_descriptor().message_by_package_relative_name("DebugWatchStopResponse").unwrap()).clone()
-    }
-}
-
-impl ::std::fmt::Display for DebugWatchStopResponse {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        ::protobuf::text_format::fmt(self, f)
-    }
-}
-
-impl ::protobuf::reflect::ProtobufValue for DebugWatchStopResponse {
-    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
-}
-
-#[derive(PartialEq,Clone,Default,Debug)]
-// @@protoc_insertion_point(message:DebugWatchEvent)
-pub struct DebugWatchEvent {
-    // message fields
-    // @@protoc_insertion_point(field:DebugWatchEvent.watch_id)
-    pub watch_id: u64,
-    // @@protoc_insertion_point(field:DebugWatchEvent.section)
-    pub section: ::std::string::String,
-    // @@protoc_insertion_point(field:DebugWatchEvent.event_type)
-    pub event_type: ::std::string::String,
-    // @@protoc_insertion_point(field:DebugWatchEvent.event_unix_ms)
-    pub event_unix_ms: i64,
-    // @@protoc_insertion_point(field:DebugWatchEvent.payload_json)
-    pub payload_json: ::std::string::String,
-    // special fields
-    // @@protoc_insertion_point(special_field:DebugWatchEvent.special_fields)
-    pub special_fields: ::protobuf::SpecialFields,
-}
-
-impl<'a> ::std::default::Default for &'a DebugWatchEvent {
-    fn default() -> &'a DebugWatchEvent {
-        <DebugWatchEvent as ::protobuf::Message>::default_instance()
-    }
-}
-
-impl DebugWatchEvent {
-    pub fn new() -> DebugWatchEvent {
-        ::std::default::Default::default()
-    }
-
-    fn generated_message_descriptor_data() -> ::protobuf::reflect::GeneratedMessageDescriptorData {
-        let mut fields = ::std::vec::Vec::with_capacity(5);
-        let mut oneofs = ::std::vec::Vec::with_capacity(0);
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "watch_id",
-            |m: &DebugWatchEvent| { &m.watch_id },
-            |m: &mut DebugWatchEvent| { &mut m.watch_id },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "section",
-            |m: &DebugWatchEvent| { &m.section },
-            |m: &mut DebugWatchEvent| { &mut m.section },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "event_type",
-            |m: &DebugWatchEvent| { &m.event_type },
-            |m: &mut DebugWatchEvent| { &mut m.event_type },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "event_unix_ms",
-            |m: &DebugWatchEvent| { &m.event_unix_ms },
-            |m: &mut DebugWatchEvent| { &mut m.event_unix_ms },
-        ));
-        fields.push(::protobuf::reflect::rt::v2::make_simpler_field_accessor::<_, _>(
-            "payload_json",
-            |m: &DebugWatchEvent| { &m.payload_json },
-            |m: &mut DebugWatchEvent| { &mut m.payload_json },
-        ));
-        ::protobuf::reflect::GeneratedMessageDescriptorData::new_2::<DebugWatchEvent>(
-            "DebugWatchEvent",
-            fields,
-            oneofs,
-        )
-    }
-}
-
-impl ::protobuf::Message for DebugWatchEvent {
-    const NAME: &'static str = "DebugWatchEvent";
-
-    fn is_initialized(&self) -> bool {
-        true
-    }
-
-    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::Result<()> {
-        while let Some(tag) = is.read_raw_tag_or_eof()? {
-            match tag {
-                8 => {
-                    self.watch_id = is.read_uint64()?;
-                },
-                18 => {
-                    self.section = is.read_string()?;
-                },
-                26 => {
-                    self.event_type = is.read_string()?;
-                },
-                32 => {
-                    self.event_unix_ms = is.read_int64()?;
-                },
-                42 => {
-                    self.payload_json = is.read_string()?;
-                },
-                tag => {
-                    ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
-                },
-            };
-        }
-        ::std::result::Result::Ok(())
-    }
-
-    // Compute sizes of nested messages
-    #[allow(unused_variables)]
-    fn compute_size(&self) -> u64 {
-        let mut my_size = 0;
-        if self.watch_id != 0 {
-            my_size += ::protobuf::rt::uint64_size(1, self.watch_id);
-        }
-        if !self.section.is_empty() {
-            my_size += ::protobuf::rt::string_size(2, &self.section);
-        }
-        if !self.event_type.is_empty() {
-            my_size += ::protobuf::rt::string_size(3, &self.event_type);
-        }
-        if self.event_unix_ms != 0 {
-            my_size += ::protobuf::rt::int64_size(4, self.event_unix_ms);
-        }
-        if !self.payload_json.is_empty() {
-            my_size += ::protobuf::rt::string_size(5, &self.payload_json);
-        }
-        my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
-        self.special_fields.cached_size().set(my_size as u32);
-        my_size
-    }
-
-    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::Result<()> {
-        if self.watch_id != 0 {
-            os.write_uint64(1, self.watch_id)?;
-        }
-        if !self.section.is_empty() {
-            os.write_string(2, &self.section)?;
-        }
-        if !self.event_type.is_empty() {
-            os.write_string(3, &self.event_type)?;
-        }
-        if self.event_unix_ms != 0 {
-            os.write_int64(4, self.event_unix_ms)?;
-        }
-        if !self.payload_json.is_empty() {
-            os.write_string(5, &self.payload_json)?;
-        }
-        os.write_unknown_fields(self.special_fields.unknown_fields())?;
-        ::std::result::Result::Ok(())
-    }
-
-    fn special_fields(&self) -> &::protobuf::SpecialFields {
-        &self.special_fields
-    }
-
-    fn mut_special_fields(&mut self) -> &mut ::protobuf::SpecialFields {
-        &mut self.special_fields
-    }
-
-    fn new() -> DebugWatchEvent {
-        DebugWatchEvent::new()
-    }
-
-    fn clear(&mut self) {
-        self.watch_id = 0;
-        self.section.clear();
-        self.event_type.clear();
-        self.event_unix_ms = 0;
-        self.payload_json.clear();
-        self.special_fields.clear();
-    }
-
-    fn default_instance() -> &'static DebugWatchEvent {
-        static instance: DebugWatchEvent = DebugWatchEvent {
-            watch_id: 0,
-            section: ::std::string::String::new(),
-            event_type: ::std::string::String::new(),
-            event_unix_ms: 0,
-            payload_json: ::std::string::String::new(),
-            special_fields: ::protobuf::SpecialFields::new(),
-        };
-        &instance
-    }
-}
-
-impl ::protobuf::MessageFull for DebugWatchEvent {
-    fn descriptor() -> ::protobuf::reflect::MessageDescriptor {
-        static descriptor: ::protobuf::rt::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::Lazy::new();
-        descriptor.get(|| file_descriptor().message_by_package_relative_name("DebugWatchEvent").unwrap()).clone()
-    }
-}
-
-impl ::std::fmt::Display for DebugWatchEvent {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        ::protobuf::text_format::fmt(self, f)
-    }
-}
-
-impl ::protobuf::reflect::ProtobufValue for DebugWatchEvent {
-    type RuntimeType = ::protobuf::reflect::rt::RuntimeTypeMessage<Self>;
-}
-
-#[derive(PartialEq,Clone,Default,Debug)]
 // @@protoc_insertion_point(message:DeviceInfo)
 pub struct DeviceInfo {
     // message fields
@@ -13385,232 +12451,212 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x12\x0e\n\x02ok\x18\x02\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\x03\
     \x20\x01(\tR\x06reason\x12/\n\x14collected_at_unix_ms\x18\x04\x20\x01(\
     \x03R\x11collectedAtUnixMs\x12#\n\rsnapshot_json\x18\x05\x20\x01(\tR\x0c\
-    snapshotJson\"\x8e\x01\n\x16DebugWatchStartRequest\x12\x1d\n\nrequest_id\
-    \x18\x01\x20\x01(\x04R\trequestId\x12\x1a\n\x08sections\x18\x02\x20\x03(\
-    \tR\x08sections\x12!\n\x0cduration_sec\x18\x03\x20\x01(\rR\x0bdurationSe\
-    c\x12\x16\n\x06reason\x18\x04\x20\x01(\tR\x06reason\"\xd3\x01\n\x17Debug\
-    WatchStartResponse\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\trequestI\
-    d\x12\x0e\n\x02ok\x18\x02\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\
-    \x03\x20\x01(\tR\x06reason\x12\x19\n\x08watch_id\x18\x04\x20\x01(\x04R\
-    \x07watchId\x12+\n\x12started_at_unix_ms\x18\x05\x20\x01(\x03R\x0fstarte\
-    dAtUnixMs\x12)\n\x11expire_at_unix_ms\x18\x06\x20\x01(\x03R\x0eexpireAtU\
-    nixMs\"i\n\x15DebugWatchStopRequest\x12\x1d\n\nrequest_id\x18\x01\x20\
-    \x01(\x04R\trequestId\x12\x19\n\x08watch_id\x18\x02\x20\x01(\x04R\x07wat\
-    chId\x12\x16\n\x06reason\x18\x03\x20\x01(\tR\x06reason\"\xa7\x01\n\x16De\
-    bugWatchStopResponse\x12\x1d\n\nrequest_id\x18\x01\x20\x01(\x04R\treques\
-    tId\x12\x0e\n\x02ok\x18\x02\x20\x01(\x08R\x02ok\x12\x16\n\x06reason\x18\
-    \x03\x20\x01(\tR\x06reason\x12\x19\n\x08watch_id\x18\x04\x20\x01(\x04R\
-    \x07watchId\x12+\n\x12stopped_at_unix_ms\x18\x05\x20\x01(\x03R\x0fstoppe\
-    dAtUnixMs\"\xac\x01\n\x0fDebugWatchEvent\x12\x19\n\x08watch_id\x18\x01\
-    \x20\x01(\x04R\x07watchId\x12\x18\n\x07section\x18\x02\x20\x01(\tR\x07se\
-    ction\x12\x1d\n\nevent_type\x18\x03\x20\x01(\tR\teventType\x12\"\n\reven\
-    t_unix_ms\x18\x04\x20\x01(\x03R\x0beventUnixMs\x12!\n\x0cpayload_json\
-    \x18\x05\x20\x01(\tR\x0bpayloadJson\"\xdd\x03\n\nDeviceInfo\x12\x12\n\
-    \x04name\x18\x01\x20\x01(\tR\x04name\x12\x1d\n\nvirtual_ip\x18\x02\x20\
-    \x01(\x07R\tvirtualIp\x12#\n\rdevice_status\x18\x03\x20\x01(\rR\x0cdevic\
-    eStatus\x12\x1b\n\tdevice_id\x18\x07\x20\x01(\tR\x08deviceId\x12$\n\x0ed\
-    evice_pub_key\x18\x08\x20\x01(\x0cR\x0cdevicePubKey\x12\"\n\ronline_kx_p\
-    ub\x18\t\x20\x01(\x0cR\x0bonlineKxPub\x12B\n\x16preferred_channel_mode\
-    \x18\n\x20\x01(\x0e2\x0c.ChannelModeR\x14preferredChannelMode\x120\n\x14\
-    exit_node_advertised\x18\x0b\x20\x01(\x08R\x12exitNodeAdvertised\x12,\n\
-    \x12exit_node_approved\x18\x0c\x20\x01(\x08R\x10exitNodeApproved\x12(\n\
-    \x10exit_node_usable\x18\r\x20\x01(\x08R\x0eexitNodeUsable\x12B\n\x11pun\
-    ch_coordinator\x18\x0e\x20\x01(\x0e2\x15.PunchCoordinatorModeR\x10punchC\
-    oordinator\"x\n\x15SignedNetworkManifest\x12\x10\n\x03alg\x18\x01\x20\
-    \x01(\tR\x03alg\x12\x15\n\x06key_id\x18\x02\x20\x01(\tR\x05keyId\x12\x18\
-    \n\x07payload\x18\x03\x20\x01(\x0cR\x07payload\x12\x1c\n\tsignature\x18\
-    \x04\x20\x01(\x0cR\tsignature\"\xdf\x02\n\x0fNetworkManifest\x12%\n\x0es\
-    chema_version\x18\x01\x20\x01(\rR\rschemaVersion\x12\x1f\n\x0bnetwork_ke\
-    y\x18\x02\x20\x01(\tR\nnetworkKey\x12.\n\x13network_instance_id\x18\x03\
-    \x20\x01(\x0cR\x11networkInstanceId\x12\x1a\n\x08revision\x18\x04\x20\
-    \x01(\x04R\x08revision\x12!\n\x0cissuance_seq\x18\x05\x20\x01(\x04R\x0bi\
-    ssuanceSeq\x12)\n\x11issued_at_unix_ms\x18\x06\x20\x01(\x03R\x0eissuedAt\
-    UnixMs\x12+\n\x12expires_at_unix_ms\x18\x07\x20\x01(\x03R\x0fexpiresAtUn\
-    ixMs\x12%\n\x0econfig_payload\x18\x08\x20\x01(\x0cR\rconfigPayload\x12\
-    \x16\n\x06issuer\x18\t\x20\x01(\tR\x06issuer\"\xa5\x02\n\x15ManifestNetw\
-    orkConfig\x12'\n\x0fvirtual_gateway\x18\x01\x20\x01(\x07R\x0evirtualGate\
-    way\x12'\n\x0fvirtual_netmask\x18\x02\x20\x01(\x07R\x0evirtualNetmask\
-    \x12,\n\x0bdns_profile\x18\x03\x20\x01(\x0b2\x0b.DnsProfileR\ndnsProfile\
-    \x12)\n\x07members\x18\x04\x20\x03(\x0b2\x0f.ManifestMemberR\x07members\
-    \x123\n\x15required_capabilities\x18\x05\x20\x03(\tR\x14requiredCapabili\
-    ties\x12,\n\x08gateways\x18\x06\x20\x03(\x0b2\x10.ManifestGatewayR\x08ga\
-    teways\"\x98\x02\n\x0eManifestMember\x12\x1b\n\tdevice_id\x18\x01\x20\
-    \x01(\tR\x08deviceId\x12\x12\n\x04name\x18\x02\x20\x01(\tR\x04name\x12\
-    \x1d\n\nvirtual_ip\x18\x03\x20\x01(\x07R\tvirtualIp\x12$\n\x0edevice_pub\
-    _key\x18\x04\x20\x01(\x0cR\x0cdevicePubKey\x127\n\x18authorized_until_un\
-    ix_ms\x18\x05\x20\x01(\x03R\x15authorizedUntilUnixMs\x12,\n\x12exit_node\
-    _approved\x18\x06\x20\x01(\x08R\x10exitNodeApproved\x12)\n\x10binding_re\
-    vision\x18\x07\x20\x01(\x04R\x0fbindingRevision\"\xb3\x01\n\x0fManifestG\
-    ateway\x12\x1d\n\ngateway_id\x18\x01\x20\x01(\tR\tgatewayId\x12\x1a\n\
-    \x08endpoint\x18\x02\x20\x01(\tR\x08endpoint\x12\"\n\x0ccapabilities\x18\
-    \x03\x20\x03(\tR\x0ccapabilities\x12&\n\x0fgateway_pub_key\x18\x04\x20\
-    \x01(\x0cR\rgatewayPubKey\x12\x19\n\x08auth_seq\x18\x05\x20\x01(\x04R\
-    \x07authSeq\"\xe9\x01\n\x12ManifestShadowHint\x12\x16\n\x06issuer\x18\
-    \x01\x20\x01(\tR\x06issuer\x12\x1f\n\x0bnetwork_key\x18\x02\x20\x01(\tR\
-    \nnetworkKey\x12.\n\x13network_instance_id\x18\x03\x20\x01(\x0cR\x11netw\
-    orkInstanceId\x12\x1a\n\x08revision\x18\x04\x20\x01(\x04R\x08revision\
-    \x12!\n\x0cissuance_seq\x18\x05\x20\x01(\x04R\x0bissuanceSeq\x12+\n\x11a\
-    uthority_enabled\x18\x06\x20\x01(\x08R\x10authorityEnabled\"\x86\x06\n\n\
-    DeviceList\x12\x14\n\x05epoch\x18\x01\x20\x01(\rR\x05epoch\x125\n\x10dev\
-    ice_info_list\x18\x02\x20\x03(\x0b2\x0b.DeviceInfoR\x0edeviceInfoList\
-    \x12G\n\x15gateway_access_grants\x18\x03\x20\x03(\x0b2\x13.GatewayAccess\
-    GrantR\x13gatewayAccessGrants\x12,\n\x12gateway_policy_rev\x18\x04\x20\
-    \x01(\x04R\x10gatewayPolicyRev\x12E\n\x14manifest_shadow_hint\x18\x05\
-    \x20\x01(\x0b2\x13.ManifestShadowHintR\x12manifestShadowHint\x12,\n\x12p\
-    unch_policy_epoch\x18\x06\x20\x01(\x04R\x10punchPolicyEpoch\x12,\n\x12pu\
-    nch_schedule_seq\x18\x07\x20\x01(\x04R\x10punchScheduleSeq\x12Q\n\x19def\
-    ault_punch_coordinator\x18\x08\x20\x01(\x0e2\x15.PunchCoordinatorModeR\
-    \x17defaultPunchCoordinator\x12<\n\x1aondemand_control_effective\x18\t\
-    \x20\x01(\x08R\x18ondemandControlEffective\x12*\n\x11sync_policy_epoch\
-    \x18\n\x20\x01(\x04R\x0fsyncPolicyEpoch\x123\n\x16sync_min_interval_secs\
-    \x18\x0b\x20\x01(\rR\x13syncMinIntervalSecs\x123\n\x16sync_max_interval_\
-    secs\x18\x0c\x20\x01(\rR\x13syncMaxIntervalSecs\x12;\n\x1aidle_disconnec\
-    t_grace_secs\x18\r\x20\x01(\rR\x17idleDisconnectGraceSecs\x12-\n\x13serv\
-    er_time_unix_ms\x18\x0e\x20\x01(\x03R\x10serverTimeUnixMs\"\xe6\x02\n\tP\
-    unchInfo\x12*\n\x11public_port_range\x18\x04\x20\x01(\rR\x0fpublicPortRa\
-    nge\x12(\n\x08nat_type\x18\x05\x20\x01(\x0e2\r.PunchNatTypeR\x07natType\
-    \x12\x14\n\x05reply\x18\x06\x20\x01(\x08R\x05reply\x12/\n\x0bpunch_model\
-    \x18\x0f\x20\x01(\x0e2\x0e.PunchNatModelR\npunchModel\x12@\n\x14public_u\
-    dp_endpoints\x18\x10\x20\x03(\x0b2\x0e.PunchEndpointR\x12publicUdpEndpoi\
-    nts\x12>\n\x13local_udp_endpoints\x18\x11\x20\x03(\x0b2\x0e.PunchEndpoin\
-    tR\x11localUdpEndpointsJ\x04\x08\x02\x10\x03J\x04\x08\x03\x10\x04J\x04\
-    \x08\x07\x10\x08J\x04\x08\x08\x10\tJ\x04\x08\t\x10\nJ\x04\x08\n\x10\x0bJ\
-    \x04\x08\x0b\x10\x0cJ\x04\x08\x0c\x10\rJ\x04\x08\r\x10\x0eJ\x04\x08\x0e\
-    \x10\x0f\"Y\n\rPunchEndpoint\x12\x0e\n\x02ip\x18\x01\x20\x01(\x07R\x02ip\
-    \x12\x12\n\x04port\x18\x02\x20\x01(\rR\x04port\x12\x12\n\x04ipv6\x18\x03\
-    \x20\x01(\x0cR\x04ipv6\x12\x10\n\x03tcp\x18\x04\x20\x01(\x08R\x03tcp\"\
-    \xe2\x04\n\x0cPunchRequest\x12\x1d\n\nsession_id\x18\x01\x20\x01(\x04R\t\
+    snapshotJson\"\xdd\x03\n\nDeviceInfo\x12\x12\n\x04name\x18\x01\x20\x01(\
+    \tR\x04name\x12\x1d\n\nvirtual_ip\x18\x02\x20\x01(\x07R\tvirtualIp\x12#\
+    \n\rdevice_status\x18\x03\x20\x01(\rR\x0cdeviceStatus\x12\x1b\n\tdevice_\
+    id\x18\x07\x20\x01(\tR\x08deviceId\x12$\n\x0edevice_pub_key\x18\x08\x20\
+    \x01(\x0cR\x0cdevicePubKey\x12\"\n\ronline_kx_pub\x18\t\x20\x01(\x0cR\
+    \x0bonlineKxPub\x12B\n\x16preferred_channel_mode\x18\n\x20\x01(\x0e2\x0c\
+    .ChannelModeR\x14preferredChannelMode\x120\n\x14exit_node_advertised\x18\
+    \x0b\x20\x01(\x08R\x12exitNodeAdvertised\x12,\n\x12exit_node_approved\
+    \x18\x0c\x20\x01(\x08R\x10exitNodeApproved\x12(\n\x10exit_node_usable\
+    \x18\r\x20\x01(\x08R\x0eexitNodeUsable\x12B\n\x11punch_coordinator\x18\
+    \x0e\x20\x01(\x0e2\x15.PunchCoordinatorModeR\x10punchCoordinator\"x\n\
+    \x15SignedNetworkManifest\x12\x10\n\x03alg\x18\x01\x20\x01(\tR\x03alg\
+    \x12\x15\n\x06key_id\x18\x02\x20\x01(\tR\x05keyId\x12\x18\n\x07payload\
+    \x18\x03\x20\x01(\x0cR\x07payload\x12\x1c\n\tsignature\x18\x04\x20\x01(\
+    \x0cR\tsignature\"\xdf\x02\n\x0fNetworkManifest\x12%\n\x0eschema_version\
+    \x18\x01\x20\x01(\rR\rschemaVersion\x12\x1f\n\x0bnetwork_key\x18\x02\x20\
+    \x01(\tR\nnetworkKey\x12.\n\x13network_instance_id\x18\x03\x20\x01(\x0cR\
+    \x11networkInstanceId\x12\x1a\n\x08revision\x18\x04\x20\x01(\x04R\x08rev\
+    ision\x12!\n\x0cissuance_seq\x18\x05\x20\x01(\x04R\x0bissuanceSeq\x12)\n\
+    \x11issued_at_unix_ms\x18\x06\x20\x01(\x03R\x0eissuedAtUnixMs\x12+\n\x12\
+    expires_at_unix_ms\x18\x07\x20\x01(\x03R\x0fexpiresAtUnixMs\x12%\n\x0eco\
+    nfig_payload\x18\x08\x20\x01(\x0cR\rconfigPayload\x12\x16\n\x06issuer\
+    \x18\t\x20\x01(\tR\x06issuer\"\xa5\x02\n\x15ManifestNetworkConfig\x12'\n\
+    \x0fvirtual_gateway\x18\x01\x20\x01(\x07R\x0evirtualGateway\x12'\n\x0fvi\
+    rtual_netmask\x18\x02\x20\x01(\x07R\x0evirtualNetmask\x12,\n\x0bdns_prof\
+    ile\x18\x03\x20\x01(\x0b2\x0b.DnsProfileR\ndnsProfile\x12)\n\x07members\
+    \x18\x04\x20\x03(\x0b2\x0f.ManifestMemberR\x07members\x123\n\x15required\
+    _capabilities\x18\x05\x20\x03(\tR\x14requiredCapabilities\x12,\n\x08gate\
+    ways\x18\x06\x20\x03(\x0b2\x10.ManifestGatewayR\x08gateways\"\x98\x02\n\
+    \x0eManifestMember\x12\x1b\n\tdevice_id\x18\x01\x20\x01(\tR\x08deviceId\
+    \x12\x12\n\x04name\x18\x02\x20\x01(\tR\x04name\x12\x1d\n\nvirtual_ip\x18\
+    \x03\x20\x01(\x07R\tvirtualIp\x12$\n\x0edevice_pub_key\x18\x04\x20\x01(\
+    \x0cR\x0cdevicePubKey\x127\n\x18authorized_until_unix_ms\x18\x05\x20\x01\
+    (\x03R\x15authorizedUntilUnixMs\x12,\n\x12exit_node_approved\x18\x06\x20\
+    \x01(\x08R\x10exitNodeApproved\x12)\n\x10binding_revision\x18\x07\x20\
+    \x01(\x04R\x0fbindingRevision\"\xb3\x01\n\x0fManifestGateway\x12\x1d\n\n\
+    gateway_id\x18\x01\x20\x01(\tR\tgatewayId\x12\x1a\n\x08endpoint\x18\x02\
+    \x20\x01(\tR\x08endpoint\x12\"\n\x0ccapabilities\x18\x03\x20\x03(\tR\x0c\
+    capabilities\x12&\n\x0fgateway_pub_key\x18\x04\x20\x01(\x0cR\rgatewayPub\
+    Key\x12\x19\n\x08auth_seq\x18\x05\x20\x01(\x04R\x07authSeq\"\xe9\x01\n\
+    \x12ManifestShadowHint\x12\x16\n\x06issuer\x18\x01\x20\x01(\tR\x06issuer\
+    \x12\x1f\n\x0bnetwork_key\x18\x02\x20\x01(\tR\nnetworkKey\x12.\n\x13netw\
+    ork_instance_id\x18\x03\x20\x01(\x0cR\x11networkInstanceId\x12\x1a\n\x08\
+    revision\x18\x04\x20\x01(\x04R\x08revision\x12!\n\x0cissuance_seq\x18\
+    \x05\x20\x01(\x04R\x0bissuanceSeq\x12+\n\x11authority_enabled\x18\x06\
+    \x20\x01(\x08R\x10authorityEnabled\"\x86\x06\n\nDeviceList\x12\x14\n\x05\
+    epoch\x18\x01\x20\x01(\rR\x05epoch\x125\n\x10device_info_list\x18\x02\
+    \x20\x03(\x0b2\x0b.DeviceInfoR\x0edeviceInfoList\x12G\n\x15gateway_acces\
+    s_grants\x18\x03\x20\x03(\x0b2\x13.GatewayAccessGrantR\x13gatewayAccessG\
+    rants\x12,\n\x12gateway_policy_rev\x18\x04\x20\x01(\x04R\x10gatewayPolic\
+    yRev\x12E\n\x14manifest_shadow_hint\x18\x05\x20\x01(\x0b2\x13.ManifestSh\
+    adowHintR\x12manifestShadowHint\x12,\n\x12punch_policy_epoch\x18\x06\x20\
+    \x01(\x04R\x10punchPolicyEpoch\x12,\n\x12punch_schedule_seq\x18\x07\x20\
+    \x01(\x04R\x10punchScheduleSeq\x12Q\n\x19default_punch_coordinator\x18\
+    \x08\x20\x01(\x0e2\x15.PunchCoordinatorModeR\x17defaultPunchCoordinator\
+    \x12<\n\x1aondemand_control_effective\x18\t\x20\x01(\x08R\x18ondemandCon\
+    trolEffective\x12*\n\x11sync_policy_epoch\x18\n\x20\x01(\x04R\x0fsyncPol\
+    icyEpoch\x123\n\x16sync_min_interval_secs\x18\x0b\x20\x01(\rR\x13syncMin\
+    IntervalSecs\x123\n\x16sync_max_interval_secs\x18\x0c\x20\x01(\rR\x13syn\
+    cMaxIntervalSecs\x12;\n\x1aidle_disconnect_grace_secs\x18\r\x20\x01(\rR\
+    \x17idleDisconnectGraceSecs\x12-\n\x13server_time_unix_ms\x18\x0e\x20\
+    \x01(\x03R\x10serverTimeUnixMs\"\xe6\x02\n\tPunchInfo\x12*\n\x11public_p\
+    ort_range\x18\x04\x20\x01(\rR\x0fpublicPortRange\x12(\n\x08nat_type\x18\
+    \x05\x20\x01(\x0e2\r.PunchNatTypeR\x07natType\x12\x14\n\x05reply\x18\x06\
+    \x20\x01(\x08R\x05reply\x12/\n\x0bpunch_model\x18\x0f\x20\x01(\x0e2\x0e.\
+    PunchNatModelR\npunchModel\x12@\n\x14public_udp_endpoints\x18\x10\x20\
+    \x03(\x0b2\x0e.PunchEndpointR\x12publicUdpEndpoints\x12>\n\x13local_udp_\
+    endpoints\x18\x11\x20\x03(\x0b2\x0e.PunchEndpointR\x11localUdpEndpointsJ\
+    \x04\x08\x02\x10\x03J\x04\x08\x03\x10\x04J\x04\x08\x07\x10\x08J\x04\x08\
+    \x08\x10\tJ\x04\x08\t\x10\nJ\x04\x08\n\x10\x0bJ\x04\x08\x0b\x10\x0cJ\x04\
+    \x08\x0c\x10\rJ\x04\x08\r\x10\x0eJ\x04\x08\x0e\x10\x0f\"Y\n\rPunchEndpoi\
+    nt\x12\x0e\n\x02ip\x18\x01\x20\x01(\x07R\x02ip\x12\x12\n\x04port\x18\x02\
+    \x20\x01(\rR\x04port\x12\x12\n\x04ipv6\x18\x03\x20\x01(\x0cR\x04ipv6\x12\
+    \x10\n\x03tcp\x18\x04\x20\x01(\x08R\x03tcp\"\xe2\x04\n\x0cPunchRequest\
+    \x12\x1d\n\nsession_id\x18\x01\x20\x01(\x04R\tsessionId\x12\x16\n\x06sou\
+    rce\x18\x02\x20\x01(\x07R\x06source\x12\x16\n\x06target\x18\x03\x20\x01(\
+    \x07R\x06target\x125\n\x0fsource_nat_type\x18\x04\x20\x01(\x0e2\r.PunchN\
+    atTypeR\rsourceNatType\x125\n\x0ftarget_nat_type\x18\x05\x20\x01(\x0e2\r\
+    .PunchNatTypeR\rtargetNatType\x129\n\x10source_endpoints\x18\x06\x20\x03\
+    (\x0b2\x0e.PunchEndpointR\x0fsourceEndpoints\x129\n\x10target_endpoints\
+    \x18\x07\x20\x03(\x0b2\x0e.PunchEndpointR\x0ftargetEndpoints\x12\x18\n\
+    \x07attempt\x18\x08\x20\x01(\rR\x07attempt\x12\x1d\n\ntimeout_ms\x18\t\
+    \x20\x01(\rR\ttimeoutMs\x12(\n\x10deadline_unix_ms\x18\n\x20\x01(\x03R\
+    \x0edeadlineUnixMs\x12:\n\x0etrigger_reason\x18\x0b\x20\x01(\x0e2\x13.Pu\
+    nchTriggerReasonR\rtriggerReason\x12%\n\x0eattempt_budget\x18\x0c\x20\
+    \x01(\rR\rattemptBudget\x12Y\n\x19endpoint_selection_policy\x18\r\x20\
+    \x01(\x0e2\x1d.PunchEndpointSelectionPolicyR\x17endpointSelectionPolicy\
+    \"\xb9\x01\n\x08PunchAck\x12\x1d\n\nsession_id\x18\x01\x20\x01(\x04R\tse\
+    ssionId\x12\x16\n\x06source\x18\x02\x20\x01(\x07R\x06source\x12\x18\n\
+    \x07attempt\x18\x03\x20\x01(\rR\x07attempt\x12\x1a\n\x08accepted\x18\x04\
+    \x20\x01(\x08R\x08accepted\x12\x16\n\x06reason\x18\x05\x20\x01(\tR\x06re\
+    ason\x12(\n\x05phase\x18\x06\x20\x01(\x0e2\x12.PunchSessionPhaseR\x05pha\
+    se\"\xb3\x03\n\nPunchStart\x12\x1d\n\nsession_id\x18\x01\x20\x01(\x04R\t\
     sessionId\x12\x16\n\x06source\x18\x02\x20\x01(\x07R\x06source\x12\x16\n\
-    \x06target\x18\x03\x20\x01(\x07R\x06target\x125\n\x0fsource_nat_type\x18\
-    \x04\x20\x01(\x0e2\r.PunchNatTypeR\rsourceNatType\x125\n\x0ftarget_nat_t\
-    ype\x18\x05\x20\x01(\x0e2\r.PunchNatTypeR\rtargetNatType\x129\n\x10sourc\
-    e_endpoints\x18\x06\x20\x03(\x0b2\x0e.PunchEndpointR\x0fsourceEndpoints\
-    \x129\n\x10target_endpoints\x18\x07\x20\x03(\x0b2\x0e.PunchEndpointR\x0f\
-    targetEndpoints\x12\x18\n\x07attempt\x18\x08\x20\x01(\rR\x07attempt\x12\
-    \x1d\n\ntimeout_ms\x18\t\x20\x01(\rR\ttimeoutMs\x12(\n\x10deadline_unix_\
-    ms\x18\n\x20\x01(\x03R\x0edeadlineUnixMs\x12:\n\x0etrigger_reason\x18\
-    \x0b\x20\x01(\x0e2\x13.PunchTriggerReasonR\rtriggerReason\x12%\n\x0eatte\
-    mpt_budget\x18\x0c\x20\x01(\rR\rattemptBudget\x12Y\n\x19endpoint_selecti\
-    on_policy\x18\r\x20\x01(\x0e2\x1d.PunchEndpointSelectionPolicyR\x17endpo\
-    intSelectionPolicy\"\xb9\x01\n\x08PunchAck\x12\x1d\n\nsession_id\x18\x01\
-    \x20\x01(\x04R\tsessionId\x12\x16\n\x06source\x18\x02\x20\x01(\x07R\x06s\
-    ource\x12\x18\n\x07attempt\x18\x03\x20\x01(\rR\x07attempt\x12\x1a\n\x08a\
-    ccepted\x18\x04\x20\x01(\x08R\x08accepted\x12\x16\n\x06reason\x18\x05\
-    \x20\x01(\tR\x06reason\x12(\n\x05phase\x18\x06\x20\x01(\x0e2\x12.PunchSe\
-    ssionPhaseR\x05phase\"\xb3\x03\n\nPunchStart\x12\x1d\n\nsession_id\x18\
-    \x01\x20\x01(\x04R\tsessionId\x12\x16\n\x06source\x18\x02\x20\x01(\x07R\
-    \x06source\x12\x16\n\x06target\x18\x03\x20\x01(\x07R\x06target\x125\n\
-    \x0epeer_endpoints\x18\x04\x20\x03(\x0b2\x0e.PunchEndpointR\rpeerEndpoin\
-    ts\x12\x18\n\x07attempt\x18\x05\x20\x01(\rR\x07attempt\x12\x1d\n\ntimeou\
-    t_ms\x18\x06\x20\x01(\rR\ttimeoutMs\x12(\n\x10deadline_unix_ms\x18\x07\
-    \x20\x01(\x03R\x0edeadlineUnixMs\x12:\n\x0etrigger_reason\x18\x08\x20\
-    \x01(\x0e2\x13.PunchTriggerReasonR\rtriggerReason\x12%\n\x0eattempt_budg\
-    et\x18\t\x20\x01(\rR\rattemptBudget\x12Y\n\x19endpoint_selection_policy\
-    \x18\n\x20\x01(\x0e2\x1d.PunchEndpointSelectionPolicyR\x17endpointSelect\
-    ionPolicy\"\x9b\x02\n\x0bPunchResult\x12\x1d\n\nsession_id\x18\x01\x20\
-    \x01(\x04R\tsessionId\x12\x16\n\x06source\x18\x02\x20\x01(\x07R\x06sourc\
-    e\x12\x16\n\x06target\x18\x03\x20\x01(\x07R\x06target\x12\x18\n\x07attem\
-    pt\x18\x04\x20\x01(\rR\x07attempt\x12$\n\x04code\x18\x05\x20\x01(\x0e2\
-    \x10.PunchResultCodeR\x04code\x12\x16\n\x06reason\x18\x06\x20\x01(\tR\
-    \x06reason\x12;\n\x11selected_endpoint\x18\x07\x20\x01(\x0b2\x0e.PunchEn\
-    dpointR\x10selectedEndpoint\x12(\n\x05phase\x18\x08\x20\x01(\x0e2\x12.Pu\
-    nchSessionPhaseR\x05phase\"\xf7\x04\n\x10ClientStatusInfo\x12\x16\n\x06s\
-    ource\x18\x01\x20\x01(\x07R\x06source\x12%\n\x08p2p_list\x18\x02\x20\x03\
-    (\x0b2\n.RouteItemR\x07p2pList\x12\x1b\n\tup_stream\x18\x03\x20\x01(\x04\
-    R\x08upStream\x12\x1f\n\x0bdown_stream\x18\x04\x20\x01(\x04R\ndownStream\
-    \x12(\n\x08nat_type\x18\x05\x20\x01(\x0e2\r.PunchNatTypeR\x07natType\x12\
-    @\n\x14public_udp_endpoints\x18\n\x20\x03(\x0b2\x0e.PunchEndpointR\x12pu\
-    blicUdpEndpoints\x12E\n\x14punch_trigger_reason\x18\x0b\x20\x01(\x0e2\
-    \x13.PunchTriggerReasonR\x12punchTriggerReason\x12>\n\x13local_udp_endpo\
-    ints\x18\x0c\x20\x03(\x0b2\x0e.PunchEndpointR\x11localUdpEndpoints\x12B\
-    \n\x16preferred_channel_mode\x18\r\x20\x01(\x0e2\x0c.ChannelModeR\x14pre\
-    ferredChannelMode\x120\n\x14exit_node_advertised\x18\x0e\x20\x01(\x08R\
-    \x12exitNodeAdvertised\x121\n\x15exit_node_local_ready\x18\x0f\x20\x01(\
-    \x08R\x12exitNodeLocalReady\x122\n\x15recovery_punch_target\x18\x10\x20\
-    \x01(\x07R\x13recoveryPunchTargetJ\x04\x08\x06\x10\x07J\x04\x08\x07\x10\
-    \x08J\x04\x08\x08\x10\tJ\x04\x08\t\x10\n\"$\n\tRouteItem\x12\x17\n\x07ne\
-    xt_ip\x18\x01\x20\x01(\x07R\x06nextIp\"\xfb\x04\n\x0ePeerPunchOffer\x12\
-    \x1d\n\nsession_id\x18\x01\x20\x01(\x04R\tsessionId\x12\x18\n\x07attempt\
-    \x18\x02\x20\x01(\rR\x07attempt\x12)\n\x11issued_at_unix_ms\x18\x03\x20\
-    \x01(\x03R\x0eissuedAtUnixMs\x12(\n\x10candidate_ttl_ms\x18\x04\x20\x01(\
-    \rR\x0ecandidateTtlMs\x12(\n\x08nat_type\x18\x05\x20\x01(\x0e2\r.PunchNa\
-    tTypeR\x07natType\x12*\n\x11public_port_range\x18\x06\x20\x01(\rR\x0fpub\
-    licPortRange\x12/\n\x0bpunch_model\x18\x07\x20\x01(\x0e2\x0e.PunchNatMod\
-    elR\npunchModel\x12B\n\x16preferred_channel_mode\x18\x08\x20\x01(\x0e2\
-    \x0c.ChannelModeR\x14preferredChannelMode\x12@\n\x14public_udp_endpoints\
-    \x18\t\x20\x03(\x0b2\x0e.PunchEndpointR\x12publicUdpEndpoints\x12>\n\x13\
-    local_udp_endpoints\x18\n\x20\x03(\x0b2\x0e.PunchEndpointR\x11localUdpEn\
-    dpoints\x12-\n\x12candidate_revision\x18\x0b\x20\x01(\x04R\x11candidateR\
-    evision\x12+\n\x11manifest_revision\x18\x0c\x20\x01(\x04R\x10manifestRev\
-    ision\x122\n\x15manifest_issuance_seq\x18\r\x20\x01(\x04R\x13manifestIss\
-    uanceSeq\"\x85\x05\n\x0fPeerPunchAnswer\x12\x1d\n\nsession_id\x18\x01\
+    \x06target\x18\x03\x20\x01(\x07R\x06target\x125\n\x0epeer_endpoints\x18\
+    \x04\x20\x03(\x0b2\x0e.PunchEndpointR\rpeerEndpoints\x12\x18\n\x07attemp\
+    t\x18\x05\x20\x01(\rR\x07attempt\x12\x1d\n\ntimeout_ms\x18\x06\x20\x01(\
+    \rR\ttimeoutMs\x12(\n\x10deadline_unix_ms\x18\x07\x20\x01(\x03R\x0edeadl\
+    ineUnixMs\x12:\n\x0etrigger_reason\x18\x08\x20\x01(\x0e2\x13.PunchTrigge\
+    rReasonR\rtriggerReason\x12%\n\x0eattempt_budget\x18\t\x20\x01(\rR\ratte\
+    mptBudget\x12Y\n\x19endpoint_selection_policy\x18\n\x20\x01(\x0e2\x1d.Pu\
+    nchEndpointSelectionPolicyR\x17endpointSelectionPolicy\"\x9b\x02\n\x0bPu\
+    nchResult\x12\x1d\n\nsession_id\x18\x01\x20\x01(\x04R\tsessionId\x12\x16\
+    \n\x06source\x18\x02\x20\x01(\x07R\x06source\x12\x16\n\x06target\x18\x03\
+    \x20\x01(\x07R\x06target\x12\x18\n\x07attempt\x18\x04\x20\x01(\rR\x07att\
+    empt\x12$\n\x04code\x18\x05\x20\x01(\x0e2\x10.PunchResultCodeR\x04code\
+    \x12\x16\n\x06reason\x18\x06\x20\x01(\tR\x06reason\x12;\n\x11selected_en\
+    dpoint\x18\x07\x20\x01(\x0b2\x0e.PunchEndpointR\x10selectedEndpoint\x12(\
+    \n\x05phase\x18\x08\x20\x01(\x0e2\x12.PunchSessionPhaseR\x05phase\"\xf7\
+    \x04\n\x10ClientStatusInfo\x12\x16\n\x06source\x18\x01\x20\x01(\x07R\x06\
+    source\x12%\n\x08p2p_list\x18\x02\x20\x03(\x0b2\n.RouteItemR\x07p2pList\
+    \x12\x1b\n\tup_stream\x18\x03\x20\x01(\x04R\x08upStream\x12\x1f\n\x0bdow\
+    n_stream\x18\x04\x20\x01(\x04R\ndownStream\x12(\n\x08nat_type\x18\x05\
+    \x20\x01(\x0e2\r.PunchNatTypeR\x07natType\x12@\n\x14public_udp_endpoints\
+    \x18\n\x20\x03(\x0b2\x0e.PunchEndpointR\x12publicUdpEndpoints\x12E\n\x14\
+    punch_trigger_reason\x18\x0b\x20\x01(\x0e2\x13.PunchTriggerReasonR\x12pu\
+    nchTriggerReason\x12>\n\x13local_udp_endpoints\x18\x0c\x20\x03(\x0b2\x0e\
+    .PunchEndpointR\x11localUdpEndpoints\x12B\n\x16preferred_channel_mode\
+    \x18\r\x20\x01(\x0e2\x0c.ChannelModeR\x14preferredChannelMode\x120\n\x14\
+    exit_node_advertised\x18\x0e\x20\x01(\x08R\x12exitNodeAdvertised\x121\n\
+    \x15exit_node_local_ready\x18\x0f\x20\x01(\x08R\x12exitNodeLocalReady\
+    \x122\n\x15recovery_punch_target\x18\x10\x20\x01(\x07R\x13recoveryPunchT\
+    argetJ\x04\x08\x06\x10\x07J\x04\x08\x07\x10\x08J\x04\x08\x08\x10\tJ\x04\
+    \x08\t\x10\n\"$\n\tRouteItem\x12\x17\n\x07next_ip\x18\x01\x20\x01(\x07R\
+    \x06nextIp\"\xfb\x04\n\x0ePeerPunchOffer\x12\x1d\n\nsession_id\x18\x01\
     \x20\x01(\x04R\tsessionId\x12\x18\n\x07attempt\x18\x02\x20\x01(\rR\x07at\
-    tempt\x12\x1a\n\x08accepted\x18\x03\x20\x01(\x08R\x08accepted\x12\x16\n\
-    \x06reason\x18\x04\x20\x01(\tR\x06reason\x12(\n\x10candidate_ttl_ms\x18\
-    \x05\x20\x01(\rR\x0ecandidateTtlMs\x12(\n\x08nat_type\x18\x06\x20\x01(\
-    \x0e2\r.PunchNatTypeR\x07natType\x12*\n\x11public_port_range\x18\x07\x20\
-    \x01(\rR\x0fpublicPortRange\x12/\n\x0bpunch_model\x18\x08\x20\x01(\x0e2\
-    \x0e.PunchNatModelR\npunchModel\x12B\n\x16preferred_channel_mode\x18\t\
-    \x20\x01(\x0e2\x0c.ChannelModeR\x14preferredChannelMode\x12@\n\x14public\
-    _udp_endpoints\x18\n\x20\x03(\x0b2\x0e.PunchEndpointR\x12publicUdpEndpoi\
-    nts\x12>\n\x13local_udp_endpoints\x18\x0b\x20\x03(\x0b2\x0e.PunchEndpoin\
-    tR\x11localUdpEndpoints\x12-\n\x12candidate_revision\x18\x0c\x20\x01(\
-    \x04R\x11candidateRevision\x12+\n\x11manifest_revision\x18\r\x20\x01(\
-    \x04R\x10manifestRevision\x122\n\x15manifest_issuance_seq\x18\x0e\x20\
-    \x01(\x04R\x13manifestIssuanceSeq\"H\n\x0fPeerPunchCancel\x12\x1d\n\nses\
-    sion_id\x18\x01\x20\x01(\x04R\tsessionId\x12\x16\n\x06reason\x18\x02\x20\
-    \x01(\tR\x06reason\"\xd7\x01\n\x17PeerManifestSyncRequest\x12\x1f\n\x0bt\
-    ransfer_id\x18\x01\x20\x01(\x04R\ntransferId\x12\x16\n\x06issuer\x18\x02\
-    \x20\x01(\tR\x06issuer\x12.\n\x13network_instance_id\x18\x03\x20\x01(\
-    \x0cR\x11networkInstanceId\x12%\n\x0eknown_revision\x18\x04\x20\x01(\x04\
-    R\rknownRevision\x12,\n\x12known_issuance_seq\x18\x05\x20\x01(\x04R\x10k\
-    nownIssuanceSeq\"\xf9\x01\n\x15PeerManifestSyncChunk\x12\x1f\n\x0btransf\
-    er_id\x18\x01\x20\x01(\x04R\ntransferId\x12\x16\n\x06issuer\x18\x02\x20\
-    \x01(\tR\x06issuer\x12.\n\x13network_instance_id\x18\x03\x20\x01(\x0cR\
-    \x11networkInstanceId\x12\x1f\n\x0bchunk_index\x18\x04\x20\x01(\rR\nchun\
-    kIndex\x12!\n\x0ctotal_chunks\x18\x05\x20\x01(\rR\x0btotalChunks\x12\x1f\
-    \n\x0btotal_bytes\x18\x06\x20\x01(\rR\ntotalBytes\x12\x12\n\x04data\x18\
-    \x07\x20\x01(\x0cR\x04data*\xb5\x02\n\x17RegistrationErrorReason\x12)\n%\
-    REGISTRATION_ERROR_REASON_UNSPECIFIED\x10\0\x122\n.REGISTRATION_ERROR_RE\
-    ASON_INVALID_GROUP_DOMAIN\x10\x01\x12(\n$REGISTRATION_ERROR_REASON_NOT_A\
-    UTHED\x10\x02\x12-\n)REGISTRATION_ERROR_REASON_INVALID_REQUEST\x10\x03\
-    \x12:\n6REGISTRATION_ERROR_REASON_MISSING_HANDSHAKE_CAPABILITY\x10\x04\
-    \x12&\n\"REGISTRATION_ERROR_REASON_INTERNAL\x10d*\x7f\n\x12GatewayChanne\
-    lKind\x12\x1b\n\x17GATEWAY_CHANNEL_UNKNOWN\x10\0\x12\x17\n\x13GATEWAY_CH\
-    ANNEL_UDP\x10\x01\x12\x18\n\x14GATEWAY_CHANNEL_QUIC\x10\x02\x12\x19\n\
-    \x15GATEWAY_CHANNEL_HTTPS\x10\x03*\x83\x02\n\x19RefreshGatewayGrantResul\
-    t\x12,\n(REFRESH_GATEWAY_GRANT_RESULT_UNSPECIFIED\x10\0\x12(\n$REFRESH_G\
-    ATEWAY_GRANT_RESULT_UPDATED\x10\x01\x12*\n&REFRESH_GATEWAY_GRANT_RESULT_\
-    NO_CHANGE\x10\x02\x128\n4REFRESH_GATEWAY_GRANT_RESULT_TEMPORARILY_UNAVAI\
-    LABLE\x10\x03\x12(\n$REFRESH_GATEWAY_GRANT_RESULT_REVOKED\x10\x04*\x83\
-    \x02\n\x15DeviceAuthErrorReason\x12(\n$DEVICE_AUTH_ERROR_REASON_UNSPECIF\
-    IED\x10\0\x12.\n*DEVICE_AUTH_ERROR_REASON_CHALLENGE_EXPIRED\x10\x01\x120\
-    \n,DEVICE_AUTH_ERROR_REASON_DEVICE_KEY_MISMATCH\x10\x02\x12.\n*DEVICE_AU\
-    TH_ERROR_REASON_INVALID_SIGNATURE\x10\x03\x12.\n*DEVICE_AUTH_ERROR_REASO\
-    N_AUTH_CHECK_FAILED\x10\x04*U\n\x0bChannelMode\x12\x15\n\x11CHANNEL_MODE\
-    _AUTO\x10\0\x12\x17\n\x13CHANNEL_MODE_DIRECT\x10\x01\x12\x16\n\x12CHANNE\
-    L_MODE_RELAY\x10\x02*t\n\x14PunchCoordinatorMode\x12!\n\x1dPUNCH_COORDIN\
-    ATOR_UNSPECIFIED\x10\0\x12\x1d\n\x19PUNCH_COORDINATOR_CONTROL\x10\x01\
-    \x12\x1a\n\x16PUNCH_COORDINATOR_PEER\x10\x02*'\n\x0cPunchNatType\x12\r\n\
-    \tSymmetric\x10\0\x12\x08\n\x04Cone\x10\x01*F\n\rPunchNatModel\x12\x07\n\
-    \x03All\x10\0\x12\x08\n\x04IPv4\x10\x01\x12\x08\n\x04IPv6\x10\x02\x12\
-    \x0b\n\x07IPv4Udp\x10\x03\x12\x0b\n\x07IPv6Udp\x10\x04*\xc1\x01\n\x12Pun\
-    chTriggerReason\x12\x17\n\x13PunchTriggerUnknown\x10\0\x12\x1c\n\x18Punc\
-    hTriggerStatusUpdate\x10\x01\x12\x1c\n\x18PunchTriggerRouteTimeout\x10\
-    \x02\x12!\n\x1dPunchTriggerReconnectRecovery\x10\x03\x12\x1d\n\x19PunchT\
-    riggerManualRequest\x10\x04\x12\x14\n\x10StatusReportOnly\x10\x05*\xb5\
-    \x01\n\x11PunchSessionPhase\x12\x15\n\x11PunchPhaseUnknown\x10\0\x12\x17\
-    \n\x13PunchPhaseScheduled\x10\x01\x12\x15\n\x11PunchPhaseSending\x10\x02\
-    \x12\x15\n\x11PunchPhaseWaiting\x10\x03\x12\x15\n\x11PunchPhaseSuccess\
-    \x10\x04\x12\x15\n\x11PunchPhaseTimeout\x10\x05\x12\x14\n\x10PunchPhaseF\
-    ailed\x10\x06*\x88\x01\n\x1cPunchEndpointSelectionPolicy\x12!\n\x1dPunch\
-    EndpointSelectionDefault\x10\0\x12\x1d\n\x19PunchEndpointSelectionAll\
-    \x10\x01\x12&\n\"PunchEndpointSelectionPreferPublic\x10\x02*\xd8\x01\n\
-    \x0fPunchResultCode\x12\x16\n\x12PunchResultUnknown\x10\0\x12\x16\n\x12P\
-    unchResultSuccess\x10\x01\x12\x15\n\x11PunchResultFailed\x10\x02\x12\x16\
-    \n\x12PunchResultTimeout\x10\x03\x12\x17\n\x13PunchResultCanceled\x10\
-    \x04\x12\x17\n\x13PunchResultRejected\x10\x05\x12\x19\n\x15PunchResultNo\
-    Response\x10\x06\x12\x19\n\x15PunchResultSuperseded\x10\x07b\x06proto3\
+    tempt\x12)\n\x11issued_at_unix_ms\x18\x03\x20\x01(\x03R\x0eissuedAtUnixM\
+    s\x12(\n\x10candidate_ttl_ms\x18\x04\x20\x01(\rR\x0ecandidateTtlMs\x12(\
+    \n\x08nat_type\x18\x05\x20\x01(\x0e2\r.PunchNatTypeR\x07natType\x12*\n\
+    \x11public_port_range\x18\x06\x20\x01(\rR\x0fpublicPortRange\x12/\n\x0bp\
+    unch_model\x18\x07\x20\x01(\x0e2\x0e.PunchNatModelR\npunchModel\x12B\n\
+    \x16preferred_channel_mode\x18\x08\x20\x01(\x0e2\x0c.ChannelModeR\x14pre\
+    ferredChannelMode\x12@\n\x14public_udp_endpoints\x18\t\x20\x03(\x0b2\x0e\
+    .PunchEndpointR\x12publicUdpEndpoints\x12>\n\x13local_udp_endpoints\x18\
+    \n\x20\x03(\x0b2\x0e.PunchEndpointR\x11localUdpEndpoints\x12-\n\x12candi\
+    date_revision\x18\x0b\x20\x01(\x04R\x11candidateRevision\x12+\n\x11manif\
+    est_revision\x18\x0c\x20\x01(\x04R\x10manifestRevision\x122\n\x15manifes\
+    t_issuance_seq\x18\r\x20\x01(\x04R\x13manifestIssuanceSeq\"\x85\x05\n\
+    \x0fPeerPunchAnswer\x12\x1d\n\nsession_id\x18\x01\x20\x01(\x04R\tsession\
+    Id\x12\x18\n\x07attempt\x18\x02\x20\x01(\rR\x07attempt\x12\x1a\n\x08acce\
+    pted\x18\x03\x20\x01(\x08R\x08accepted\x12\x16\n\x06reason\x18\x04\x20\
+    \x01(\tR\x06reason\x12(\n\x10candidate_ttl_ms\x18\x05\x20\x01(\rR\x0ecan\
+    didateTtlMs\x12(\n\x08nat_type\x18\x06\x20\x01(\x0e2\r.PunchNatTypeR\x07\
+    natType\x12*\n\x11public_port_range\x18\x07\x20\x01(\rR\x0fpublicPortRan\
+    ge\x12/\n\x0bpunch_model\x18\x08\x20\x01(\x0e2\x0e.PunchNatModelR\npunch\
+    Model\x12B\n\x16preferred_channel_mode\x18\t\x20\x01(\x0e2\x0c.ChannelMo\
+    deR\x14preferredChannelMode\x12@\n\x14public_udp_endpoints\x18\n\x20\x03\
+    (\x0b2\x0e.PunchEndpointR\x12publicUdpEndpoints\x12>\n\x13local_udp_endp\
+    oints\x18\x0b\x20\x03(\x0b2\x0e.PunchEndpointR\x11localUdpEndpoints\x12-\
+    \n\x12candidate_revision\x18\x0c\x20\x01(\x04R\x11candidateRevision\x12+\
+    \n\x11manifest_revision\x18\r\x20\x01(\x04R\x10manifestRevision\x122\n\
+    \x15manifest_issuance_seq\x18\x0e\x20\x01(\x04R\x13manifestIssuanceSeq\"\
+    H\n\x0fPeerPunchCancel\x12\x1d\n\nsession_id\x18\x01\x20\x01(\x04R\tsess\
+    ionId\x12\x16\n\x06reason\x18\x02\x20\x01(\tR\x06reason\"\xd7\x01\n\x17P\
+    eerManifestSyncRequest\x12\x1f\n\x0btransfer_id\x18\x01\x20\x01(\x04R\nt\
+    ransferId\x12\x16\n\x06issuer\x18\x02\x20\x01(\tR\x06issuer\x12.\n\x13ne\
+    twork_instance_id\x18\x03\x20\x01(\x0cR\x11networkInstanceId\x12%\n\x0ek\
+    nown_revision\x18\x04\x20\x01(\x04R\rknownRevision\x12,\n\x12known_issua\
+    nce_seq\x18\x05\x20\x01(\x04R\x10knownIssuanceSeq\"\xf9\x01\n\x15PeerMan\
+    ifestSyncChunk\x12\x1f\n\x0btransfer_id\x18\x01\x20\x01(\x04R\ntransferI\
+    d\x12\x16\n\x06issuer\x18\x02\x20\x01(\tR\x06issuer\x12.\n\x13network_in\
+    stance_id\x18\x03\x20\x01(\x0cR\x11networkInstanceId\x12\x1f\n\x0bchunk_\
+    index\x18\x04\x20\x01(\rR\nchunkIndex\x12!\n\x0ctotal_chunks\x18\x05\x20\
+    \x01(\rR\x0btotalChunks\x12\x1f\n\x0btotal_bytes\x18\x06\x20\x01(\rR\nto\
+    talBytes\x12\x12\n\x04data\x18\x07\x20\x01(\x0cR\x04data*\xb5\x02\n\x17R\
+    egistrationErrorReason\x12)\n%REGISTRATION_ERROR_REASON_UNSPECIFIED\x10\
+    \0\x122\n.REGISTRATION_ERROR_REASON_INVALID_GROUP_DOMAIN\x10\x01\x12(\n$\
+    REGISTRATION_ERROR_REASON_NOT_AUTHED\x10\x02\x12-\n)REGISTRATION_ERROR_R\
+    EASON_INVALID_REQUEST\x10\x03\x12:\n6REGISTRATION_ERROR_REASON_MISSING_H\
+    ANDSHAKE_CAPABILITY\x10\x04\x12&\n\"REGISTRATION_ERROR_REASON_INTERNAL\
+    \x10d*\x7f\n\x12GatewayChannelKind\x12\x1b\n\x17GATEWAY_CHANNEL_UNKNOWN\
+    \x10\0\x12\x17\n\x13GATEWAY_CHANNEL_UDP\x10\x01\x12\x18\n\x14GATEWAY_CHA\
+    NNEL_QUIC\x10\x02\x12\x19\n\x15GATEWAY_CHANNEL_HTTPS\x10\x03*\x83\x02\n\
+    \x19RefreshGatewayGrantResult\x12,\n(REFRESH_GATEWAY_GRANT_RESULT_UNSPEC\
+    IFIED\x10\0\x12(\n$REFRESH_GATEWAY_GRANT_RESULT_UPDATED\x10\x01\x12*\n&R\
+    EFRESH_GATEWAY_GRANT_RESULT_NO_CHANGE\x10\x02\x128\n4REFRESH_GATEWAY_GRA\
+    NT_RESULT_TEMPORARILY_UNAVAILABLE\x10\x03\x12(\n$REFRESH_GATEWAY_GRANT_R\
+    ESULT_REVOKED\x10\x04*\x83\x02\n\x15DeviceAuthErrorReason\x12(\n$DEVICE_\
+    AUTH_ERROR_REASON_UNSPECIFIED\x10\0\x12.\n*DEVICE_AUTH_ERROR_REASON_CHAL\
+    LENGE_EXPIRED\x10\x01\x120\n,DEVICE_AUTH_ERROR_REASON_DEVICE_KEY_MISMATC\
+    H\x10\x02\x12.\n*DEVICE_AUTH_ERROR_REASON_INVALID_SIGNATURE\x10\x03\x12.\
+    \n*DEVICE_AUTH_ERROR_REASON_AUTH_CHECK_FAILED\x10\x04*U\n\x0bChannelMode\
+    \x12\x15\n\x11CHANNEL_MODE_AUTO\x10\0\x12\x17\n\x13CHANNEL_MODE_DIRECT\
+    \x10\x01\x12\x16\n\x12CHANNEL_MODE_RELAY\x10\x02*t\n\x14PunchCoordinator\
+    Mode\x12!\n\x1dPUNCH_COORDINATOR_UNSPECIFIED\x10\0\x12\x1d\n\x19PUNCH_CO\
+    ORDINATOR_CONTROL\x10\x01\x12\x1a\n\x16PUNCH_COORDINATOR_PEER\x10\x02*'\
+    \n\x0cPunchNatType\x12\r\n\tSymmetric\x10\0\x12\x08\n\x04Cone\x10\x01*F\
+    \n\rPunchNatModel\x12\x07\n\x03All\x10\0\x12\x08\n\x04IPv4\x10\x01\x12\
+    \x08\n\x04IPv6\x10\x02\x12\x0b\n\x07IPv4Udp\x10\x03\x12\x0b\n\x07IPv6Udp\
+    \x10\x04*\xc1\x01\n\x12PunchTriggerReason\x12\x17\n\x13PunchTriggerUnkno\
+    wn\x10\0\x12\x1c\n\x18PunchTriggerStatusUpdate\x10\x01\x12\x1c\n\x18Punc\
+    hTriggerRouteTimeout\x10\x02\x12!\n\x1dPunchTriggerReconnectRecovery\x10\
+    \x03\x12\x1d\n\x19PunchTriggerManualRequest\x10\x04\x12\x14\n\x10StatusR\
+    eportOnly\x10\x05*\xb5\x01\n\x11PunchSessionPhase\x12\x15\n\x11PunchPhas\
+    eUnknown\x10\0\x12\x17\n\x13PunchPhaseScheduled\x10\x01\x12\x15\n\x11Pun\
+    chPhaseSending\x10\x02\x12\x15\n\x11PunchPhaseWaiting\x10\x03\x12\x15\n\
+    \x11PunchPhaseSuccess\x10\x04\x12\x15\n\x11PunchPhaseTimeout\x10\x05\x12\
+    \x14\n\x10PunchPhaseFailed\x10\x06*\x88\x01\n\x1cPunchEndpointSelectionP\
+    olicy\x12!\n\x1dPunchEndpointSelectionDefault\x10\0\x12\x1d\n\x19PunchEn\
+    dpointSelectionAll\x10\x01\x12&\n\"PunchEndpointSelectionPreferPublic\
+    \x10\x02*\xd8\x01\n\x0fPunchResultCode\x12\x16\n\x12PunchResultUnknown\
+    \x10\0\x12\x16\n\x12PunchResultSuccess\x10\x01\x12\x15\n\x11PunchResultF\
+    ailed\x10\x02\x12\x16\n\x12PunchResultTimeout\x10\x03\x12\x17\n\x13Punch\
+    ResultCanceled\x10\x04\x12\x17\n\x13PunchResultRejected\x10\x05\x12\x19\
+    \n\x15PunchResultNoResponse\x10\x06\x12\x19\n\x15PunchResultSuperseded\
+    \x10\x07b\x06proto3\
 ";
 
 /// `FileDescriptorProto` object which was a source for this generated file
@@ -13628,7 +12674,7 @@ pub fn file_descriptor() -> &'static ::protobuf::reflect::FileDescriptor {
     file_descriptor.get(|| {
         let generated_file_descriptor = generated_file_descriptor_lazy.get(|| {
             let mut deps = ::std::vec::Vec::with_capacity(0);
-            let mut messages = ::std::vec::Vec::with_capacity(54);
+            let mut messages = ::std::vec::Vec::with_capacity(49);
             messages.push(HandshakeRequest::generated_message_descriptor_data());
             messages.push(HandshakeResponse::generated_message_descriptor_data());
             messages.push(RegistrationRequest::generated_message_descriptor_data());
@@ -13657,11 +12703,6 @@ pub fn file_descriptor() -> &'static ::protobuf::reflect::FileDescriptor {
             messages.push(DeviceRenameResponse::generated_message_descriptor_data());
             messages.push(DebugCollectRequest::generated_message_descriptor_data());
             messages.push(DebugCollectResponse::generated_message_descriptor_data());
-            messages.push(DebugWatchStartRequest::generated_message_descriptor_data());
-            messages.push(DebugWatchStartResponse::generated_message_descriptor_data());
-            messages.push(DebugWatchStopRequest::generated_message_descriptor_data());
-            messages.push(DebugWatchStopResponse::generated_message_descriptor_data());
-            messages.push(DebugWatchEvent::generated_message_descriptor_data());
             messages.push(DeviceInfo::generated_message_descriptor_data());
             messages.push(SignedNetworkManifest::generated_message_descriptor_data());
             messages.push(NetworkManifest::generated_message_descriptor_data());
