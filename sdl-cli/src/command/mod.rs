@@ -131,48 +131,93 @@ pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
     let current_device = vnt.current_device();
     let server_addr = vnt.config().server_address_str.clone();
     let gateway_summary = vnt.gateway_session_summary();
+    let gateway_summaries = vnt.gateway_session_summaries();
     let peer_names: std::collections::HashMap<Ipv4Addr, String> = vnt
         .device_list()
         .into_iter()
         .map(|peer| (peer.virtual_ip(), peer.name().to_string()))
         .collect();
+    build_route_items(
+        route_entries,
+        current_device.virtual_gateway,
+        |ip| current_device.is_control_vip(ip),
+        |endpoint| vnt.peer_for_endpoint(endpoint),
+        &gateway_summary,
+        &gateway_summaries,
+        &peer_names,
+        &server_addr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_route_items<FControl, FPeer>(
+    route_entries: Vec<sdl::core::PeerRouteViewEntry>,
+    virtual_gateway: Ipv4Addr,
+    is_control_vip: FControl,
+    peer_for_endpoint: FPeer,
+    gateway_summary: &GatewaySessionSummary,
+    gateway_summaries: &[GatewaySessionSummary],
+    peer_names: &std::collections::HashMap<Ipv4Addr, String>,
+    server_addr: &str,
+) -> Vec<RouteItem>
+where
+    FControl: Fn(&Ipv4Addr) -> bool,
+    FPeer: Fn(&sdl::transport::TransportEndpoint) -> Option<Ipv4Addr>,
+{
     let mut route_list = Vec::with_capacity(route_entries.len());
     let mut has_gateway_route = false;
     for entry in route_entries {
         let destination = entry.peer_ip;
-        if current_device.is_control_vip(&destination) {
+        if is_control_vip(&destination) {
             continue;
         }
-        let is_gateway_row = destination == current_device.virtual_gateway;
+        let is_gateway_row = !virtual_gateway.is_unspecified() && destination == virtual_gateway;
         if is_gateway_row {
+            // Multiple Gateways can each insert a GatewayRelay route under
+            // `virtual_gateway`; render one standalone `gateway` row from the
+            // active GatewaySessionSummary rather than duplicating it per entry.
+            if gateway_summary.configured {
+                if !has_gateway_route {
+                    has_gateway_route = true;
+                    route_list.push(build_gateway_route_item(
+                        virtual_gateway,
+                        gateway_summary,
+                        peer_names,
+                        server_addr,
+                    ));
+                }
+                continue;
+            }
             has_gateway_route = true;
         }
+        let mut seen_gateway_interfaces = std::collections::HashSet::new();
         for route in entry.routes {
-            let next_hop = vnt
-                .peer_for_endpoint(&route.endpoint)
-                .map_or(String::new(), |v| v.to_string());
+            let next_hop = peer_for_endpoint(&route.endpoint).map_or(String::new(), |v| v.to_string());
             let metric = route.metric.to_string();
             let rt = if is_gateway_row {
-                gateway_probe_rt(&gateway_summary)
+                gateway_probe_rt(gateway_summary)
             } else if route.rt < 0 {
                 "".to_string()
             } else {
                 route.rt.to_string()
             };
             let interface = match route.kind {
-                RouteKind::GatewayRelay => gateway_relay_interface(
-                    &gateway_summary,
+                RouteKind::GatewayRelay => gateway_relay_interface_for_endpoint(
+                    gateway_summaries,
                     route.endpoint.protocol,
                     route.endpoint.addr,
-                    &server_addr,
+                    server_addr,
                 ),
                 RouteKind::P2p | RouteKind::Relay => {
-                    route_interface(route.endpoint.protocol, route.endpoint.addr, &server_addr)
+                    route_interface(route.endpoint.protocol, route.endpoint.addr, server_addr)
                 }
             };
+            if is_gateway_row && !seen_gateway_interfaces.insert(interface.clone()) {
+                continue;
+            }
 
             let item = RouteItem {
-                name: route_name(destination, current_device.virtual_gateway, &peer_names),
+                name: route_name(destination, virtual_gateway, peer_names),
                 destination: destination.to_string(),
                 next_hop,
                 metric,
@@ -211,20 +256,14 @@ pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
         }
         if let Some(relay) = entry.active_relay {
             let channel = if relay.channel_name.is_empty() {
-                match relay.endpoint.protocol {
-                    ConnectProtocol::UDP => "udp".to_string(),
-                    ConnectProtocol::TCP => "tcp".to_string(),
-                    ConnectProtocol::QUIC => "quic".to_string(),
-                    ConnectProtocol::WS => "ws".to_string(),
-                    ConnectProtocol::WSS => "wss".to_string(),
-                }
+                protocol_channel_name(relay.endpoint.protocol).to_string()
             } else {
                 relay.channel_name
             };
             route_list.push(RouteItem {
-                name: route_name(destination, current_device.virtual_gateway, &peer_names),
+                name: route_name(destination, virtual_gateway, peer_names),
                 destination: destination.to_string(),
-                next_hop: current_device.virtual_gateway.to_string(),
+                next_hop: virtual_gateway.to_string(),
                 metric: "2".to_string(),
                 rt: "-".to_string(),
                 interface: format!("{}@{}", channel, relay.endpoint.addr),
@@ -237,15 +276,12 @@ pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
             });
         }
     }
-    if !has_gateway_route
-        && gateway_summary.configured
-        && !current_device.virtual_gateway.is_unspecified()
-    {
+    if !has_gateway_route && gateway_summary.configured && !virtual_gateway.is_unspecified() {
         route_list.push(build_gateway_route_item(
-            current_device.virtual_gateway,
-            &gateway_summary,
-            &peer_names,
-            &server_addr,
+            virtual_gateway,
+            gateway_summary,
+            peer_names,
+            server_addr,
         ));
     }
     route_list
@@ -311,6 +347,16 @@ fn route_interface(
     }
 }
 
+fn protocol_channel_name(protocol: ConnectProtocol) -> &'static str {
+    match protocol {
+        ConnectProtocol::UDP => "udp",
+        ConnectProtocol::TCP => "tcp",
+        ConnectProtocol::QUIC => "quic",
+        ConnectProtocol::WS => "ws",
+        ConnectProtocol::WSS => "wss",
+    }
+}
+
 fn gateway_relay_interface(
     gateway_summary: &GatewaySessionSummary,
     fallback_protocol: ConnectProtocol,
@@ -319,19 +365,31 @@ fn gateway_relay_interface(
 ) -> String {
     if let Some(endpoint) = gateway_summary.endpoint {
         let channel = if gateway_summary.channel_name.is_empty() {
-            match fallback_protocol {
-                ConnectProtocol::UDP => "udp".to_string(),
-                ConnectProtocol::TCP => "tcp".to_string(),
-                ConnectProtocol::QUIC => "quic".to_string(),
-                ConnectProtocol::WS => "ws".to_string(),
-                ConnectProtocol::WSS => "wss".to_string(),
-            }
+            protocol_channel_name(fallback_protocol).to_string()
         } else {
             gateway_summary.channel_name.clone()
         };
         return format!("{}@{}", channel, endpoint);
     }
     route_interface(fallback_protocol, fallback_addr, server_addr)
+}
+
+fn gateway_relay_interface_for_endpoint(
+    gateway_summaries: &[GatewaySessionSummary],
+    protocol: ConnectProtocol,
+    addr: std::net::SocketAddr,
+    server_addr: &str,
+) -> String {
+    if let Some(matched) = gateway_summaries
+        .iter()
+        .find(|summary| summary.endpoint == Some(addr))
+    {
+        return gateway_relay_interface(matched, protocol, addr, server_addr);
+    }
+    if !addr.ip().is_unspecified() && addr.port() != 0 {
+        return format!("{}@{}", protocol_channel_name(protocol), addr);
+    }
+    route_interface(protocol, addr, server_addr)
 }
 
 pub fn command_list(sdl: &Sdl) -> Vec<DeviceItem> {
@@ -1058,5 +1116,90 @@ mod tests {
             Some("udp-p2p".to_string())
         );
         assert_eq!(route_path_label(None, false), None);
+    }
+
+    #[test]
+    fn command_route_deduplicates_multiple_gateway_routes_into_one_standalone_row() {
+        use sdl::core::PeerRouteViewEntry;
+        use sdl::data_plane::route_state::{PathClass, RouteKind, RouteState};
+
+        let gw_vip = Ipv4Addr::new(10, 26, 0, 1);
+        let peer_vip = Ipv4Addr::new(10, 26, 0, 5);
+        let primary_ep: SocketAddr = "120.78.210.64:29901".parse().unwrap();
+        let secondary_ep: SocketAddr = "47.91.31.62:443".parse().unwrap();
+
+        let primary_summary = GatewaySessionSummary {
+            configured: true,
+            active: true,
+            endpoint: Some(primary_ep),
+            channel_name: "udp".to_string(),
+            last_probe_rtt_ms: Some(24),
+            ..Default::default()
+        };
+        let secondary_summary = GatewaySessionSummary {
+            configured: true,
+            active: false,
+            endpoint: Some(secondary_ep),
+            channel_name: "https".to_string(),
+            last_probe_rtt_ms: Some(80),
+            ..Default::default()
+        };
+
+        let make_gw_route = |vip: Ipv4Addr, ep: SocketAddr, proto: ConnectProtocol| RouteState {
+            peer_ip: vip,
+            endpoint: TransportEndpoint::new(proto, ep),
+            kind: RouteKind::GatewayRelay,
+            metric: 2,
+            rt: 24,
+            path_class: PathClass::GatewayRelay,
+            active: false,
+            rtt_last_us: None,
+            srtt_us: None,
+            sample_age_ms: None,
+            selection_reason: None,
+        };
+
+        let entries = vec![
+            PeerRouteViewEntry {
+                peer_ip: gw_vip,
+                routes: vec![
+                    make_gw_route(gw_vip, primary_ep, ConnectProtocol::UDP),
+                    make_gw_route(gw_vip, secondary_ep, ConnectProtocol::TCP),
+                ],
+                active_relay: None,
+            },
+            PeerRouteViewEntry {
+                peer_ip: peer_vip,
+                routes: vec![make_gw_route(peer_vip, secondary_ep, ConnectProtocol::TCP)],
+                active_relay: None,
+            },
+        ];
+
+        let mut peer_names = HashMap::new();
+        peer_names.insert(peer_vip, "www".to_string());
+
+        let items = super::build_route_items(
+            entries,
+            gw_vip,
+            |_| false,
+            |_| None,
+            &primary_summary,
+            &[primary_summary.clone(), secondary_summary],
+            &peer_names,
+            "https://control.middlescale.net/control",
+        );
+
+        let gw_rows: Vec<_> = items.iter().filter(|i| i.name == "gateway").collect();
+        assert_eq!(gw_rows.len(), 1, "gateway row must not be duplicated: {gw_rows:?}");
+        assert_eq!(gw_rows[0].destination, "10.26.0.1");
+        assert_eq!(gw_rows[0].rt, "24");
+        assert_eq!(gw_rows[0].interface, "udp@120.78.210.64:29901");
+
+        let peer_rows: Vec<_> = items.iter().filter(|i| i.destination == "10.26.0.5").collect();
+        assert_eq!(peer_rows.len(), 1);
+        assert_eq!(
+            peer_rows[0].interface, "https@47.91.31.62:443",
+            "peer GatewayRelay row must reflect its actual gateway endpoint, not primary summary"
+        );
     }
 }
