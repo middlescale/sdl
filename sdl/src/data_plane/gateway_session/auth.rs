@@ -276,7 +276,20 @@ impl GatewaySession {
             state.keepalive_secs = 0;
             state.lease_expire_unix_ms = 0;
             state.grace_expire_unix_ms = 0;
-            state.reauth_required = ack.reauth_required;
+            let reconnect_required = ack.reason == "ticket_instance_changed_reconnect_required"
+                || ack.reason.ends_with("_reconnect_required");
+            if reconnect_required {
+                state.reauth_required = false;
+                state.authenticated_transport_generation = 0;
+                state.last_hello_unix_ms = 0;
+                match &self.channel {
+                    GatewayTransport::Https(channel) => channel.reset_connection(),
+                    GatewayTransport::Quic(channel) => channel.reset_connection(),
+                    GatewayTransport::Udp(_) => {}
+                }
+            } else {
+                state.reauth_required = ack.reauth_required;
+            }
             let error = if ack.reason.is_empty() {
                 "gateway_rejected".to_string()
             } else {
