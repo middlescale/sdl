@@ -194,6 +194,13 @@ impl Http2Channel {
         self.idle_timeout_ms.store(next, Ordering::Relaxed);
     }
 
+    /// Forces the next outbound packet to drop the current HTTP/2 stream and
+    /// dial a fresh TCP/TLS connection (e.g. when Gateway rejects a cross-scope
+    /// re-auth with `ticket_instance_changed_reconnect_required`).
+    pub fn reset_connection(&self) {
+        self.config_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn send_packet<B: AsRef<[u8]>>(&self, packet: &NetPacket<B>) -> io::Result<()> {
         self.sender
             .try_send(Http2Command::Send(Bytes::from(frame_packet(

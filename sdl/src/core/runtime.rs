@@ -778,6 +778,9 @@ impl SdlRuntime {
                     target_issuance_seq,
                     target_policy_epoch,
                 } => {
+                    if !policy_wakeup && !self.state.manifest_authority.read().is_enabled() {
+                        continue;
+                    }
                     log::info!(
                         "manifest sync coordinator triggering Control sync urgent={} policy_wakeup={} target=({},{}) policy_epoch={}",
                         urgent,
@@ -798,13 +801,23 @@ impl SdlRuntime {
         source: crate::control::manifest_sync::HintSource,
         hint: &crate::proto::message::GatewayManifestHint,
     ) {
+        let authority_enabled = self.state.manifest_authority.read().is_enabled();
+        let (revision, issuance_seq) = if authority_enabled {
+            (hint.revision, hint.issuance_seq)
+        } else {
+            // In shadow-only mode (`authority_enabled == false`), ShadowCoordinator
+            // already handles shadow manifest pulls; feeding manifest revisions into
+            // Phase 4 ManifestSyncCoordinator would spin at 1Hz because shadow-only
+            // validation intentionally does not advance authoritative local_revision.
+            (0, 0)
+        };
         let now = std::time::Instant::now();
         let actions = self.state.manifest_sync.lock().observe_hint(
             source,
             &hint.issuer,
             &hint.network_instance_id,
-            hint.revision,
-            hint.issuance_seq,
+            revision,
+            issuance_seq,
             hint.policy_epoch,
             now,
         );
@@ -818,7 +831,9 @@ impl SdlRuntime {
         issuance_seq: u64,
         supports_sync: bool,
     ) {
-        if revision == 0 && issuance_seq == 0 {
+        if (revision == 0 && issuance_seq == 0)
+            || !self.state.manifest_authority.read().is_enabled()
+        {
             return;
         }
         let now = std::time::Instant::now();
