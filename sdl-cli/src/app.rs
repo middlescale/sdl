@@ -5,7 +5,9 @@ use crate::command::server::{
     AuthCommand, CommandHandler, CommandServer, ExitNodeDisableCommand, ExitNodeEnableCommand,
     ExitNodeUseCommand, SwitchCommand,
 };
-use crate::command::service_state::{read_service_state, write_service_state, LocalServiceState};
+use crate::command::service_state::{
+    read_service_state, write_service_state, LocalServiceState, ServiceErrorCategory,
+};
 use crate::config::{
     read_user_config, save_current_user_config, write_saved_config, write_user_config, FileConfig,
     OriginalDnsServiceFileConfig,
@@ -805,7 +807,7 @@ impl ServiceManager {
             state.runtime_starting = true;
             state.runtime_running = false;
             state.runtime_suspended = false;
-            state.last_error = None;
+            state.clear_last_error();
         });
         let result = (|| {
             let config = self.current_config();
@@ -844,7 +846,7 @@ impl ServiceManager {
                     state.runtime_starting = false;
                     state.runtime_running = false;
                     state.runtime_suspended = false;
-                    state.last_error = Some(message);
+                    state.set_last_error(message, ServiceErrorCategory::Other);
                 });
                 Err(err)
             }
@@ -1471,7 +1473,7 @@ impl ServiceManager {
             state.runtime_suspended = false;
             state.auth_pending = true;
             state.auth_message = Some(format!("reauth_required: switched to user_id={user_id}"));
-            state.last_error = None;
+            state.clear_last_error();
             state.authenticated_user_id = None;
             state.authenticated_group = None;
         });
@@ -1500,7 +1502,7 @@ impl ServiceManager {
             state.runtime_suspended = false;
             state.auth_pending = false;
             state.auth_message = None;
-            state.last_error = None;
+            state.clear_last_error();
             state.authenticated_user_id = authenticated_user_id.clone();
             state.authenticated_group = authenticated_group.clone();
         });
@@ -1698,7 +1700,7 @@ impl CommandHandler for ServiceCommandHandler {
         self.0.mutate_state(|state| {
             state.auth_pending = true;
             state.auth_message = None;
-            state.last_error = None;
+            state.clear_last_error();
             state.authenticated_user_id = None;
             state.authenticated_group = None;
         });
@@ -1758,7 +1760,7 @@ impl ServiceCallback {
             state.runtime_suspended = false;
             state.auth_pending = false;
             state.auth_message = None;
-            state.last_error = None;
+            state.clear_last_error();
         });
     }
 
@@ -1879,6 +1881,12 @@ impl SdlCallback for ServiceCallback {
         true
     }
 
+    fn clear_registration_error(&self) {
+        self.mutate_state(|state| {
+            state.clear_registration_error();
+        });
+    }
+
     fn direct_route_changed(&self, peer_ip: Ipv4Addr) {
         self.request_exit_node_client_exclude_refresh(peer_ip);
     }
@@ -1927,13 +1935,22 @@ impl SdlCallback for ServiceCallback {
         } else {
             log::error!("error {:?}", info);
         }
+        let error_category = if info.code == ErrorType::RegistrationRejected {
+            ServiceErrorCategory::RegistrationRejected
+        } else {
+            ServiceErrorCategory::Other
+        };
         self.mutate_state(|state| {
             state.runtime_starting = false;
             state.runtime_running = true;
             state.runtime_suspended = false;
             state.auth_pending = auth_pending;
             state.auth_message = auth_pending.then_some(message.clone());
-            state.last_error = (!auth_pending).then_some(message.clone());
+            if auth_pending {
+                state.clear_last_error();
+            } else {
+                state.set_last_error(message.clone(), error_category);
+            }
         });
         if auth_pending {
             self.request_data_plane_auth_block(message.clone());
@@ -2011,7 +2028,7 @@ impl RunningService {
             state.runtime_suspended = false;
             state.auth_pending = false;
             state.auth_message = None;
-            state.last_error = None;
+            state.clear_last_error();
         });
         #[cfg(feature = "port_mapping")]
         for (is_tcp, addr, dest) in config.port_mapping_list.iter() {
@@ -2057,7 +2074,7 @@ impl RunningService {
                             state.runtime_starting = false;
                             state.runtime_running = false;
                             state.runtime_suspended = false;
-                            state.last_error = Some(format!("{e:?}"));
+                            state.set_last_error(format!("{e:?}"), ServiceErrorCategory::Other);
                         });
                     }
                 })

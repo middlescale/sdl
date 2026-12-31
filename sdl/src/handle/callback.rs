@@ -156,6 +156,7 @@ pub enum ErrorType {
     FailedToCreateDevice,
     AuthPending,
     UpgradeRequired,
+    RegistrationRejected,
     Warn,
     Unknown,
 }
@@ -171,6 +172,7 @@ impl Into<u8> for ErrorType {
             ErrorType::LocalIpExists => 6,
             ErrorType::AuthPending => 7,
             ErrorType::UpgradeRequired => 8,
+            ErrorType::RegistrationRejected => 9,
             ErrorType::FailedToCreateDevice => 101,
             ErrorType::Warn => 102,
             ErrorType::Unknown => 255,
@@ -268,6 +270,8 @@ pub trait SdlCallback: Clone + Send + Sync + 'static {
     fn register(&self, _info: RegisterInfo) -> bool {
         true
     }
+    /// 重复注册响应确认会话仍有效但无需重跑完整注册回调时，仅清理历史注册错误
+    fn clear_registration_error(&self) {}
     fn peer_client_list(&self, _info: Vec<PeerClientInfo>) {}
     /// 本机设备名被控制面异步更新
     fn device_renamed(&self, _new_name: String) {}

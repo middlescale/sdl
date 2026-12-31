@@ -658,6 +658,16 @@ impl ControlSyncScheduler {
         self.last_activity_mono_ms = now_mono_ms;
     }
 
+    /// Transitions `Dormant -> Reconnecting` once the Control worker starts a
+    /// wakeup dial so in-flight handshake/registration packets are not spammed
+    /// on subsequent wakeup ticks before `on_control_connected` runs.
+    pub fn begin_wakeup_dial(&mut self, now_mono_ms: u64) {
+        if self.conn_state == ControlConnectionState::Dormant {
+            self.conn_state = ControlConnectionState::Reconnecting;
+        }
+        self.last_activity_mono_ms = now_mono_ms;
+    }
+
     pub fn on_interactive_request(&mut self, now_mono_ms: u64) -> InteractiveDispatch {
         self.pending_interactive_requests = self.pending_interactive_requests.saturating_add(1);
         self.last_activity_mono_ms = now_mono_ms;

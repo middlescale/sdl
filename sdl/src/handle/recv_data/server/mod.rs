@@ -160,7 +160,29 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
         {
             let response = HandshakeResponse::parse_from_bytes(net_packet.payload())
                 .map_err(|e| anyhow!("HandshakeResponse {:?}", e))?;
-            log::info!("握手响应:{:?},{}", endpoint, response);
+            let nonce_prefix =
+                crate::control::session::nonce_prefix_hex(&response.registration_nonce);
+            let Some(hs_seq) = self
+                .runtime
+                .control_session
+                .try_accept_handshake_response()
+            else {
+                log::warn!(
+                    "ignoring duplicate or unexpected HandshakeResponse: nonce_prefix={}, endpoint={:?}, version={}",
+                    nonce_prefix,
+                    endpoint,
+                    response.version
+                );
+                return Ok(());
+            };
+            log::info!(
+                "握手响应: handshake_seq={}, nonce_prefix={}, endpoint={:?}, version={}",
+                hs_seq,
+                nonce_prefix,
+                endpoint,
+                response.version
+            );
+            log::debug!("握手响应详情: handshake_seq={}, {}", hs_seq, response);
             let has_udp_endpoint_cap = response
                 .capabilities
                 .iter()
@@ -170,6 +192,9 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
                 .iter()
                 .any(|item| item == crate::control::manifest_authority::MANIFEST_AUTHORITY_CAPABILITY);
             if !has_udp_endpoint_cap && !has_authority_cap {
+                self.runtime
+                    .control_session
+                    .cancel_in_flight_handshake(hs_seq);
                 return Err(anyhow!(
                     "control missing required capability {} or {}",
                     CAPABILITY_UDP_ENDPOINT_REPORT_V1,
@@ -200,7 +225,16 @@ impl<Call: SdlCallback> PacketHandler for ServerPacketHandler<Call> {
                 HandshakeInfo::new_no_secret(response.version, response.capabilities);
             if self.callback.handshake(handshake_info) {
                 //没有加密，则发送注册请求
-                self.register(current_device)?;
+                if let Err(err) = self.register(current_device) {
+                    self.runtime
+                        .control_session
+                        .cancel_in_flight_handshake(hs_seq);
+                    return Err(err);
+                }
+            } else {
+                self.runtime
+                    .control_session
+                    .cancel_in_flight_handshake(hs_seq);
             }
 
             return Ok(());
@@ -465,10 +499,21 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
 
     fn register(&self, _current_device: &CurrentDeviceInfo) -> anyhow::Result<()> {
         if self.runtime.control_session.is_control_online() {
+            self.runtime.control_session.clear_in_flight_handshake();
             log::info!("已连接的不需要注册，{:?}", self.runtime.config);
             return Ok(());
         }
-        log::info!("发送注册请求，{:?}", self.runtime.config);
+        let hs_seq = self.runtime.control_session.current_handshake_seq();
+        let nonce_prefix = self
+            .runtime
+            .control_session
+            .current_registration_nonce_prefix();
+        log::info!(
+            "发送注册请求，handshake_seq={}, nonce_prefix={}, {:?}",
+            hs_seq,
+            nonce_prefix,
+            self.runtime.config
+        );
         self.runtime
             .control_session
             .register_with_configured_ip_policy()?;
