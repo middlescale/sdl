@@ -1023,6 +1023,15 @@ pub(in crate::handle::recv_data) mod tests {
         pin_dir: &std::path::Path,
         callback: TestRegisterCallback,
     ) -> ServerPacketHandler<TestRegisterCallback> {
+        build_test_handler_with_callback(device_id, device_pub_key, pin_dir, callback)
+    }
+
+    pub(in crate::handle::recv_data) fn build_test_handler_with_callback<Call: SdlCallback>(
+        device_id: &str,
+        device_pub_key: Vec<u8>,
+        pin_dir: &std::path::Path,
+        callback: Call,
+    ) -> ServerPacketHandler<Call> {
         use crate::core::runtime::{
             AuthRequestConfig, DnsSubsystem, ExitNodeLocalState, ExitNodeSubsystem, PeerSubsystem,
             PendingRequestTable, RuntimeConfig, SdlNodeState, PENDING_REQUEST_TTL_MS,

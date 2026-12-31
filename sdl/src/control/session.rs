@@ -50,6 +50,148 @@ const UPGRADE_REQUIRED_INITIAL_BACKOFF: Duration = Duration::from_secs(300);
 const UPGRADE_REQUIRED_MAX_BACKOFF: Duration = Duration::from_secs(1800);
 const CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const CONTROL_UNANSWERED_HEARTBEATS_BEFORE_RECONNECT: u32 = 5;
+const HANDSHAKE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HandshakeFlightPhase {
+    #[default]
+    Idle,
+    AwaitingHandshake {
+        seq: u64,
+        sent_at: Instant,
+    },
+    AwaitingRegistration {
+        seq: u64,
+        sent_at: Instant,
+    },
+    ApplyingRegistration {
+        seq: u64,
+    },
+}
+
+#[derive(Debug, Default)]
+struct HandshakeFlightState {
+    seq: u64,
+    phase: HandshakeFlightPhase,
+}
+
+impl HandshakeFlightState {
+    /// Claims the single in-flight handshake/registration slot for the current
+    /// Control connection. Returns `Ok((seq, timed_out))` when a new handshake
+    /// may be sent, or `Err(active_seq)` while an earlier handshake round is
+    /// still within `timeout` or actively applying a `RegistrationResponse`.
+    fn try_begin(&mut self, now: Instant, timeout: Duration) -> Result<(u64, bool), u64> {
+        let timed_out = match self.phase {
+            HandshakeFlightPhase::Idle => false,
+            HandshakeFlightPhase::AwaitingHandshake { seq, sent_at }
+            | HandshakeFlightPhase::AwaitingRegistration { seq, sent_at } => {
+                if now.saturating_duration_since(sent_at) < timeout {
+                    return Err(seq);
+                }
+                true
+            }
+            HandshakeFlightPhase::ApplyingRegistration { seq } => {
+                // Once a RegistrationResponse has entered synchronous application,
+                // never preempt it on the original handshake timeout; wait until
+                // application finishes or fails and releases the slot.
+                return Err(seq);
+            }
+        };
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.phase = HandshakeFlightPhase::AwaitingHandshake {
+            seq: self.seq,
+            sent_at: now,
+        };
+        Ok((self.seq, timed_out))
+    }
+
+    fn try_accept_handshake_response(&mut self, now: Instant) -> Option<u64> {
+        match self.phase {
+            HandshakeFlightPhase::AwaitingHandshake { seq, .. } => {
+                self.phase = HandshakeFlightPhase::AwaitingRegistration { seq, sent_at: now };
+                Some(seq)
+            }
+            HandshakeFlightPhase::Idle
+            | HandshakeFlightPhase::AwaitingRegistration { .. }
+            | HandshakeFlightPhase::ApplyingRegistration { .. } => None,
+        }
+    }
+
+    fn try_enter_applying_registration(&mut self) -> Option<u64> {
+        match self.phase {
+            HandshakeFlightPhase::AwaitingRegistration { seq, .. } => {
+                self.phase = HandshakeFlightPhase::ApplyingRegistration { seq };
+                Some(seq)
+            }
+            HandshakeFlightPhase::Idle => {
+                let seq = self.seq;
+                self.phase = HandshakeFlightPhase::ApplyingRegistration { seq };
+                Some(seq)
+            }
+            HandshakeFlightPhase::AwaitingHandshake { .. }
+            | HandshakeFlightPhase::ApplyingRegistration { .. } => None,
+        }
+    }
+
+    fn finish_applying_registration(&mut self, seq: u64) {
+        if matches!(
+            self.phase,
+            HandshakeFlightPhase::ApplyingRegistration { seq: active } if active == seq
+        ) {
+            self.phase = HandshakeFlightPhase::Idle;
+        }
+    }
+
+    fn accept_registration_error(&mut self) -> bool {
+        if matches!(self.phase, HandshakeFlightPhase::AwaitingHandshake { .. }) {
+            return false;
+        }
+        self.phase = HandshakeFlightPhase::Idle;
+        true
+    }
+
+    fn cancel(&mut self, seq: u64) {
+        match self.phase {
+            HandshakeFlightPhase::AwaitingHandshake { seq: active, .. }
+            | HandshakeFlightPhase::AwaitingRegistration { seq: active, .. }
+            | HandshakeFlightPhase::ApplyingRegistration { seq: active }
+                if active == seq =>
+            {
+                self.phase = HandshakeFlightPhase::Idle;
+            }
+            _ => {}
+        }
+    }
+
+    fn clear(&mut self) {
+        self.phase = HandshakeFlightPhase::Idle;
+    }
+}
+
+pub(crate) struct RegistrationApplyGuard {
+    handshake_flight: Arc<Mutex<HandshakeFlightState>>,
+    seq: u64,
+}
+
+impl Drop for RegistrationApplyGuard {
+    fn drop(&mut self) {
+        self.handshake_flight
+            .lock()
+            .finish_applying_registration(self.seq);
+    }
+}
+
+pub(crate) fn nonce_prefix_hex(nonce: &[u8]) -> String {
+    if nonce.is_empty() {
+        return "none".to_string();
+    }
+    let mut out = String::with_capacity(8);
+    for b in nonce.iter().take(4) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 /// Shared data-plane objects that are owned jointly by the control session and
 /// the packet-handling / routing layer.  Everything here is `Clone` via `Arc`.
@@ -207,6 +349,7 @@ pub struct ControlSession {
     nat_test: NatTest,
     negotiated_capabilities: Arc<RwLock<HashSet<String>>>,
     registration_nonce: Arc<RwLock<Option<Vec<u8>>>>,
+    handshake_flight: Arc<Mutex<HandshakeFlightState>>,
     last_control_packet_at_ms: Arc<AtomicU64>,
     unanswered_heartbeats: Arc<std::sync::atomic::AtomicU32>,
     reconnect_failure_count: Arc<std::sync::atomic::AtomicU32>,
@@ -303,6 +446,7 @@ impl ControlSession {
             nat_test,
             negotiated_capabilities,
             registration_nonce: Arc::new(RwLock::new(None)),
+            handshake_flight: Arc::new(Mutex::new(HandshakeFlightState::default())),
             last_control_packet_at_ms: Arc::new(AtomicU64::new(0)),
             unanswered_heartbeats: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             reconnect_failure_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -606,6 +750,7 @@ impl ControlSession {
         self.last_control_packet_at_ms.store(0, Ordering::Relaxed);
         self.unanswered_heartbeats.store(0, Ordering::Relaxed);
         self.pending_clock_rtt.lock().clear();
+        self.clear_in_flight_handshake();
         self.channel.reset_connection();
         self.clear_negotiated_capabilities();
         self.data_plane.route_manager.clear_peer(&CONTROL_VIP);
@@ -624,7 +769,12 @@ impl ControlSession {
     }
 
     pub(crate) fn mark_control_online(&self) {
-        self.control_online.store(true, Ordering::SeqCst);
+        {
+            let mut flight = self.handshake_flight.lock();
+            self.control_online.store(true, Ordering::SeqCst);
+            flight.clear();
+        }
+        self.reset_reconnect_backoff();
         self.offline_data_plane_active
             .store(false, Ordering::Relaxed);
         let now_unix = self.sync_clock.now_unix_ms();
@@ -810,10 +960,108 @@ impl ControlSession {
         }
     }
 
-    pub fn send_handshake(&self) -> io::Result<()> {
+    pub fn current_handshake_seq(&self) -> u64 {
+        self.handshake_flight.lock().seq
+    }
+
+    pub fn current_registration_nonce_prefix(&self) -> String {
+        let guard = self.registration_nonce.read();
+        guard
+            .as_deref()
+            .map(nonce_prefix_hex)
+            .unwrap_or_else(|| "none".to_string())
+    }
+
+    pub fn clear_in_flight_handshake(&self) {
+        self.handshake_flight.lock().clear();
+    }
+
+    pub(crate) fn try_accept_handshake_response(&self) -> Option<u64> {
+        self.handshake_flight
+            .lock()
+            .try_accept_handshake_response(Instant::now())
+    }
+
+    pub(crate) fn cancel_in_flight_handshake(&self, seq: u64) {
+        self.handshake_flight.lock().cancel(seq);
+    }
+
+    pub(crate) fn try_enter_applying_registration(&self) -> Option<RegistrationApplyGuard> {
+        let seq = self
+            .handshake_flight
+            .lock()
+            .try_enter_applying_registration()?;
+        Some(RegistrationApplyGuard {
+            handshake_flight: self.handshake_flight.clone(),
+            seq,
+        })
+    }
+
+    pub(crate) fn accept_registration_error_response(&self) -> bool {
+        self.handshake_flight.lock().accept_registration_error()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel_for_test(&self) -> &Http3Channel {
+        &self.channel
+    }
+
+    pub fn try_send_handshake(&self) -> io::Result<Option<u64>> {
+        self.try_send_handshake_at(Instant::now())
+    }
+
+    pub(crate) fn try_send_handshake_at(&self, now: Instant) -> io::Result<Option<u64>> {
+        let (seq, timed_out) = {
+            let mut flight = self.handshake_flight.lock();
+            if self.control_online.load(Ordering::SeqCst) {
+                log::debug!(
+                    "suppressing control handshake because control session is already online"
+                );
+                return Ok(None);
+            }
+            match flight.try_begin(now, HANDSHAKE_IN_FLIGHT_TIMEOUT) {
+                Ok(v) => v,
+                Err(active_seq) => {
+                    log::debug!(
+                        "suppressing duplicate control handshake while handshake_seq={} is still in flight",
+                        active_seq
+                    );
+                    return Ok(None);
+                }
+            }
+        };
+        if timed_out {
+            self.record_reconnect_failure();
+            self.pending_clock_rtt.lock().clear();
+            self.registration_nonce.write().take();
+            // Tear down the old Control HTTP/3 connection before starting a new
+            // handshake so a late HandshakeResponse from the timed-out attempt
+            // cannot arrive and trigger a RegistrationRequest signed with a
+            // superseded nonce.
+            self.channel.reset_connection();
+            log::warn!(
+                "previous control handshake timed out without completing registration; reset control connection and starting handshake_seq={}",
+                seq
+            );
+        }
         self.clear_negotiated_capabilities();
-        let request_packet = handshake_request_packet()?;
-        self.send_packet(&request_packet)
+        let request_packet = match handshake_request_packet() {
+            Ok(pkt) => pkt,
+            Err(err) => {
+                self.handshake_flight.lock().cancel(seq);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.send_packet(&request_packet) {
+            self.handshake_flight.lock().cancel(seq);
+            return Err(err);
+        }
+        Ok(Some(seq))
+    }
+
+    pub fn send_handshake(&self) -> io::Result<()> {
+        let _ = self.try_send_handshake()?;
+        Ok(())
     }
 
     pub fn try_send_registration_reject_recovery_handshake(&self) -> io::Result<bool> {
@@ -850,12 +1098,18 @@ impl ControlSession {
                 break;
             }
         }
-        if let Err(err) = self.send_handshake() {
-            self.last_registration_reject_handshake_at_ms
-                .store(0, Ordering::Relaxed);
-            return Err(err);
+        match self.try_send_handshake() {
+            Ok(Some(seq)) => {
+                log::info!("发送注册拒绝恢复握手请求, handshake_seq={}", seq);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(err) => {
+                self.last_registration_reject_handshake_at_ms
+                    .store(0, Ordering::Relaxed);
+                Err(err)
+            }
         }
-        Ok(true)
     }
 
     pub fn try_retry_device_auth_after_challenge_expired(&self) -> anyhow::Result<bool> {
@@ -911,11 +1165,9 @@ impl ControlSession {
         // detection needed at the call site.
         let last_ts = self.last_control_packet_at_ms.clone();
         let unanswered = self.unanswered_heartbeats.clone();
-        let reconnect_failure_count = self.reconnect_failure_count.clone();
         let wrapped = move |data: Vec<u8>, endpoint: crate::transport::TransportEndpoint| {
             last_ts.store(crate::handle::now_time() as u64, Ordering::Relaxed);
             unanswered.store(0, Ordering::Relaxed);
-            reconnect_failure_count.store(0, Ordering::Relaxed);
             on_packet(data, endpoint);
         };
         let control_session = self.clone();
@@ -965,17 +1217,22 @@ impl ControlSession {
                 ));
             }
             call.connect(ConnectInfo::new(*connect_count, server_addr));
-            log::info!("发送握手请求,{:?}", self.config);
-            if let Err(e) = self.send_handshake() {
-                log::warn!("{:?}", e);
-                self.record_reconnect_failure();
-                return Err(e);
+            match self.try_send_handshake() {
+                Ok(Some(seq)) => {
+                    log::info!("发送握手请求, handshake_seq={}, {:?}", seq, self.config);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("{:?}", e);
+                    self.record_reconnect_failure();
+                    return Err(e);
+                }
             }
         }
         Ok(())
     }
 
-    fn record_reconnect_failure(&self) {
+    pub(crate) fn record_reconnect_failure(&self) {
         self.reconnect_failure_count.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1057,6 +1314,7 @@ impl ControlSession {
         self.last_control_packet_at_ms.store(0, Ordering::Relaxed);
         self.unanswered_heartbeats.store(0, Ordering::Relaxed);
         self.pending_clock_rtt.lock().clear();
+        self.clear_in_flight_handshake();
         self.channel.reset_connection();
         if !offline_data_plane {
             self.data_plane
@@ -1898,7 +2156,7 @@ impl ControlSession {
 
 const REGISTRATION_PROOF_DOMAIN: &[u8] = b"sdl-registration-proof-v1";
 
-fn build_registration_signed_payload(
+pub(crate) fn build_registration_signed_payload(
     nonce: &[u8],
     group: &str,
     device_id: &str,
@@ -2534,5 +2792,65 @@ mod tests {
         assert!(!sched.try_enter_dormant(7_999, true));
         assert!(sched.try_enter_dormant(8_000, true));
         assert_eq!(sched.connection_state(), ControlConnectionState::Dormant);
+    }
+
+    #[test]
+    fn handshake_flight_deduplicates_in_flight_requests_until_cleared_or_timed_out() {
+        let mut flight = super::HandshakeFlightState::default();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(10);
+
+        assert_eq!(flight.try_begin(t0, timeout), Ok((1, false)));
+        // Duplicate attempts while seq=1 is still within timeout are suppressed.
+        assert_eq!(
+            flight.try_begin(t0 + Duration::from_millis(500), timeout),
+            Err(1)
+        );
+        assert_eq!(
+            flight.try_begin(t0 + Duration::from_secs(9), timeout),
+            Err(1)
+        );
+
+        // Send failure cancels only the matching sequence.
+        flight.cancel(99);
+        assert_eq!(
+            flight.try_begin(t0 + Duration::from_secs(9), timeout),
+            Err(1)
+        );
+        flight.cancel(1);
+        assert_eq!(
+            flight.try_begin(t0 + Duration::from_secs(9), timeout),
+            Ok((2, false))
+        );
+
+        // Timeout allows a retry and flags timed_out=true so caller increments backoff.
+        assert_eq!(
+            flight.try_begin(t0 + Duration::from_secs(19), timeout),
+            Ok((3, true))
+        );
+
+        // Explicit clear (e.g. registration succeeded/rejected or connection reset) unlocks immediately.
+        flight.clear();
+        assert_eq!(
+            flight.try_begin(t0 + Duration::from_secs(19), timeout),
+            Ok((4, false))
+        );
+
+        // HandshakeResponse starts a fresh registration timeout window so a slow
+        // handshake (e.g. 9.8s) does not starve registration with only 200ms left.
+        let hs_resp_at = t0 + Duration::from_secs(28) + Duration::from_millis(800);
+        assert_eq!(flight.try_accept_handshake_response(hs_resp_at), Some(4));
+        assert_eq!(
+            flight.try_begin(t0 + Duration::from_secs(30), timeout),
+            Err(4)
+        );
+        assert_eq!(
+            flight.try_begin(hs_resp_at + Duration::from_secs(9), timeout),
+            Err(4)
+        );
+        assert_eq!(
+            flight.try_begin(hs_resp_at + Duration::from_secs(10), timeout),
+            Ok((5, true))
+        );
     }
 }

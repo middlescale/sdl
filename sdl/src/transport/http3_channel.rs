@@ -29,7 +29,7 @@ const CONTROL_HTTP3_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_HTTP3_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_HTTP3_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
-enum Http3Command {
+pub(crate) enum Http3Command {
     Send(Vec<u8>),
     Close,
 }
@@ -45,10 +45,12 @@ struct ActiveConnection {
     endpoint: quinn::Endpoint,
     _request_sender: SendRequest<h3_quinn::OpenStreams, Bytes>,
     send: RequestStream<H3SendStream<Bytes>, Bytes>,
+    reader_task: tokio::task::JoinHandle<()>,
 }
 
 impl ActiveConnection {
     fn close(self) {
+        self.reader_task.abort();
         self.endpoint.close(0u32.into(), &[]);
     }
 }
@@ -141,7 +143,7 @@ impl Http3Channel {
     pub fn update_server_addr(&self, server_addr: SocketAddr) {
         if self.server_addr.load() != server_addr {
             self.server_addr.store(server_addr);
-            self.config_rev.fetch_add(1, Ordering::Relaxed);
+            self.config_rev.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -153,13 +155,23 @@ impl Http3Channel {
         let mut guard = self.server_name.lock();
         if *guard != server_name {
             *guard = server_name;
-            self.config_rev.fetch_add(1, Ordering::Relaxed);
+            self.config_rev.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     pub fn reset_connection(&self) {
-        self.config_rev.fetch_add(1, Ordering::Relaxed);
+        self.config_rev.fetch_add(1, Ordering::SeqCst);
         let _ = self.sender.try_send(Http3Command::Close);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_rev_arc_for_test(&self) -> Arc<AtomicU64> {
+        self.config_rev.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_receiver_for_test(&self) -> Option<Receiver<Http3Command>> {
+        self.receiver.lock().take()
     }
 
     pub fn send_packet<B: AsRef<[u8]>>(&self, packet: &NetPacket<B>) -> io::Result<()> {
@@ -208,7 +220,7 @@ async fn run_http3_worker(
                     }
                     Http3Command::Send(data) => {
                         let addr = server_addr.load();
-                        let current_rev = config_rev.load(Ordering::Relaxed);
+                        let current_rev = config_rev.load(Ordering::Acquire);
                         if active.as_ref().map(|conn| (conn.addr, conn.config_rev)) != Some((addr, current_rev)) {
                             if let Some(connection) = active.take() {
                                 connection.close();
@@ -221,6 +233,7 @@ async fn run_http3_worker(
                                     active = Some(register_active_connection(
                                         connection,
                                         current_rev,
+                                        config_rev.clone(),
                                         &mut next_connection_id,
                                         on_packet.clone(),
                                         read_event_sender.clone(),
@@ -262,8 +275,10 @@ async fn run_http3_worker(
                                     } = connection;
                                     let connection_id = next_connection_id;
                                     next_connection_id = next_connection_id.wrapping_add(1);
-                                    spawn_h3_reader(
+                                    let reader_task = spawn_h3_reader(
                                         connection_id,
+                                        current_rev,
+                                        config_rev.clone(),
                                         recv,
                                         remote_endpoint,
                                         on_packet.clone(),
@@ -276,6 +291,7 @@ async fn run_http3_worker(
                                     .await
                                     {
                                         log::warn!("control http3 resend failed {}: {:?}", addr, e);
+                                        reader_task.abort();
                                         report_transport_failure(
                                             &mut receiver,
                                             &on_transport_error,
@@ -294,6 +310,7 @@ async fn run_http3_worker(
                                             endpoint,
                                             _request_sender: request_sender,
                                             send,
+                                            reader_task,
                                         });
                                     }
                                 }
@@ -324,6 +341,7 @@ async fn run_http3_worker(
 fn register_active_connection(
     connection: Http3ClientConnection,
     config_rev: u64,
+    active_config_rev: Arc<AtomicU64>,
     next_connection_id: &mut u64,
     on_packet: PacketCallback,
     read_event_sender: UnboundedSender<Http3ReadEvent>,
@@ -338,8 +356,10 @@ fn register_active_connection(
         send,
         recv,
     } = connection;
-    spawn_h3_reader(
+    let reader_task = spawn_h3_reader(
         connection_id,
+        config_rev,
+        active_config_rev,
         recv,
         remote_endpoint,
         on_packet,
@@ -352,32 +372,56 @@ fn register_active_connection(
         endpoint,
         _request_sender: request_sender,
         send,
+        reader_task,
     }
 }
 
 fn spawn_h3_reader(
     connection_id: u64,
+    connection_rev: u64,
+    active_config_rev: Arc<AtomicU64>,
     recv: RequestStream<H3RecvStream, Bytes>,
     remote_endpoint: TransportEndpoint,
     on_packet: PacketCallback,
     read_event_sender: UnboundedSender<Http3ReadEvent>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let reason = match read_h3_packets(recv, remote_endpoint, on_packet).await {
-            Ok(()) => format!(
+        let reason = match read_h3_packets(
+            recv,
+            connection_rev,
+            &active_config_rev,
+            remote_endpoint,
+            on_packet,
+        )
+        .await
+        {
+            Ok(true) => format!(
                 "control http3 read loop ended unexpectedly {}",
                 remote_endpoint.addr
             ),
-            Err(e) => format!(
-                "control http3 read failed {}: {:?}",
-                remote_endpoint.addr, e
-            ),
+            Ok(false) => {
+                // Connection was deliberately superseded (e.g. reset_connection);
+                // drop without triggering a spurious transport error.
+                return;
+            }
+            Err(e) => {
+                if active_config_rev.load(Ordering::Acquire) != connection_rev {
+                    return;
+                }
+                format!(
+                    "control http3 read failed {}: {:?}",
+                    remote_endpoint.addr, e
+                )
+            }
         };
+        if active_config_rev.load(Ordering::Acquire) != connection_rev {
+            return;
+        }
         let _ = read_event_sender.send(Http3ReadEvent::Closed {
             connection_id,
             reason,
         });
-    });
+    })
 }
 
 fn handle_read_event(
@@ -542,21 +586,58 @@ async fn connect(
     })
 }
 
+pub(crate) fn dispatch_h3_frames_if_current(
+    pending: &mut Vec<u8>,
+    connection_rev: u64,
+    active_config_rev: &AtomicU64,
+    remote_endpoint: TransportEndpoint,
+    on_packet: &PacketCallback,
+) -> anyhow::Result<bool> {
+    if active_config_rev.load(Ordering::Acquire) != connection_rev {
+        return Ok(false);
+    }
+    let mut superseded = false;
+    consume_pending_frames(pending, &mut |packet| {
+        if superseded || active_config_rev.load(Ordering::Acquire) != connection_rev {
+            superseded = true;
+            return;
+        }
+        on_packet(packet, remote_endpoint);
+    })?;
+    Ok(!superseded)
+}
+
 async fn read_h3_packets(
     mut recv: RequestStream<H3RecvStream, Bytes>,
+    connection_rev: u64,
+    active_config_rev: &AtomicU64,
     remote_endpoint: TransportEndpoint,
     on_packet: PacketCallback,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let mut pending = Vec::new();
     loop {
+        if active_config_rev.load(Ordering::Acquire) != connection_rev {
+            return Ok(false);
+        }
         let Some(mut chunk) = recv.recv_data().await? else {
-            return Ok(());
+            return Ok(true);
         };
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         pending.extend_from_slice(bytes.as_ref());
-        consume_pending_frames(&mut pending, &mut |packet| {
-            on_packet(packet, remote_endpoint)
-        })?;
+        if !dispatch_h3_frames_if_current(
+            &mut pending,
+            connection_rev,
+            active_config_rev,
+            remote_endpoint,
+            &on_packet,
+        )? {
+            log::debug!(
+                "dropping late control http3 frame from superseded connection rev={} (current={})",
+                connection_rev,
+                active_config_rev.load(Ordering::Acquire)
+            );
+            return Ok(false);
+        }
     }
 }
 

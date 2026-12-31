@@ -83,10 +83,22 @@ pub fn console_info(status: Info) {
         println!("Gateway channel: {}", style(status.gateway_channel).green());
     }
     println!("Virtual netmask: {}", style(status.virtual_netmask).green());
-    if status.connect_status.eq_ignore_ascii_case("Connected") {
-        println!("Control session: {}", style(status.connect_status).green());
-    } else {
-        println!("Control session: {}", style(status.connect_status).red());
+    match status.control_connection_state.as_deref() {
+        Some("dormant") => {
+            println!(
+                "Control session: {}",
+                style("Dormant (on_demand)").green()
+            );
+        }
+        Some("reconnecting") => {
+            println!("Control session: {}", style("Reconnecting").yellow());
+        }
+        _ if status.connect_status.eq_ignore_ascii_case("Connected") => {
+            println!("Control session: {}", style(status.connect_status).green());
+        }
+        _ => {
+            println!("Control session: {}", style(status.connect_status).red());
+        }
     }
     print_clock_status(
         status.clock_status.as_deref(),
