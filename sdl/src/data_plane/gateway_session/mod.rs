@@ -26,6 +26,7 @@ pub(crate) mod hrw;
 mod maintenance;
 mod registry;
 mod relay;
+pub use relay::SelectedRelayEndpoint;
 
 use registry::GatewaySessionRegistry;
 mod selection;

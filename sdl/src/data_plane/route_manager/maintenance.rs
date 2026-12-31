@@ -171,10 +171,20 @@ impl RouteManager {
             .next_deadline
             .into_iter()
             .chain(maintenance.pending.values().map(|pending| pending.deadline))
+            .chain(self.peer_probe_tracker.next_periodic_probe_expiry())
             .min()
     }
 
     fn maintain_routes_at(&self, now: Instant) {
+        for (peer_ip, endpoint, path_id, _expired_at) in self
+            .peer_probe_tracker
+            .drain_expired_periodic_probes_at(now)
+        {
+            if let Some(pid) = path_id {
+                self.route_table
+                    .record_periodic_probe_missed_at(peer_ip, endpoint, pid, now);
+            }
+        }
         let batch = self.collect_maintenance_at(now, self.stale_direct_timeout);
         let expired = self.apply_maintenance_batch_at(batch, now, self.stale_direct_timeout);
         if !expired.is_empty() {
@@ -763,5 +773,85 @@ mod tests {
         assert!(result.is_err());
         assert!(cancelled.is_ok());
         assert!(manager.start(StopManager::new(|| {}), device()).is_err());
+    }
+
+    #[test]
+    fn periodic_probe_ttl_expiry_resets_hysteresis_before_next_heartbeat() {
+        use crate::data_plane::route_state::RouteKind;
+        use crate::util::{MatchedPingProbe, ProbeKind, PING_PROBE_TTL};
+
+        let table = Arc::new(RouteTable::new(UseChannelType::Auto, false));
+        let manager = RouteManager::new_detached(table.clone());
+        let p = peer(7);
+        let ep_a = direct(3001).endpoint;
+        let ep_b = direct(3002).endpoint;
+        let t0 = Instant::now();
+
+        let (_, id_a) = table.discover_direct_path_at(p, Route::with_default_rt(ep_a, 1), t0);
+        let (_, id_b) = table.discover_direct_path_at(p, Route::with_default_rt(ep_b, 1), t0);
+        let snap = table.path_identity_snapshot(&p, &ep_a);
+        let g = snap.underlay_gen;
+        let s = snap.peer_session_id;
+
+        let mk = |us: u64, ts: Instant, id: Option<u64>| MatchedPingProbe {
+            raw_rtt_us: us,
+            sent_at: ts,
+            received_at: ts + Duration::from_micros(us),
+            kind: ProbeKind::Periodic,
+            underlay_gen: g,
+            peer_session_id: s,
+            path_id: id,
+        };
+        // Seed A (20ms winner) and B (4ms challenger).
+        table.apply_pong_sample_at(p, ep_a, RouteKind::P2p, 1, mk(20_000, t0, id_a), None);
+        table.apply_pong_sample_at(p, ep_b, RouteKind::P2p, 1, mk(4_000, t0, id_b), None);
+
+        // Two paired wins for B.
+        for r in 1..=2u64 {
+            let ts = t0 + Duration::from_secs(r * 10);
+            table.apply_pong_sample_at(p, ep_a, RouteKind::P2p, 1, mk(20_000, ts, id_a), None);
+            table.apply_pong_sample_at(p, ep_b, RouteKind::P2p, 1, mk(4_000, ts, id_b), None);
+        }
+
+        // Round 3: B sends a periodic probe at t0+25s that NEVER replies -> TTL expires at +15s!
+        let send_ts = t0 + Duration::from_secs(25);
+        let tok_b = manager
+            .peer_probe_tracker
+            .allocate_epoch_at(p, ep_b, ProbeKind::Periodic, g, s, id_b, send_ts)
+            .unwrap();
+        assert!(manager.peer_probe_tracker.register_ping_probe(tok_b, send_ts));
+        manager.peer_probe_tracker.confirm_ping_probe_sent(tok_b);
+
+        // Keep routes alive so only the periodic probe TTL fires at send_ts + PING_PROBE_TTL.
+        let exp_ts = send_ts + PING_PROBE_TTL;
+        table.update_read_time_at(&p, &ep_a, exp_ts);
+        table.update_read_time_at(&p, &ep_b, exp_ts);
+        // Simulate another peer's probe triggering normal cleanup_at() BEFORE
+        // maintenance runs: the expired periodic probe MUST NOT be swallowed!
+        if let Some(other_tok) = manager.peer_probe_tracker.allocate_epoch_at(
+            peer(99),
+            direct(3999).endpoint,
+            ProbeKind::Periodic,
+            g,
+            s,
+            Some(999),
+            exp_ts,
+        ) {
+            manager.peer_probe_tracker.release_ping_probe(other_tok);
+        }
+        manager.maintain_routes_at(exp_ts);
+
+        // One more paired win after TTL expiry must NOT switch (count was reset to 0 -> now 1).
+        let t_after = exp_ts + Duration::from_secs(1);
+        table.apply_pong_sample_at(p, ep_a, RouteKind::P2p, 1, mk(20_000, t_after, id_a), None);
+        table.apply_pong_sample_at(p, ep_b, RouteKind::P2p, 1, mk(4_000, t_after, id_b), None);
+        assert_eq!(
+            table
+                .select_direct_route_at(&p, STALE, t_after + Duration::from_millis(50))
+                .unwrap()
+                .route
+                .endpoint,
+            ep_a
+        );
     }
 }

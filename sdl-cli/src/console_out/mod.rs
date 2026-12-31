@@ -213,15 +213,30 @@ pub fn console_route_table(mut list: Vec<RouteItem>) {
         ("Metric".to_string(), Style::new()),
         ("Rt".to_string(), Style::new()),
         ("Interface".to_string(), Style::new()),
+        ("Path".to_string(), Style::new()),
+        ("Active".to_string(), Style::new()),
     ]);
     for item in list {
+        let path_col = item.path_class.unwrap_or_else(|| "-".to_string());
+        let active_col = match item.active {
+            Some(true) => "yes".to_string(),
+            Some(false) => String::new(),
+            None => "-".to_string(),
+        };
+        let style = if item.active == Some(true) {
+            Style::new().green()
+        } else {
+            Style::new().color256(102)
+        };
         out_list.push(vec![
-            (item.name, Style::new().green()),
-            (item.destination, Style::new().green()),
-            (item.next_hop, Style::new().green()),
-            (item.metric, Style::new().green()),
-            (item.rt, Style::new().green()),
-            (item.interface, Style::new().green()),
+            (item.name, style.clone()),
+            (item.destination, style.clone()),
+            (item.next_hop, style.clone()),
+            (item.metric, style.clone()),
+            (item.rt, style.clone()),
+            (item.interface, style.clone()),
+            (path_col, style.clone()),
+            (active_col, style),
         ]);
     }
 

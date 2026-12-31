@@ -97,6 +97,78 @@ impl GatewaySession {
         state.is_available(self.now_logical_ms())
     }
 
+    /// Pure read-only availability check that never mutates session state.
+    pub(super) fn is_relay_available_readonly(&self) -> bool {
+        if !self.active.load() {
+            return false;
+        }
+        let stream_gen = match &self.channel {
+            super::GatewayTransport::Https(channel) => Some(channel.connection_generation()),
+            super::GatewayTransport::Quic(channel) => Some(channel.connection_generation()),
+            super::GatewayTransport::Udp(_) => None,
+        };
+        let state = self.state.lock();
+        if let Some(gen) = stream_gen {
+            if gen == 0 || gen != state.authenticated_transport_generation {
+                return false;
+            }
+        }
+        state.is_available(self.now_logical_ms())
+    }
+
+    /// Pure read-only summary snapshot that never mutates stream auth state.
+    pub(super) fn summary_readonly(&self) -> GatewaySessionSummary {
+        let stream_gen = match &self.channel {
+            super::GatewayTransport::Https(channel) => Some(channel.connection_generation()),
+            super::GatewayTransport::Quic(channel) => Some(channel.connection_generation()),
+            super::GatewayTransport::Udp(_) => None,
+        };
+        let state = self.state.lock();
+        let now_ms = self.now_logical_ms();
+        let stream_ok = stream_gen
+            .is_none_or(|gen| gen != 0 && gen == state.authenticated_transport_generation);
+        let authenticated = stream_ok && state.is_available(now_ms);
+        let grant_phase = state.grant_phase(now_ms);
+        GatewaySessionSummary {
+            configured: true,
+            authenticated,
+            endpoint: Some(self.endpoint),
+            gateway_id: state.gateway_id.clone(),
+            channel_name: state.channel_name.clone(),
+            grant_state: grant_phase.grant_state(),
+            soft_refresh_after_unix_ms: state.soft_refresh_after_unix_ms(),
+            hard_expire_unix_ms: state.hard_expire_unix_ms(),
+            lease_expire_unix_ms: state.lease_expire_unix_ms,
+            grace_expire_unix_ms: state.grace_expire_unix_ms,
+            reauth_required: state.reauth_required,
+            last_gateway_error: state.last_gateway_error.clone(),
+            last_gateway_error_kind: state.last_gateway_error_kind,
+            last_gateway_error_unix_ms: state.last_gateway_error_unix_ms,
+            consecutive_gateway_errors: state.consecutive_gateway_errors,
+            rt_ms: if stream_ok { state.last_rtt_ms } else { None },
+            active: false,
+            grant_phase,
+            consecutive_send_failures: state.consecutive_send_failures,
+            relay_health: if authenticated {
+                state.relay_health(now_ms)
+            } else {
+                GatewayRelayHealth::Unknown
+            },
+            last_probe_unix_ms: state.last_probe_reply_unix_ms,
+            last_probe_rtt_ms: state.last_probe_rtt_ms,
+            consecutive_probe_failures: state.consecutive_probe_failures,
+            relay_send_failures_total: self.stats.gateway_send_failures_total(),
+        }
+    }
+
+    pub(super) fn transport_protocol(&self) -> crate::transport::ConnectProtocol {
+        match &self.channel {
+            super::GatewayTransport::Udp(_) => crate::transport::ConnectProtocol::UDP,
+            super::GatewayTransport::Quic(_) => crate::transport::ConnectProtocol::QUIC,
+            super::GatewayTransport::Https(_) => crate::transport::ConnectProtocol::WSS,
+        }
+    }
+
     pub(super) fn record_send_failure(&self, kind: io::ErrorKind) -> bool {
         let mut state = self.state.lock();
         state.record_gateway_error(

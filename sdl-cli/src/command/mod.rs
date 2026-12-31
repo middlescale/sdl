@@ -127,7 +127,7 @@ fn data_plane_status(
 const TRAFFIC_RATE_WINDOW_SECS: usize = 5;
 
 pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
-    let route_table = vnt.route_states();
+    let route_entries = vnt.route_view_snapshot();
     let current_device = vnt.current_device();
     let server_addr = vnt.config().server_address_str.clone();
     let gateway_summary = vnt.gateway_session_summary();
@@ -136,21 +136,23 @@ pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
         .into_iter()
         .map(|peer| (peer.virtual_ip(), peer.name().to_string()))
         .collect();
-    let mut route_list = Vec::with_capacity(route_table.len());
+    let mut route_list = Vec::with_capacity(route_entries.len());
     let mut has_gateway_route = false;
-    for (destination, routes) in route_table {
+    for entry in route_entries {
+        let destination = entry.peer_ip;
         if current_device.is_control_vip(&destination) {
             continue;
         }
-        if destination == current_device.virtual_gateway {
+        let is_gateway_row = destination == current_device.virtual_gateway;
+        if is_gateway_row {
             has_gateway_route = true;
         }
-        for route in routes {
+        for route in entry.routes {
             let next_hop = vnt
                 .peer_for_endpoint(&route.endpoint)
                 .map_or(String::new(), |v| v.to_string());
             let metric = route.metric.to_string();
-            let rt = if destination == current_device.virtual_gateway {
+            let rt = if is_gateway_row {
                 gateway_probe_rt(&gateway_summary)
             } else if route.rt < 0 {
                 "".to_string()
@@ -176,8 +178,63 @@ pub fn command_route(vnt: &Sdl) -> Vec<RouteItem> {
                 metric,
                 rt,
                 interface,
+                path_class: Some(route.path_class.as_str().to_string()),
+                active: if is_gateway_row {
+                    None
+                } else {
+                    Some(route.active)
+                },
+                rtt_last_us: if is_gateway_row {
+                    None
+                } else {
+                    route.rtt_last_us
+                },
+                srtt_us: if is_gateway_row {
+                    None
+                } else {
+                    route.srtt_us
+                },
+                sample_age_ms: if is_gateway_row {
+                    None
+                } else {
+                    route.sample_age_ms
+                },
+                selection_reason: if is_gateway_row {
+                    None
+                } else {
+                    route
+                        .selection_reason
+                        .map(|reason| reason.as_str().to_string())
+                },
             };
             route_list.push(item);
+        }
+        if let Some(relay) = entry.active_relay {
+            let channel = if relay.channel_name.is_empty() {
+                match relay.endpoint.protocol {
+                    ConnectProtocol::UDP => "udp".to_string(),
+                    ConnectProtocol::TCP => "tcp".to_string(),
+                    ConnectProtocol::QUIC => "quic".to_string(),
+                    ConnectProtocol::WS => "ws".to_string(),
+                    ConnectProtocol::WSS => "wss".to_string(),
+                }
+            } else {
+                relay.channel_name
+            };
+            route_list.push(RouteItem {
+                name: route_name(destination, current_device.virtual_gateway, &peer_names),
+                destination: destination.to_string(),
+                next_hop: current_device.virtual_gateway.to_string(),
+                metric: "2".to_string(),
+                rt: "-".to_string(),
+                interface: format!("{}@{}", channel, relay.endpoint.addr),
+                path_class: Some("gateway-relay".to_string()),
+                active: Some(true),
+                rtt_last_us: None,
+                srtt_us: None,
+                sample_age_ms: None,
+                selection_reason: Some("gateway_relay".to_string()),
+            });
         }
     }
     if !has_gateway_route
@@ -215,6 +272,12 @@ fn build_gateway_route_item(
             fallback_addr,
             server_addr,
         ),
+        path_class: Some("gateway-relay".to_string()),
+        active: None,
+        rtt_last_us: None,
+        srtt_us: None,
+        sample_age_ms: None,
+        selection_reason: None,
     }
 }
 

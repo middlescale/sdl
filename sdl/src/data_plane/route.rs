@@ -1,5 +1,7 @@
-use super::route_state::RouteKind;
-use crate::transport::TransportEndpoint;
+use std::net::IpAddr;
+
+use super::route_state::{PathClass, RouteKind};
+use crate::transport::{ConnectProtocol, TransportEndpoint};
 
 #[derive(Copy, Clone, Debug)]
 pub struct Route {
@@ -8,9 +10,34 @@ pub struct Route {
     pub metric: u8,
     pub rt: i64,
     pub loss_rate: Option<f32>,
+    pub rtt_last_us: Option<u64>,
+    pub srtt_us: Option<u64>,
+    pub sample_age_ms: Option<u64>,
+    pub path_class: PathClass,
 }
 
 pub(crate) const DEFAULT_RT: i64 = 9999;
+
+/// Deterministic total ordering key for endpoints so tie-breaking never
+/// depends on HashMap iteration or Pong arrival order.
+pub(crate) fn canonical_endpoint_key(endpoint: TransportEndpoint) -> (u8, u8, [u8; 16], u16) {
+    let proto_rank = match endpoint.protocol {
+        ConnectProtocol::UDP => 0,
+        ConnectProtocol::TCP => 1,
+        ConnectProtocol::QUIC => 2,
+        ConnectProtocol::WS => 3,
+        ConnectProtocol::WSS => 4,
+    };
+    let (family_rank, ip_bytes) = match endpoint.addr.ip() {
+        IpAddr::V4(v4) => {
+            let mut buf = [0u8; 16];
+            buf[..4].copy_from_slice(&v4.octets());
+            (0u8, buf)
+        }
+        IpAddr::V6(v6) => (1u8, v6.octets()),
+    };
+    (proto_rank, family_rank, ip_bytes, endpoint.addr.port())
+}
 
 impl Route {
     pub fn new(endpoint: TransportEndpoint, metric: u8, rt: i64) -> Self {
@@ -29,12 +56,26 @@ impl Route {
         } else {
             metric
         };
+        let measured_us = if rt >= 0 && rt != DEFAULT_RT {
+            Some((rt as u64).saturating_mul(1000))
+        } else {
+            None
+        };
+        let path_class = if kind == RouteKind::GatewayRelay {
+            PathClass::GatewayRelay
+        } else {
+            PathClass::Unknown
+        };
         Self {
             endpoint,
             kind,
             metric,
             rt,
             loss_rate: None,
+            rtt_last_us: measured_us,
+            srtt_us: measured_us,
+            sample_age_ms: None,
+            path_class,
         }
     }
 
@@ -52,7 +93,7 @@ impl Route {
     }
 
     pub fn has_measured_rt(&self) -> bool {
-        self.rt >= 0 && self.rt != DEFAULT_RT
+        self.rt >= 0 && self.rt != DEFAULT_RT && self.srtt_us.is_some()
     }
 
     pub fn is_udp(&self) -> bool {
@@ -78,6 +119,8 @@ mod tests {
         assert_eq!(route.endpoint, endpoint);
         assert_eq!(route.metric, 1);
         assert_eq!(route.rt, 42);
+        assert_eq!(route.rtt_last_us, Some(42_000));
+        assert_eq!(route.srtt_us, Some(42_000));
         assert!(route.is_p2p());
         assert!(route.is_udp());
         assert!(route.has_measured_rt());
@@ -91,6 +134,7 @@ mod tests {
         let relay = Route::with_kind(endpoint, RouteKind::GatewayRelay, 1, 42);
         assert!(!relay.is_p2p());
         assert_eq!(relay.metric, 2);
+        assert_eq!(relay.path_class, PathClass::GatewayRelay);
         assert!(Route::with_kind(endpoint, RouteKind::P2p, 2, 42).is_p2p());
     }
 
@@ -101,6 +145,8 @@ mod tests {
 
         assert_eq!(route.endpoint, endpoint);
         assert_eq!(route.rt, DEFAULT_RT);
+        assert_eq!(route.rtt_last_us, None);
+        assert_eq!(route.srtt_us, None);
         assert!(!route.has_measured_rt());
         assert!(!route.is_p2p());
         assert!(!route.is_udp());

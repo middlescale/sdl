@@ -19,6 +19,22 @@ use super::{
     PEER_INGRESS_GATEWAY_TTL, PEER_RELAY_PROBE_INTERVAL_MS,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedRelayEndpoint {
+    pub endpoint: TransportEndpoint,
+    pub gateway_id: String,
+    pub channel_name: String,
+}
+
+fn selected_relay_from_session(session: &GatewaySession) -> SelectedRelayEndpoint {
+    let summary = session.summary_readonly();
+    SelectedRelayEndpoint {
+        endpoint: TransportEndpoint::new(session.transport_protocol(), session.endpoint),
+        gateway_id: summary.gateway_id,
+        channel_name: summary.channel_name,
+    }
+}
+
 pub(super) struct RendezvousMaintenancePlan {
     pub(super) allowed_endpoints: Option<HashSet<SocketAddr>>,
     pub(super) probe_notifications: Vec<(Ipv4Addr, SocketAddr)>,
@@ -67,6 +83,60 @@ impl GatewaySessions {
     pub(super) fn peer_ingress_session(&self, peer: &PeerIdentity) -> Option<GatewaySession> {
         self.peer_ingress_gateway(peer)
             .and_then(|endpoint| self.relay_session_at(endpoint))
+    }
+
+    /// Pure read-only selection of the preferred relay endpoint for ordinary
+    /// unicast traffic to `peer` at `now`.
+    ///
+    /// Order:
+    /// 1. Manual pinned gateway (if set; never bypassed when unavailable).
+    /// 2. Unexpired (`expires_at > now`) & relay-available peer ingress gateway
+    ///    (expired entries are treated as absent WITHOUT deleting them).
+    /// 3. First relay-available regular candidate in standard health order.
+    ///
+    /// Never refreshes selection, advances switch cooldown, sends probes,
+    /// deletes expired ingress entries, or mutates statistics.
+    pub fn select_relay_endpoint_for_peer(
+        &self,
+        peer: Option<&PeerIdentity>,
+        now: Instant,
+    ) -> Option<SelectedRelayEndpoint> {
+        let snapshot = self.session_snapshot();
+        if let Some(manual_ep) = snapshot.manual_endpoint {
+            let session = snapshot.sessions.iter().find(|s| s.endpoint == manual_ep)?;
+            if !session.is_relay_available_readonly() {
+                return None;
+            }
+            return Some(selected_relay_from_session(session));
+        }
+
+        let ingress_ep = peer.and_then(|peer| {
+            let guard = self.peer_ingress_gateways.lock();
+            guard
+                .get(peer)
+                .filter(|ingress| ingress.expires_at > now)
+                .map(|ingress| ingress.endpoint)
+        });
+        if let Some(ep) = ingress_ep {
+            if let Some(session) = snapshot.sessions.iter().find(|s| s.endpoint == ep) {
+                if session.is_relay_available_readonly() {
+                    return Some(selected_relay_from_session(session));
+                }
+            }
+        }
+
+        let mut candidates: Vec<(&GatewaySession, super::GatewaySessionSummary)> = snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.is_relay_available_readonly())
+            .map(|s| (s, s.summary_readonly()))
+            .collect();
+        candidates.sort_by_key(|(_, summary)| {
+            super::selection::gateway_summary_order_key(summary, snapshot.active_endpoint)
+        });
+        candidates
+            .first()
+            .map(|(session, _)| selected_relay_from_session(session))
     }
 
     pub fn send_relay_to<B: AsRef<[u8]>>(
@@ -896,5 +966,100 @@ mod tests {
             pinned_udp_sink.recv_from(&mut buf).is_err(),
             "unauthenticated pinned UDP should not receive packets while reconnecting"
         );
+    }
+
+    #[test]
+    fn select_relay_endpoint_readonly_does_not_delete_expired_ingress_and_respects_manual_pin() {
+        let g1_sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let g1_addr = g1_sink.local_addr().unwrap();
+        let g2_sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let g2_addr = g2_sink.local_addr().unwrap();
+
+        let sessions = GatewaySessions::default();
+        let now_ms = crate::handle::now_time() as i64;
+        let make_udp = |gw_id: &str, addr: std::net::SocketAddr, rtt: i64| {
+            let grant = GatewayAccessGrant {
+                session_id: 9,
+                gateway_id: gw_id.into(),
+                ..Default::default()
+            };
+            let channel_meta = GatewayChannel {
+                kind: EnumOrUnknown::new(GatewayChannelKind::GATEWAY_CHANNEL_UDP),
+                addr: format!("udp://{addr}"),
+                udp_public_key: [9; 32].to_vec(),
+                udp_key_id: "key-1".into(),
+                ..Default::default()
+            };
+            let session = GatewaySession::new_udp(
+                addr,
+                &grant,
+                &channel_meta,
+                DataPlaneStats::new(false),
+            )
+            .expect("create udp session");
+            session.active.store(true);
+            {
+                let mut st = session.state.lock();
+                st.gateway_id = gw_id.into();
+                st.channel_name = "udp".into();
+                st.authenticated = true;
+                st.hard_expire_unix_ms = now_ms + 90_000;
+                st.lease_expire_unix_ms = now_ms + 60_000;
+                st.grace_expire_unix_ms = now_ms + 90_000;
+                st.last_rtt_ms = Some(rtt);
+                st.last_probe_reply_unix_ms = now_ms;
+            }
+            session
+        };
+        let s1 = make_udp("gw-1", g1_addr, 30);
+        let s2 = make_udp("gw-2", g2_addr, 10);
+        {
+            let mut reg = sessions.registry.lock();
+            reg.install_session(s1.clone());
+            reg.install_session(s2.clone());
+            reg.refresh_selection();
+        }
+
+        let peer = PeerIdentity::from_device_public_key(b"peer-a");
+        let now = Instant::now();
+        // Insert an already-expired ingress pointing at gw-1.
+        sessions.peer_ingress_gateways.lock().insert(
+            peer.clone(),
+            PeerIngressGateway {
+                endpoint: g1_addr,
+                expires_at: now - Duration::from_secs(1),
+            },
+        );
+
+        // Repeated pure-read queries must treat expired ingress as absent
+        // (falling back to healthy regular candidate gw-2) WITHOUT deleting the entry!
+        for _ in 0..3 {
+            let selected = sessions
+                .select_relay_endpoint_for_peer(Some(&peer), now)
+                .expect("regular fallback selected");
+            assert_eq!(selected.endpoint.addr, g2_addr);
+        }
+        assert!(
+            sessions.peer_ingress_gateways.lock().contains_key(&peer),
+            "pure read must not delete expired ingress entry"
+        );
+
+        // Valid unexpired ingress pointing at gw-1 takes precedence over regular gw-2.
+        sessions.peer_ingress_gateways.lock().insert(
+            peer.clone(),
+            PeerIngressGateway {
+                endpoint: g1_addr,
+                expires_at: now + Duration::from_secs(30),
+            },
+        );
+        let selected_ingress = sessions
+            .select_relay_endpoint_for_peer(Some(&peer), now)
+            .expect("ingress selected");
+        assert_eq!(selected_ingress.endpoint.addr, g1_addr);
+
+        // Manual pin to gw-1 when gw-1 is unavailable must return None (never bypass pin!).
+        s1.state.lock().authenticated = false;
+        sessions.set_manual_endpoint(Some(g1_addr)).unwrap();
+        assert_eq!(sessions.select_relay_endpoint_for_peer(Some(&peer), now), None);
     }
 }

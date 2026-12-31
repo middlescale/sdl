@@ -319,6 +319,7 @@ impl ClientPacketHandler {
         endpoint: TransportEndpoint,
         current_device: &CurrentDeviceInfo,
         ingress: PacketIngress,
+        recv_at: std::time::Instant,
     ) -> anyhow::Result<()> {
         let source = net_packet.source();
         // Phase 2 restricted peer handshake entry (§6.2 & §6.3):
@@ -416,7 +417,7 @@ impl ClientPacketHandler {
             Protocol::Service => {}
             Protocol::Error => {}
             Protocol::Control => {
-                self.control(current_device, net_packet, endpoint)?;
+                self.control(current_device, net_packet, endpoint, recv_at)?;
             }
             Protocol::IpTurn => {
                 self.activate_peer_for_payload(source);
@@ -717,6 +718,7 @@ impl ClientPacketHandler {
         current_device: &CurrentDeviceInfo,
         mut net_packet: NetPacket<&mut [u8]>,
         endpoint: TransportEndpoint,
+        recv_at: std::time::Instant,
     ) -> anyhow::Result<()> {
         let metric = net_packet.origin_ttl() - net_packet.ttl() + 1;
         let source = net_packet.source();
@@ -797,26 +799,41 @@ impl ClientPacketHandler {
                 {
                     return Ok(());
                 }
-                let current_time = crate::handle::now_time() as u16;
-                if current_time < pong_packet.time() {
+                let snap = self
+                    .runtime
+                    .routes()
+                    .path_identity_snapshot(&source, &endpoint);
+                let Some(matched) = self
+                    .runtime
+                    .state
+                    .peers
+                    .probe_tracker
+                    .match_ping_response_at(
+                        source,
+                        endpoint,
+                        pong_packet.epoch(),
+                        recv_at,
+                        snap.underlay_gen,
+                        snap.peer_session_id,
+                        snap.path_id,
+                    )
+                else {
                     return Ok(());
-                }
-                if !self.runtime.state.peers.probe_tracker.match_ping_response(
-                    source,
-                    endpoint,
-                    pong_packet.epoch(),
-                ) {
-                    return Ok(());
-                }
-                let rt = (current_time - pong_packet.time()) as i64;
+                };
                 let loss_rate = self
                     .runtime
                     .state
                     .peers
                     .probe_tracker
                     .ping_loss_rate(source, endpoint);
-                let route = Route::with_kind(endpoint, kind, metric, rt).with_loss_rate(loss_rate);
-                self.runtime.routes().add_path(source, route);
+                self.runtime.routes().apply_pong_sample(
+                    source,
+                    endpoint,
+                    kind,
+                    metric,
+                    matched,
+                    loss_rate,
+                );
             }
             ControlPacket::PunchRequest => {
                 log::info!("PunchRequest={:?},source={}", endpoint, source);
@@ -1358,6 +1375,7 @@ mod tests {
                 TransportEndpoint::new(ConnectProtocol::UDP, gw_addr),
                 &current_device,
                 PacketIngress::Gateway,
+                std::time::Instant::now(),
             )
             .unwrap();
 
@@ -1369,6 +1387,131 @@ mod tests {
             RendezvousPeerStatus::Discovering,
             "unauthenticated PeerHandshakeInit must NOT stop rendezvous discovery"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pong_with_wrapped_16bit_wire_time_uses_monotonic_rtt_and_is_not_dropped() {
+        use crate::cipher::Cipher;
+        use crate::core::{PeerInfo, PeerTable};
+        use crate::protocol::body::ENCRYPTION_RESERVED;
+        use crate::protocol::MAX_TTL;
+        use crate::transport::ConnectProtocol;
+        use crate::util::ProbeKind;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-pong-wrap-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let server_handler = super::super::server::device_list::tests::build_test_handler(
+            "dev-local",
+            vec![0x11u8; 32],
+            &dir,
+            super::super::server::device_list::tests::TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+        let runtime = server_handler.runtime_for_test();
+        let client_handler = ClientPacketHandler::new(runtime.clone(), runtime.state.tun.writer());
+        let current_device = CurrentDeviceInfo::new(
+            Ipv4Addr::new(10, 26, 0, 2),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(10, 26, 0, 1),
+        );
+        let peer_vip = Ipv4Addr::new(10, 26, 0, 9);
+        let peer_ep = TransportEndpoint::new(
+            ConnectProtocol::UDP,
+            "192.168.10.9:29873".parse().unwrap(),
+        );
+        let peer_info = PeerInfo::new(
+            peer_vip,
+            "peer-9".into(),
+            0,
+            "dev-peer-9".into(),
+            vec![0x22u8; 32],
+            vec![],
+            crate::proto::message::ChannelMode::CHANNEL_MODE_AUTO,
+            false,
+            false,
+            false,
+        );
+        let peer_id = peer_info.identity();
+        *runtime.state.peers.table.write() =
+            PeerTable::new(1, std::collections::HashMap::from([(peer_vip, peer_info)]));
+        let cipher = Cipher::new_key([0x33u8; 32]).unwrap();
+        runtime
+            .state
+            .peers
+            .crypto
+            .install_peer_session_cipher_with_deadline(peer_id, cipher.clone(), None);
+
+        // Register a candidate direct probe at t0.
+        let t0 = Instant::now();
+        let snap = runtime.routes().path_identity_snapshot(&peer_vip, &peer_ep);
+        let tok = runtime
+            .state
+            .peers
+            .probe_tracker
+            .allocate_epoch_at(
+                peer_vip,
+                peer_ep,
+                ProbeKind::Immediate,
+                snap.underlay_gen,
+                snap.peer_session_id,
+                snap.path_id,
+                t0,
+            )
+            .unwrap();
+        assert!(runtime.state.peers.probe_tracker.register_ping_probe(tok, t0));
+        runtime
+            .state
+            .peers
+            .probe_tracker
+            .confirm_ping_probe_sent(tok);
+
+        // Build an encrypted Pong whose wire `time` field is 65535 (wrapped relative to current u16 ms!).
+        let mut pkt_buf = vec![0u8; crate::protocol::HEAD_LEN + 4 + ENCRYPTION_RESERVED];
+        let mut extend_buf = vec![0u8; 128];
+        let mut pkt = NetPacket::new_encrypt(pkt_buf.as_mut_slice()).unwrap();
+        pkt.set_default_version();
+        pkt.set_protocol(Protocol::Control);
+        pkt.set_transport_protocol(control_packet::Protocol::Pong.into());
+        pkt.set_initial_ttl(MAX_TTL);
+        pkt.set_source(peer_vip);
+        pkt.set_destination(current_device.virtual_ip);
+        {
+            let mut pong = control_packet::PongPacket::new(pkt.payload_mut()).unwrap();
+            pong.set_time(u16::MAX);
+            pong.set_epoch(tok.epoch);
+        }
+        cipher.encrypt_ipv4(&mut pkt).unwrap();
+        let extend = NetPacket::new(extend_buf.as_mut_slice()).unwrap();
+
+        let recv_at = t0 + Duration::from_micros(13_500);
+        client_handler
+            .handle(
+                pkt,
+                extend,
+                peer_ep,
+                &current_device,
+                PacketIngress::DirectUdp,
+                recv_at,
+            )
+            .unwrap();
+
+        let route = runtime
+            .routes()
+            .measured_direct_route(&peer_vip)
+            .expect("wrapped-time Pong must be accepted and produce a measured direct route");
+        assert_eq!(route.endpoint, peer_ep);
+        assert_eq!(route.rtt_last_us, Some(13_500));
+        assert_eq!(route.srtt_us, Some(13_500));
+        assert_eq!(route.rt, 13);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

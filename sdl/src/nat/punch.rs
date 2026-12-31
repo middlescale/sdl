@@ -339,10 +339,7 @@ impl Punch {
         if should_cancel() {
             return Ok(false);
         }
-        if self.route_manager.has_enough_direct_paths(&id) {
-            log::info!("已打洞成功,无需打洞:{:?}", id);
-            return Ok(false);
-        }
+        let already_has_direct = self.route_manager.has_enough_direct_paths(&id);
         let device_info = self.current_device.load();
         let mut sent = false;
 
@@ -358,6 +355,9 @@ impl Punch {
         if !self.punch_model.use_udp() || !nat_info.punch_model.use_udp() {
             return Ok(false);
         }
+        // Even when a direct path already exists (e.g. Routed while LAN just
+        // recovered or arrived in a simultaneous punch), still probe any
+        // newly advertised explicit endpoint that is not yet in route_manager.
         for addr in ordered_punch_probe_endpoints(&nat_info, self.punch_model, nat_info.punch_model)
         {
             if should_cancel() {
@@ -366,11 +366,28 @@ impl Punch {
             if self.nat_test.is_local_address(false, addr) {
                 continue;
             }
+            if already_has_direct
+                && self.route_manager.has_direct_path(
+                    &id,
+                    &crate::transport::TransportEndpoint::new(
+                        crate::transport::ConnectProtocol::UDP,
+                        addr,
+                    ),
+                )
+            {
+                continue;
+            }
             self.peer_probe_tracker.record_punch_probe(id, addr);
             sent = true;
             let rs = self.udp_channel.send_to(buf, addr);
             log::info!("发送到打洞地址:{:?},rs={:?} {}", addr, rs, id);
             thread::sleep(Duration::from_millis(3));
+        }
+        if self.route_manager.has_enough_direct_paths(&id) {
+            if !sent {
+                log::info!("已打洞成功,无需打洞:{:?}", id);
+            }
+            return Ok(sent);
         }
         if should_cancel() || !self.punch_model.use_ipv4() || !nat_info.punch_model.use_ipv4() {
             return Ok(sent);
@@ -692,5 +709,90 @@ mod tests {
                 SocketAddr::V4(SocketAddrV4::new(public_ip, 50002)),
             ]
         );
+    }
+
+    #[test]
+    fn punch_probes_missing_lan_candidate_when_routed_path_already_exists() {
+        use std::sync::Arc;
+        use crossbeam_utils::atomic::AtomicCell;
+        use crate::core::Config;
+        use crate::data_plane::route::Route;
+        use crate::data_plane::route_manager::RouteManager;
+        use crate::data_plane::route_table::RouteTable;
+        use crate::data_plane::stats::DataPlaneStats;
+        use crate::data_plane::use_channel_type::UseChannelType;
+        use crate::nat::NatTest;
+        use crate::transport::udp_channel::UdpChannel;
+        use crate::transport::{ConnectProtocol, TransportEndpoint};
+        use crate::util::PeerProbeTracker;
+
+        let config = Config::with_defaults(
+            "dev-punch-mp".into(),
+            "sales.ms.net".into(),
+            "https://127.0.0.1:4242/control".into(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let udp_channel = UdpChannel::bind(&config, DataPlaneStats::new(false)).unwrap();
+        let local_port = udp_channel.local_udp_port().unwrap();
+        let nat_test = NatTest::new(
+            vec![],
+            config.local_interface,
+            udp_channel.clone(),
+            Some(Ipv4Addr::new(10, 99, 10, 11)),
+            None,
+            vec![local_port],
+            false,
+            PunchModel::IPv4Udp,
+        );
+        let peer_ip = Ipv4Addr::new(10, 26, 0, 2);
+        let current_device = Arc::new(AtomicCell::new(super::CurrentDeviceInfo::new(
+            Ipv4Addr::new(10, 26, 0, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(10, 26, 0, 1),
+        )));
+        let probe_tracker = Arc::new(PeerProbeTracker::new(64));
+        let table = Arc::new(RouteTable::new(UseChannelType::Auto, false));
+        let route_manager = RouteManager::new_detached(table);
+
+        let routed_addr: SocketAddr = "198.16.242.12:29873".parse().unwrap();
+        let lan_addr: SocketAddr = "10.99.10.12:29873".parse().unwrap();
+        // Peer already has an active Routed path.
+        route_manager.add_path_if_absent(
+            peer_ip,
+            Route::with_default_rt(TransportEndpoint::new(ConnectProtocol::UDP, routed_addr), 1),
+        );
+
+        let mut punch = super::Punch::new(
+            udp_channel,
+            route_manager,
+            PunchModel::IPv4Udp,
+            nat_test,
+            current_device,
+            probe_tracker.clone(),
+        );
+        // Peer advertises both LAN and Routed (even as Symmetric NAT).
+        let peer_nat = NatInfo::new(
+            vec![Ipv4Addr::new(198, 16, 242, 12)],
+            vec![29873],
+            vec![routed_addr],
+            10,
+            Some(Ipv4Addr::new(10, 99, 10, 12)),
+            None,
+            vec![29873],
+            NatType::Symmetric,
+            PunchModel::IPv4Udp,
+        );
+
+        let sent = punch
+            .punch_cancellable(&[1, 2, 3, 4], peer_ip, peer_nat, 0, &|| false)
+            .unwrap();
+        assert!(sent, "missing LAN endpoint must still be probed");
+        // LAN probe was recorded, existing Routed endpoint was skipped (not re-probed),
+        // and Symmetric random spraying was NOT triggered.
+        assert!(probe_tracker.match_punch_response(peer_ip, lan_addr));
+        assert!(!probe_tracker.match_punch_response(peer_ip, routed_addr));
     }
 }
