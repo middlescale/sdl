@@ -715,7 +715,11 @@ mod tests {
         assert_eq!(control_session.try_send_handshake_at(t0).unwrap(), Some(1));
         let rev_a = config_rev.load(Ordering::Acquire);
         match rx.try_recv().expect("Handshake A command") {
-            Http3Command::Send(bytes) => {
+            Http3Command::Send {
+                config_rev: cmd_rev,
+                data: bytes,
+            } => {
+                assert_eq!(cmd_rev, rev_a);
                 let pkt = NetPacket::new(bytes).expect("valid net packet");
                 assert_eq!(pkt.protocol(), Protocol::Service);
                 assert_eq!(
@@ -723,7 +727,7 @@ mod tests {
                     Into::<u8>::into(service_packet::Protocol::HandshakeRequest)
                 );
             }
-            Http3Command::Close => panic!("unexpected Close before Handshake A"),
+            Http3Command::Close { .. } => panic!("unexpected Close before Handshake A"),
         }
 
         // 2. Handshake A times out -> must reset connection (bump config_rev and queue Close)
@@ -737,11 +741,15 @@ mod tests {
         let rev_b = config_rev.load(Ordering::Acquire);
         assert_eq!(rev_b, rev_a + 1);
         assert!(
-            matches!(rx.try_recv(), Ok(Http3Command::Close)),
+            matches!(rx.try_recv(), Ok(Http3Command::Close { config_rev }) if config_rev == rev_b),
             "timeout retry must queue Close before Handshake B"
         );
         match rx.try_recv().expect("Handshake B command") {
-            Http3Command::Send(bytes) => {
+            Http3Command::Send {
+                config_rev: cmd_rev,
+                data: bytes,
+            } => {
+                assert_eq!(cmd_rev, rev_b);
                 let pkt = NetPacket::new(bytes).expect("valid net packet");
                 assert_eq!(pkt.protocol(), Protocol::Service);
                 assert_eq!(
@@ -749,7 +757,7 @@ mod tests {
                     Into::<u8>::into(service_packet::Protocol::HandshakeRequest)
                 );
             }
-            Http3Command::Close => panic!("expected Handshake B Send after Close"),
+            Http3Command::Close { .. } => panic!("expected Handshake B Send after Close"),
         }
         assert!(rx.try_recv().is_err(), "no extra commands expected");
 
@@ -805,8 +813,14 @@ mod tests {
         assert!(control_session.manifest_authority_negotiated());
 
         let reg_bytes = match rx.try_recv().expect("RegistrationRequest after Handshake B") {
-            Http3Command::Send(bytes) => bytes,
-            Http3Command::Close => panic!("unexpected Close instead of RegistrationRequest"),
+            Http3Command::Send {
+                config_rev: cmd_rev,
+                data: bytes,
+            } => {
+                assert_eq!(cmd_rev, rev_b);
+                bytes
+            }
+            Http3Command::Close { .. } => panic!("unexpected Close instead of RegistrationRequest"),
         };
         let reg_pkt = NetPacket::new(reg_bytes).expect("registration net packet");
         assert_eq!(reg_pkt.protocol(), Protocol::Service);
@@ -1039,7 +1053,7 @@ mod tests {
 
         // Verify zero duplicate HandshakeRequest packets were enqueued during or after registration.
         while let Ok(cmd) = rx.try_recv() {
-            if let Http3Command::Send(bytes) = cmd {
+            if let Http3Command::Send { data: bytes, .. } = cmd {
                 let pkt = NetPacket::new(bytes).expect("queued packet");
                 assert!(
                     !(pkt.protocol() == Protocol::Service
