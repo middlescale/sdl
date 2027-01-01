@@ -230,6 +230,19 @@ async fn run_http3_worker(
                             let name = server_name.lock().clone();
                             match connect(addr, &name, &request_uri).await {
                                 Ok(connection) => {
+                                    if !is_connection_revision_current(
+                                        current_rev,
+                                        addr,
+                                        &config_rev,
+                                        &server_addr,
+                                    ) {
+                                        log::debug!(
+                                            "discarding control http3 connection superseded during connect rev={}",
+                                            current_rev
+                                        );
+                                        connection.endpoint.close(0u32.into(), &[]);
+                                        continue;
+                                    }
                                     active = Some(register_active_connection(
                                         connection,
                                         current_rev,
@@ -241,7 +254,9 @@ async fn run_http3_worker(
                                 }
                                 Err(e) => {
                                     log::warn!("control http3 connect failed {}: {:?}", addr, e);
-                                    report_transport_failure(
+                                    handle_send_failure(
+                                        current_rev,
+                                        &config_rev,
                                         &mut receiver,
                                         &on_transport_error,
                                         format!("control http3 connect failed {}: {:?}", addr, e),
@@ -262,71 +277,20 @@ async fn run_http3_worker(
                             if let Some(connection) = active.take() {
                                 connection.close();
                             }
-                            let name = server_name.lock().clone();
-                            match connect(addr, &name, &request_uri).await {
-                                Ok(connection) => {
-                                    let Http3ClientConnection {
-                                        addr,
-                                        endpoint,
-                                        request_sender,
-                                        mut send,
-                                        recv,
-                                        remote_endpoint,
-                                    } = connection;
-                                    let connection_id = next_connection_id;
-                                    next_connection_id = next_connection_id.wrapping_add(1);
-                                    let reader_task = spawn_h3_reader(
-                                        connection_id,
-                                        current_rev,
-                                        config_rev.clone(),
-                                        recv,
-                                        remote_endpoint,
-                                        on_packet.clone(),
-                                        read_event_sender.clone(),
-                                    );
-                                    if let Err(e) = send_h3_data(
-                                        &mut send,
-                                        Bytes::from(frame_packet(&data)),
-                                    )
-                                    .await
-                                    {
-                                        log::warn!("control http3 resend failed {}: {:?}", addr, e);
-                                        reader_task.abort();
-                                        report_transport_failure(
-                                            &mut receiver,
-                                            &on_transport_error,
-                                            format!(
-                                                "control http3 resend failed {}: {:?}",
-                                                addr, e
-                                            ),
-                                            addr,
-                                        );
-                                        endpoint.close(0u32.into(), &[]);
-                                    } else {
-                                        active = Some(ActiveConnection {
-                                            connection_id,
-                                            addr,
-                                            config_rev: current_rev,
-                                            endpoint,
-                                            _request_sender: request_sender,
-                                            send,
-                                            reader_task,
-                                        });
-                                    }
-                                }
-                                Err(e) => {
-                                    log::warn!("control http3 reconnect failed {}: {:?}", addr, e);
-                                    report_transport_failure(
-                                        &mut receiver,
-                                        &on_transport_error,
-                                        format!(
-                                            "control http3 reconnect failed {}: {:?}",
-                                            addr, e
-                                        ),
-                                        addr,
-                                    );
-                                }
-                            }
+                            // Never silently reconnect and replay an application frame on a brand
+                            // new HTTP/3 Control stream: Control tracks handshake nonce and
+                            // registration state per stream, so replaying DNSQuery/ClientStatusInfo/
+                            // RegistrationRequest on a fresh stream produces unregistered-session
+                            // or invalid-signature rejections. Report transport failure instead so
+                            // ControlSession resets and performs a clean handshake + registration.
+                            handle_send_failure(
+                                current_rev,
+                                &config_rev,
+                                &mut receiver,
+                                &on_transport_error,
+                                format!("control http3 send failed {}: {:?}", addr, e),
+                                addr,
+                            );
                         }
                     }
                 }
@@ -462,6 +426,30 @@ async fn send_h3_data(
         .await
         .map_err(|_| timeout_io_error("send_data", CONTROL_HTTP3_SEND_TIMEOUT))?
         .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("{e:?}")))
+}
+
+fn is_connection_revision_current(
+    expected_rev: u64,
+    expected_addr: SocketAddr,
+    active_config_rev: &AtomicU64,
+    server_addr: &AtomicCell<SocketAddr>,
+) -> bool {
+    active_config_rev.load(Ordering::Acquire) == expected_rev && server_addr.load() == expected_addr
+}
+
+fn handle_send_failure(
+    expected_rev: u64,
+    active_config_rev: &AtomicU64,
+    receiver: &mut Receiver<Http3Command>,
+    on_transport_error: &TransportErrorCallback,
+    reason: String,
+    addr: SocketAddr,
+) -> bool {
+    if active_config_rev.load(Ordering::Acquire) != expected_rev {
+        return false;
+    }
+    report_transport_failure(receiver, on_transport_error, reason, addr);
+    true
 }
 
 fn report_transport_failure(
@@ -643,10 +631,16 @@ async fn read_h3_packets(
 
 #[cfg(test)]
 mod tests {
-    use super::{drain_pending_commands, timeout_io_error, Http3Channel, Http3Command};
+    use super::{
+        drain_pending_commands, handle_send_failure, is_connection_revision_current,
+        timeout_io_error, Http3Channel, Http3Command, TransportErrorCallback,
+    };
+    use crossbeam_utils::atomic::AtomicCell;
+    use parking_lot::Mutex;
     use std::io;
     use std::net::SocketAddr;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::mpsc::channel;
 
@@ -690,5 +684,68 @@ mod tests {
         assert_eq!(channel.config_rev.load(Ordering::Relaxed), before);
         channel.update_server_name("other.example.com".to_string());
         assert_eq!(channel.config_rev.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
+    fn send_failure_reports_transport_error_and_drains_stale_packets() {
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let rev = AtomicU64::new(3);
+        let (sender, mut receiver) = channel(4);
+        sender.try_send(Http3Command::Send(vec![1])).unwrap();
+        sender.try_send(Http3Command::Send(vec![2])).unwrap();
+
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let errors_cb = errors.clone();
+        let cb: TransportErrorCallback = Arc::new(move |reason| {
+            errors_cb.lock().push(reason);
+        });
+
+        assert!(handle_send_failure(
+            3,
+            &rev,
+            &mut receiver,
+            &cb,
+            "control http3 send failed".to_string(),
+            addr,
+        ));
+        assert_eq!(errors.lock().len(), 1);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn send_failure_on_superseded_revision_preserves_newer_commands_and_skips_error() {
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let rev = AtomicU64::new(4);
+        let (sender, mut receiver) = channel(4);
+        sender.try_send(Http3Command::Send(vec![9])).unwrap();
+
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let errors_cb = errors.clone();
+        let cb: TransportErrorCallback = Arc::new(move |reason| {
+            errors_cb.lock().push(reason);
+        });
+
+        assert!(!handle_send_failure(
+            3,
+            &rev,
+            &mut receiver,
+            &cb,
+            "stale send failed".to_string(),
+            addr,
+        ));
+        assert!(errors.lock().is_empty());
+        assert!(matches!(receiver.try_recv(), Ok(Http3Command::Send(v)) if v == vec![9]));
+    }
+
+    #[test]
+    fn connection_revision_check_rejects_stale_rev_or_changed_addr() {
+        let addr1: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.2:443".parse().unwrap();
+        let rev = AtomicU64::new(2);
+        let cell = AtomicCell::new(addr1);
+        assert!(is_connection_revision_current(2, addr1, &rev, &cell));
+        assert!(!is_connection_revision_current(1, addr1, &rev, &cell));
+        cell.store(addr2);
+        assert!(!is_connection_revision_current(2, addr1, &rev, &cell));
     }
 }
