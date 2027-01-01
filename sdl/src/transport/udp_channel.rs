@@ -239,6 +239,40 @@ impl UdpChannel {
             .is_some_and(UdpSocketDriver::supports_ipv6)
     }
 
+    pub(crate) fn egress_constraint(
+        &self,
+        sdl_tun_name: Option<String>,
+    ) -> crate::net::path_classifier::SocketEgressConstraint {
+        let dual_stack = self.supports_ipv6();
+        if dual_stack {
+            // Dual-stack bind_udp_ops does not call set_ip_unicast_if.
+            return crate::net::path_classifier::SocketEgressConstraint {
+                linux_bound_if_v4: None,
+                bound_if_index_v4: None,
+                sdl_tun_name,
+            };
+        }
+        #[cfg(target_os = "linux")]
+        let linux_bound_if_v4 = self
+            .state
+            .bind_interface
+            .linux_name()
+            .map(ToString::to_string);
+        #[cfg(not(target_os = "linux"))]
+        let linux_bound_if_v4 = None;
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let bound_if_index_v4 = self.state.bind_interface.bound_index();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let bound_if_index_v4 = None;
+
+        crate::net::path_classifier::SocketEgressConstraint {
+            linux_bound_if_v4,
+            bound_if_index_v4,
+            sdl_tun_name,
+        }
+    }
+
     pub fn up_traffic_total(&self) -> u64 {
         self.stats.up_traffic_total()
     }

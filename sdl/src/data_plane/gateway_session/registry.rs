@@ -32,6 +32,8 @@ pub(super) struct GatewaySessionRegistry {
 pub(super) struct GatewaySessionSnapshot {
     /// Valid copy of selected_endpoint in this membership view, not a new winner.
     pub(super) active_endpoint: Option<SocketAddr>,
+    /// Valid copy of manual_endpoint in this membership view (if pinned).
+    pub(super) manual_endpoint: Option<SocketAddr>,
     pub(super) sessions: Vec<GatewaySession>,
 }
 
@@ -218,8 +220,10 @@ impl GatewaySessionRegistry {
 
     pub(super) fn snapshot(&self) -> GatewaySessionSnapshot {
         let active_endpoint = self.active_endpoint();
+        let manual_endpoint = self.manual_endpoint();
         GatewaySessionSnapshot {
             active_endpoint,
+            manual_endpoint,
             sessions: self.entries.values().cloned().collect(),
         }
     }

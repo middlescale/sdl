@@ -54,12 +54,10 @@ impl DataPlaneRuntime {
                     .take_direct_recovery_request(vip, has_direct_route);
             (route, direct_recovery_requested)
         };
-        let use_channel_type =
-            if peer_channel_mode == Some(crate::proto::message::ChannelMode::CHANNEL_MODE_RELAY) {
-                UseChannelType::Relay
-            } else {
-                self.route_manager.use_channel_type()
-            };
+        let use_channel_type = resolve_effective_channel_type(
+            self.route_manager.use_channel_type(),
+            peer_channel_mode,
+        );
         PayloadRoutePlan {
             path: select_payload_path(is_gateway_vip, use_channel_type, measured_direct_route),
             direct_recovery_requested,
@@ -130,7 +128,18 @@ pub(crate) fn is_definitive_p2p_path_error(err: &io::Error) -> bool {
     )
 }
 
-fn select_payload_path(
+pub(crate) fn resolve_effective_channel_type(
+    global_channel_type: UseChannelType,
+    peer_channel_mode: Option<crate::proto::message::ChannelMode>,
+) -> UseChannelType {
+    if peer_channel_mode == Some(crate::proto::message::ChannelMode::CHANNEL_MODE_RELAY) {
+        UseChannelType::Relay
+    } else {
+        global_channel_type
+    }
+}
+
+pub(crate) fn select_payload_path(
     is_gateway_vip: bool,
     use_channel_type: UseChannelType,
     direct_route: Option<Route>,

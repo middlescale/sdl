@@ -394,12 +394,43 @@ impl NatTest {
             timeout,
         );
     }
+    pub(crate) fn update_local_addresses(
+        &self,
+        local_ipv4: Option<Ipv4Addr>,
+        ipv6: Option<Ipv6Addr>,
+    ) -> bool {
+        let changed = {
+            let mut guard = self.info.lock();
+            let mut changed = false;
+            if self.update_local_ipv4 && guard.local_ipv4 != local_ipv4 {
+                guard.local_ipv4 = local_ipv4;
+                changed = true;
+            }
+            if guard.ipv6 != ipv6 {
+                guard.ipv6 = ipv6;
+                changed = true;
+            }
+            changed
+        };
+        if changed {
+            self.candidate_revision.fetch_add(1, Ordering::AcqRel);
+            self.mapping_changed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        changed
+    }
+
     pub fn re_test(
         &self,
         local_ipv4: Option<Ipv4Addr>,
         ipv6: Option<Ipv6Addr>,
         default_interface: &LocalInterface,
     ) -> anyhow::Result<NatInfo> {
+        // Refresh local interface addresses before attempting external STUN so
+        // LAN/IPv6 candidate changes and candidate_revision bumps are never
+        // blocked when STUN servers are unreachable or omitted (e.g. Gateway
+        // ObservedAddr-only / isolated LAN deployments).
+        self.update_local_addresses(local_ipv4, ipv6);
         let mut stun_server = self.stun_server.clone();
         if stun_server.len() > 5 {
             stun_server.shuffle(&mut rand::thread_rng());
@@ -427,10 +458,6 @@ impl NatTest {
                     guard.public_ips.push(ip);
                 }
             }
-            if local_ipv4.is_some() {
-                guard.local_ipv4 = local_ipv4;
-            }
-            guard.ipv6 = ipv6;
             guard.clone()
         };
         // Trigger a STUN probe on the live P2P UDP listener socket so
@@ -876,6 +903,57 @@ mod observed_addr_tests {
         let info2 = nat.nat_info();
         assert_eq!(info2.nat_type, NatType::Symmetric);
         assert_eq!(info2.public_port_range, 12);
+        assert_eq!(nat.candidate_revision(), rev0 + 2);
+    }
+
+    #[test]
+    fn re_test_updates_local_ipv4_and_candidate_revision_even_without_stun() {
+        let config = crate::core::Config::with_defaults(
+            "dev-nat-local".into(),
+            "sales.ms.net".into(),
+            "https://127.0.0.1:4242/control".into(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let udp_channel = UdpChannel::bind(&config, DataPlaneStats::new(false)).unwrap();
+        let local_port = udp_channel.local_udp_port().unwrap();
+        let nat = NatTest::new(
+            vec![],
+            config.local_interface.clone(),
+            udp_channel,
+            None,
+            None,
+            vec![local_port],
+            true,
+            PunchModel::All,
+        );
+        let rev0 = nat.candidate_revision();
+        assert_eq!(nat.nat_info().local_ipv4, None);
+
+        // STUN list is empty so re_test returns Err, but local_ipv4 MUST still
+        // update and advance candidate_revision so autonomous punch announces LAN.
+        assert!(nat
+            .re_test(
+                Some(Ipv4Addr::new(10, 99, 10, 11)),
+                None,
+                &config.local_interface,
+            )
+            .is_err());
+        assert_eq!(
+            nat.nat_info().local_ipv4,
+            Some(Ipv4Addr::new(10, 99, 10, 11))
+        );
+        assert_eq!(nat.candidate_revision(), rev0 + 1);
+
+        // Re-applying the same address does not bump candidate_revision again.
+        assert!(!nat.update_local_addresses(Some(Ipv4Addr::new(10, 99, 10, 11)), None));
+        assert_eq!(nat.candidate_revision(), rev0 + 1);
+
+        // Dropping the default route clears local_ipv4 and advances candidate_revision.
+        assert!(nat.update_local_addresses(None, None));
+        assert_eq!(nat.nat_info().local_ipv4, None);
         assert_eq!(nat.candidate_revision(), rev0 + 2);
     }
 }

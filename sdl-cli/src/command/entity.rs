@@ -145,7 +145,7 @@ pub struct ExitNodeItem {
     pub usable: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct RouteItem {
     pub name: String,
     pub destination: String,
@@ -153,6 +153,69 @@ pub struct RouteItem {
     pub metric: String,
     pub rt: String,
     pub interface: String,
+    #[serde(default)]
+    pub path_class: Option<String>,
+    #[serde(default)]
+    pub active: Option<bool>,
+    #[serde(default)]
+    pub rtt_last_us: Option<u64>,
+    #[serde(default)]
+    pub srtt_us: Option<u64>,
+    #[serde(default)]
+    pub sample_age_ms: Option<u64>,
+    #[serde(default)]
+    pub selection_reason: Option<String>,
+}
+
+#[cfg(test)]
+mod route_item_tests {
+    use super::RouteItem;
+
+    #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+    struct LegacyRouteItem {
+        name: String,
+        destination: String,
+        next_hop: String,
+        metric: String,
+        rt: String,
+        interface: String,
+    }
+
+    #[test]
+    fn route_item_bidirectional_ipc_compatibility() {
+        // Old daemon payload without new fields -> new CLI gets None (not false!).
+        let legacy_json = r#"{"name":"p1","destination":"10.26.0.2","next_hop":"10.26.0.2","metric":"1","rt":"12","interface":"192.168.1.2:29873"}"#;
+        let parsed: RouteItem = serde_json::from_str(legacy_json).expect("parse legacy RouteItem");
+        assert_eq!(parsed.destination, "10.26.0.2");
+        assert_eq!(parsed.path_class, None);
+        assert_eq!(parsed.active, None);
+        assert_eq!(parsed.rtt_last_us, None);
+        assert_eq!(parsed.srtt_us, None);
+        assert_eq!(parsed.sample_age_ms, None);
+        assert_eq!(parsed.selection_reason, None);
+
+        // New daemon payload -> old CLI ignores unknown fields cleanly and
+        // preserves original field names and String types.
+        let modern = RouteItem {
+            name: "p1".into(),
+            destination: "10.26.0.2".into(),
+            next_hop: "10.26.0.2".into(),
+            metric: "1".into(),
+            rt: "12".into(),
+            interface: "192.168.1.2:29873".into(),
+            path_class: Some("lan".into()),
+            active: Some(true),
+            rtt_last_us: Some(12_340),
+            srtt_us: Some(12_100),
+            sample_age_ms: Some(450),
+            selection_reason: Some("lan_first".into()),
+        };
+        let encoded = serde_json::to_string(&modern).expect("serialize modern RouteItem");
+        let legacy_parsed: LegacyRouteItem =
+            serde_json::from_str(&encoded).expect("old CLI parses new RouteItem");
+        assert_eq!(legacy_parsed.rt, "12");
+        assert_eq!(legacy_parsed.interface, "192.168.1.2:29873");
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]

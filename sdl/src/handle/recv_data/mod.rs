@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::thread;
+use std::time::Instant;
 
 use crate::core::SdlRuntime;
 use crate::handle::callback::SdlCallback;
@@ -89,6 +90,7 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
         endpoint: TransportEndpoint,
         ingress: PacketIngress,
     ) {
+        let recv_at = Instant::now();
         if buf.len() < HEAD_LEN {
             return;
         }
@@ -107,7 +109,7 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
                 }
             }
         }
-        if let Err(e) = self.handle0(buf, extend, endpoint, ingress) {
+        if let Err(e) = self.handle0(buf, extend, endpoint, ingress, recv_at) {
             log::error!(
                 "[{}]-{:?}-{:?}",
                 thread::current().name().unwrap_or(""),
@@ -137,6 +139,7 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
         extend: &mut [u8],
         endpoint: TransportEndpoint,
         ingress: PacketIngress,
+        recv_at: Instant,
     ) -> anyhow::Result<()> {
         let net_packet = NetPacket::new(buf)?;
 
@@ -168,7 +171,7 @@ impl<Call: SdlCallback> RecvDataHandler<Call> {
                 .handle(net_packet, extend, endpoint, &current_device)
         } else {
             self.client
-                .handle(net_packet, extend, endpoint, &current_device, ingress)
+                .handle(net_packet, extend, endpoint, &current_device, ingress, recv_at)
         }
     }
 }

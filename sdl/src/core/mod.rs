@@ -7,7 +7,7 @@ use crate::transport::socket::LocalInterface;
 use crate::transport::ConnectProtocol;
 use crate::util::{address_choose, dns_query_all};
 use anyhow::anyhow;
-pub use bootstrap::Sdl;
+pub use bootstrap::{PeerRouteViewEntry, Sdl};
 pub(crate) use exit_node_route::ExitNodeRoute;
 pub use identity::PeerIdentity;
 pub use peer::{PeerInfo, PeerStatus, PeerTable};

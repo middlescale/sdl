@@ -5,22 +5,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cipher::Cipher;
 use crate::core::{runtime::PeerSubsystem, Config};
 use crate::data_plane::peer_crypto::PeerCryptoManager;
 use crate::data_plane::route::Route;
-use crate::data_plane::route_state::RouteState;
-use crate::data_plane::route_table::RouteTable;
+use crate::data_plane::route_state::{RouteKind, RouteState};
+use crate::data_plane::route_table::{
+    DirectRouteSelection, PathIdentitySnapshot, RouteTable,
+};
 use crate::data_plane::use_channel_type::UseChannelType;
 use crate::handle::CurrentDeviceInfo;
+use crate::net::path_classifier::{PathClassificationWorker, SocketEgressConstraint};
 use crate::protocol::body::ENCRYPTION_RESERVED;
 use crate::protocol::control_packet::PingPacket;
 use crate::protocol::{NetPacket, Protocol, HEAD_LEN};
 use crate::transport::udp_channel::UdpChannel;
 use crate::transport::TransportEndpoint;
-use crate::util::{PeerProbeTracker, StopManager};
+use crate::util::{MatchedPingProbe, PeerProbeTracker, ProbeKind, StopManager};
 use crossbeam_utils::atomic::AtomicCell;
 use parking_lot::{Mutex, RwLock};
 
@@ -45,6 +48,8 @@ pub struct RouteManager {
     maintenance: Arc<Mutex<RouteMaintenance>>,
     pub(crate) peer_table: Option<Arc<RwLock<crate::core::PeerTable>>>,
     local_manifest_version: Arc<RwLock<Option<(u64, u64)>>>,
+    path_classifier: PathClassificationWorker,
+    sdl_tun_name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -54,11 +59,17 @@ struct RouteSender {
 
 impl RouteManager {
     pub(crate) fn new(config: &Config, udp_channel: UdpChannel, peers: &PeerSubsystem) -> Self {
+        let route_table = Arc::new(RouteTable::new(
+            config.use_channel_type,
+            config.latency_first,
+        ));
+        let path_classifier = PathClassificationWorker::new(route_table.clone());
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let sdl_tun_name = config.device_name.clone();
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let sdl_tun_name = None;
         Self {
-            route_table: Arc::new(RouteTable::new(
-                config.use_channel_type,
-                config.latency_first,
-            )),
+            route_table,
             peer_crypto: peers.crypto.clone(),
             peer_probe_tracker: peers.probe_tracker.clone(),
             started: Arc::new(AtomicBool::new(false)),
@@ -70,6 +81,8 @@ impl RouteManager {
             maintenance: Arc::new(Mutex::new(RouteMaintenance::default())),
             peer_table: Some(peers.table.clone()),
             local_manifest_version: Arc::new(RwLock::new(None)),
+            path_classifier,
+            sdl_tun_name,
         }
     }
 
@@ -101,7 +114,8 @@ impl RouteManager {
         );
         let result = self
             .start_heartbeat_loop(stop_manager.clone(), current_device)
-            .and_then(|()| self.start_route_maintenance_loop(stop_manager.clone()));
+            .and_then(|()| self.start_route_maintenance_loop(stop_manager.clone()))
+            .and_then(|()| self.path_classifier.start(stop_manager.clone()));
         if result.is_err() {
             stop_manager.stop();
         }
@@ -110,6 +124,7 @@ impl RouteManager {
 
     #[cfg(test)]
     pub(crate) fn new_detached(route_table: Arc<RouteTable>) -> Self {
+        let path_classifier = PathClassificationWorker::new(route_table.clone());
         Self {
             route_table,
             peer_crypto: Arc::new(PeerCryptoManager::new(0)),
@@ -123,7 +138,28 @@ impl RouteManager {
             maintenance: Arc::new(Mutex::new(RouteMaintenance::default())),
             peer_table: None,
             local_manifest_version: Arc::new(RwLock::new(None)),
+            path_classifier,
+            sdl_tun_name: None,
         }
+    }
+
+    fn current_egress_constraint(&self) -> SocketEgressConstraint {
+        match &self.sender {
+            Some(sender) => sender.udp_channel.egress_constraint(self.sdl_tun_name.clone()),
+            None => SocketEgressConstraint {
+                linux_bound_if_v4: None,
+                bound_if_index_v4: None,
+                sdl_tun_name: self.sdl_tun_name.clone(),
+            },
+        }
+    }
+
+    fn enqueue_classification(&self, vip: Ipv4Addr, endpoint: TransportEndpoint, path_id: u64) {
+        let underlay_gen = self.route_table.underlay_generation();
+        let egress = self.current_egress_constraint();
+        let _ = self
+            .path_classifier
+            .enqueue(vip, endpoint, underlay_gen, path_id, &egress);
     }
 
     pub fn set_direct_route_timeout_handler(&self, handler: DirectRouteHandler) {
@@ -151,8 +187,16 @@ impl RouteManager {
         if self.should_suppress_p2p(&vip, &route) {
             return;
         }
-        if self.route_table.add_route_if_absent(vip, route) {
+        let (new_deadline, path_id) =
+            self.route_table
+                .discover_direct_path_at(vip, route, Instant::now());
+        if new_deadline {
             self.wake_maintenance();
+            if route.is_p2p() {
+                if let Some(pid) = path_id {
+                    self.enqueue_classification(vip, route.endpoint, pid);
+                }
+            }
         }
         if route.is_p2p() {
             self.notify_direct_route_update(vip);
@@ -165,10 +209,58 @@ impl RouteManager {
         }
         if self.route_table.add_route(vip, route) {
             self.wake_maintenance();
+            if route.is_p2p() {
+                if let Some(pid) = self
+                    .route_table
+                    .path_identity_snapshot(&vip, &route.endpoint)
+                    .path_id
+                {
+                    self.enqueue_classification(vip, route.endpoint, pid);
+                }
+            }
         }
         if route.is_p2p() {
             self.notify_direct_route_update(vip);
         }
+    }
+
+    pub(crate) fn path_identity_snapshot(
+        &self,
+        vip: &Ipv4Addr,
+        endpoint: &TransportEndpoint,
+    ) -> PathIdentitySnapshot {
+        self.route_table.path_identity_snapshot(vip, endpoint)
+    }
+
+    pub(crate) fn apply_pong_sample(
+        &self,
+        vip: Ipv4Addr,
+        endpoint: TransportEndpoint,
+        kind: RouteKind,
+        metric: u8,
+        sample: MatchedPingProbe,
+        loss_rate: Option<f32>,
+    ) -> bool {
+        let probe_route = Route::with_kind(endpoint, kind, metric, (sample.raw_rtt_us / 1000) as i64);
+        if self.should_suppress_p2p(&vip, &probe_route) {
+            return false;
+        }
+        let (applied, new_deadline, needs_classification, path_id) =
+            self.route_table.apply_pong_sample_at(
+                vip, endpoint, kind, metric, sample, loss_rate,
+            );
+        if new_deadline {
+            self.wake_maintenance();
+        }
+        if (new_deadline || needs_classification) && probe_route.is_p2p() {
+            if let Some(pid) = path_id {
+                self.enqueue_classification(vip, endpoint, pid);
+            }
+        }
+        if applied && probe_route.is_p2p() {
+            self.notify_direct_route_update(vip);
+        }
+        applied
     }
 
     fn notify_direct_route_update(&self, vip: Ipv4Addr) {
@@ -215,7 +307,8 @@ impl RouteManager {
     }
 
     pub fn measured_direct_route(&self, vip: &Ipv4Addr) -> Option<Route> {
-        self.route_table.get_one_measured_p2p_route(vip)
+        self.route_table
+            .get_one_measured_p2p_route_live_at(vip, self.stale_direct_timeout, Instant::now())
     }
 
     pub fn payload_route_read(&self, vip: &Ipv4Addr) -> (Option<Route>, bool) {
@@ -244,13 +337,52 @@ impl RouteManager {
     }
 
     pub fn snapshot_direct_routes(&self) -> Vec<(Ipv4Addr, Route)> {
-        self.route_table.snapshot_direct_routes()
+        self.route_table
+            .snapshot_direct_routes(self.stale_direct_timeout)
     }
 
-    /// Records application traffic for the peer activity display.
+    /// Records application traffic for the peer activity display. When a peer
+    /// transitions back to active, schedules async classification rechecks for
+    /// any expired/unqueried direct candidates without blocking the hot path.
     pub fn activate_peer(&self, vip: &Ipv4Addr) -> bool {
+        let now = Instant::now();
+        let activated = self
+            .route_table
+            .activate_peer_at(vip, self.stale_direct_timeout, now);
+        if activated {
+            let candidates = self.route_table.collect_peer_classification_rechecks_at(
+                vip,
+                self.stale_direct_timeout,
+                now,
+            );
+            if !candidates.is_empty() {
+                let egress = self.current_egress_constraint();
+                for cand in candidates {
+                    let _ = self.path_classifier.enqueue(
+                        cand.peer_ip,
+                        cand.endpoint,
+                        cand.underlay_gen,
+                        cand.path_id,
+                        &egress,
+                    );
+                }
+            }
+        }
+        activated
+    }
+
+    pub(crate) fn active_peers_at(&self, now: Instant) -> Vec<Ipv4Addr> {
         self.route_table
-            .activate_peer(vip, self.stale_direct_timeout)
+            .active_peers_at(self.stale_direct_timeout, now)
+    }
+
+    pub(crate) fn snapshot_route_states_at(
+        &self,
+        virtual_gateway: Ipv4Addr,
+        now: Instant,
+    ) -> Vec<(Ipv4Addr, Vec<RouteState>, Option<DirectRouteSelection>)> {
+        self.route_table
+            .snapshot_route_states_at(virtual_gateway, self.stale_direct_timeout, now)
     }
 
     pub fn is_peer_active(&self, vip: &Ipv4Addr) -> bool {
@@ -303,25 +435,22 @@ impl RouteManager {
         virtual_gateway: Ipv4Addr,
     ) -> Vec<(Ipv4Addr, Vec<RouteState>)> {
         self.route_table
-            .snapshot_routes()
+            .snapshot_route_states_at(virtual_gateway, self.stale_direct_timeout, Instant::now())
             .into_iter()
-            .map(|(peer_ip, routes)| {
-                let states = routes
-                    .into_iter()
-                    .map(|route| RouteState::from_route(peer_ip, route, virtual_gateway))
-                    .collect();
-                (peer_ip, states)
-            })
+            .map(|(peer_ip, states, _)| (peer_ip, states))
             .collect()
     }
 
     pub fn remove_path(&self, vip: &Ipv4Addr, endpoint: TransportEndpoint) {
         self.route_table.remove_route(vip, endpoint);
+        self.peer_probe_tracker
+            .invalidate_path_at(*vip, endpoint, Instant::now());
         self.wake_maintenance();
     }
 
     pub fn clear_all_paths(&self) {
         self.route_table.clear_all();
+        self.peer_probe_tracker.clear();
         self.wake_maintenance();
     }
 
@@ -331,6 +460,7 @@ impl RouteManager {
     /// learning a direct route starts the next recovery cycle.
     pub fn clear_direct_paths(&self) -> usize {
         let affected_peers = self.route_table.clear_direct_routes();
+        self.peer_probe_tracker.clear();
         self.wake_maintenance();
         for peer_ip in &affected_peers {
             self.notify_direct_route_update(*peer_ip);
@@ -339,6 +469,8 @@ impl RouteManager {
     }
 
     pub fn mark_path_failed(&self, vip: &Ipv4Addr, endpoint: TransportEndpoint) {
+        self.peer_probe_tracker
+            .invalidate_path_at(*vip, endpoint, Instant::now());
         if self.route_table.remove_route(vip, endpoint) {
             self.notify_direct_route_update(*vip);
             self.fire_direct_route_timeout_if_last(*vip);
@@ -352,6 +484,8 @@ impl RouteManager {
 
     pub fn clear_peer(&self, vip: &Ipv4Addr) {
         self.route_table.clear_peer(vip);
+        self.peer_probe_tracker
+            .invalidate_peer_at(*vip, Instant::now());
         self.wake_maintenance();
     }
 
@@ -362,6 +496,26 @@ impl RouteManager {
 
     pub fn send_heartbeats(&self, current_device: CurrentDeviceInfo) {
         self.send_heartbeats_to(current_device, self.heartbeat_targets());
+        // Opportunistically recheck OS route classification only for active
+        // peers (is_peer_active == true) whose cache is >= 30 s old.
+        let now = Instant::now();
+        let rechecks = self.route_table.collect_active_classification_rechecks_at(
+            self.stale_direct_timeout,
+            self.stale_direct_timeout,
+            now,
+        );
+        if !rechecks.is_empty() {
+            let egress = self.current_egress_constraint();
+            for cand in rechecks {
+                let _ = self.path_classifier.enqueue(
+                    cand.peer_ip,
+                    cand.endpoint,
+                    cand.underlay_gen,
+                    cand.path_id,
+                    &egress,
+                );
+            }
+        }
     }
 
     fn send_heartbeats_to(
@@ -373,6 +527,7 @@ impl RouteManager {
             return;
         };
         let src_ip = current_device.virtual_ip;
+        let mut any_periodic_sent = false;
         for (dest_ip, routes) in targets {
             if current_device.is_gateway_vip(&dest_ip) {
                 continue;
@@ -382,21 +537,68 @@ impl RouteManager {
                     continue;
                 }
                 let endpoint = route.endpoint;
-                let epoch = self.peer_probe_tracker.record_ping_probe(dest_ip, endpoint);
-                let net_packets = match self.heartbeat_packets_for_peer(src_ip, dest_ip, epoch) {
-                    Ok(net_packets) if !net_packets.is_empty() => net_packets,
-                    Ok(_) => continue,
-                    Err(e) => {
-                        log::error!("heartbeat_packet err={:?}", e);
-                        continue;
-                    }
-                };
-                for net_packet in &net_packets {
-                    if let Err(e) = self.send_to_endpoint(sender, net_packet, endpoint) {
-                        log::warn!("heartbeat err={:?}", e)
+                let now = Instant::now();
+                let snap = self.route_table.path_identity_snapshot(&dest_ip, &endpoint);
+                if let Some(path_id) = snap.path_id {
+                    if self.peer_probe_tracker.consume_unacked_periodic_probe_missed_at(
+                        dest_ip,
+                        endpoint,
+                        Some(path_id),
+                        now,
+                    ) {
+                        self.route_table
+                            .record_periodic_probe_missed_at(dest_ip, endpoint, path_id, now);
                     }
                 }
+                let Some(token) = self.peer_probe_tracker.allocate_epoch_at(
+                    dest_ip,
+                    endpoint,
+                    ProbeKind::Periodic,
+                    snap.underlay_gen,
+                    snap.peer_session_id,
+                    snap.path_id,
+                    now,
+                ) else {
+                    continue;
+                };
+                let net_packets =
+                    match self.heartbeat_packets_for_peer(src_ip, dest_ip, token.epoch) {
+                        Ok(net_packets) if !net_packets.is_empty() => net_packets,
+                        Ok(_) => {
+                            self.peer_probe_tracker.release_ping_probe(token);
+                            continue;
+                        }
+                        Err(e) => {
+                            self.peer_probe_tracker.release_ping_probe(token);
+                            log::error!("heartbeat_packet err={:?}", e);
+                            continue;
+                        }
+                    };
+                let sent_at = Instant::now();
+                if !self.peer_probe_tracker.register_ping_probe(token, sent_at) {
+                    continue;
+                }
+                let mut sent_ok = 0usize;
+                for net_packet in &net_packets {
+                    match self.send_to_endpoint(sender, net_packet, endpoint) {
+                        Ok(()) => {
+                            sent_ok += 1;
+                            self.peer_probe_tracker.confirm_ping_probe_sent(token);
+                        }
+                        Err(e) => {
+                            log::warn!("heartbeat err={:?}", e);
+                        }
+                    }
+                }
+                if sent_ok == 0 {
+                    self.peer_probe_tracker.cancel_ping_probe(token);
+                } else {
+                    any_periodic_sent = true;
+                }
             }
+        }
+        if any_periodic_sent {
+            self.wake_maintenance();
         }
     }
 
@@ -412,16 +614,56 @@ impl RouteManager {
         if current_device.is_gateway_vip(&dest_ip) {
             return Ok(());
         }
-        let Some(epoch) = self
-            .peer_probe_tracker
-            .try_record_ping_probe(dest_ip, endpoint)
-        else {
+        let now = Instant::now();
+        let snap = self.route_table.path_identity_snapshot(&dest_ip, &endpoint);
+        let Some(token) = self.peer_probe_tracker.allocate_epoch_at(
+            dest_ip,
+            endpoint,
+            ProbeKind::Immediate,
+            snap.underlay_gen,
+            snap.peer_session_id,
+            snap.path_id,
+            now,
+        ) else {
             return Ok(());
         };
-        let net_packets =
-            self.heartbeat_packets_for_peer(current_device.virtual_ip, dest_ip, epoch)?;
+        let net_packets = match self.heartbeat_packets_for_peer(
+            current_device.virtual_ip,
+            dest_ip,
+            token.epoch,
+        ) {
+            Ok(net_packets) if !net_packets.is_empty() => net_packets,
+            Ok(_) => {
+                self.peer_probe_tracker.release_ping_probe(token);
+                return Ok(());
+            }
+            Err(err) => {
+                self.peer_probe_tracker.release_ping_probe(token);
+                return Err(err);
+            }
+        };
+        let sent_at = Instant::now();
+        if !self.peer_probe_tracker.register_ping_probe(token, sent_at) {
+            return Ok(());
+        }
+        let mut sent_ok = 0usize;
+        let mut last_err = None;
         for net_packet in &net_packets {
-            self.send_to_endpoint(sender, net_packet, endpoint)?;
+            match self.send_to_endpoint(sender, net_packet, endpoint) {
+                Ok(()) => {
+                    sent_ok += 1;
+                    self.peer_probe_tracker.confirm_ping_probe_sent(token);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        if sent_ok == 0 {
+            self.peer_probe_tracker.cancel_ping_probe(token);
+            if let Some(err) = last_err {
+                return Err(err.into());
+            }
         }
         Ok(())
     }

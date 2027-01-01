@@ -22,6 +22,18 @@ pub struct LocalInterface {
     name: Option<String>,
 }
 
+impl LocalInterface {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn bound_index(&self) -> Option<u32> {
+        (self.index != 0).then_some(self.index)
+    }
+}
+
 pub async fn connect_tcp(
     addr: SocketAddr,
     bind_port: u16,

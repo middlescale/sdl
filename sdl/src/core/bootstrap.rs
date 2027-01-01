@@ -42,6 +42,13 @@ struct NullCallback;
 
 impl SdlCallback for NullCallback {}
 
+#[derive(Clone, Debug)]
+pub struct PeerRouteViewEntry {
+    pub peer_ip: Ipv4Addr,
+    pub routes: Vec<RouteState>,
+    pub active_relay: Option<crate::data_plane::gateway_session::SelectedRelayEndpoint>,
+}
+
 pub struct Sdl {
     stop_manager: StopManager,
     config: Config,
@@ -114,9 +121,8 @@ impl Sdl {
         );
         let exit_node_route = ExitNodeRoute::new();
         let punch_coordinator = PunchCoordinator::new();
-        let trusted_time = Arc::new(
-            crate::control::trusted_time::TrustedTimeState::load_from_env(),
-        );
+        let trusted_time =
+            Arc::new(crate::control::trusted_time::TrustedTimeState::load_from_env());
         let gateway_sessions = GatewaySessions::new_with_trusted_time(
             current_device.clone(),
             data_plane_stats.clone(),
@@ -284,15 +290,19 @@ impl Sdl {
         }
         {
             let rt = runtime.clone();
-            gateway_sessions.set_rendezvous_probe_callback(Arc::new(move |peer_vip, gw_endpoint| {
-                if let Some(offer_pkt) = rt.state.autonomous_punch.pending_offer_for_peer(peer_vip) {
-                    rt.send_autonomous_punch_packet(offer_pkt, Some(gw_endpoint));
-                } else if !rt.peer_has_business_session(peer_vip)
-                    && rt.state.manifest_authority.read().is_enabled()
-                {
-                    rt.initiate_peer_handshake_via(peer_vip, true, Some(gw_endpoint));
-                }
-            }));
+            gateway_sessions.set_rendezvous_probe_callback(Arc::new(
+                move |peer_vip, gw_endpoint| {
+                    if let Some(offer_pkt) =
+                        rt.state.autonomous_punch.pending_offer_for_peer(peer_vip)
+                    {
+                        rt.send_autonomous_punch_packet(offer_pkt, Some(gw_endpoint));
+                    } else if !rt.peer_has_business_session(peer_vip)
+                        && rt.state.manifest_authority.read().is_enabled()
+                    {
+                        rt.initiate_peer_handshake_via(peer_vip, true, Some(gw_endpoint));
+                    }
+                },
+            ));
         }
         let control_handler = handler.clone();
         {
@@ -495,10 +505,12 @@ impl Sdl {
                             let cur_underlay_gen = runtime.nat_test.underlay_generation();
                             let need_probe = cur_underlay_gen != last_underlay_gen
                                 || (!runtime.nat_test.has_public_udp_endpoints()
-                                    && last_observed_probe
-                                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3)))
-                                || last_observed_probe
-                                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(25));
+                                    && last_observed_probe.is_none_or(|t| {
+                                        now.saturating_duration_since(t) >= Duration::from_secs(3)
+                                    }))
+                                || last_observed_probe.is_none_or(|t| {
+                                    now.saturating_duration_since(t) >= Duration::from_secs(25)
+                                });
                             if need_probe {
                                 if runtime.trigger_observed_addr_probe() > 0 {
                                     last_observed_probe = Some(now);
@@ -906,11 +918,11 @@ impl Sdl {
             .state
             .pending_rename_requests
             .remember(PendingRenameRequest { responder: sender });
-        if let Err(err) = self
-            .runtime
-            .control_session
-            .send_device_rename_request(request_id, new_name, Some(timeout))
-        {
+        if let Err(err) = self.runtime.control_session.send_device_rename_request(
+            request_id,
+            new_name,
+            Some(timeout),
+        ) {
             self.runtime
                 .state
                 .pending_rename_requests
@@ -959,9 +971,7 @@ impl Sdl {
                 .control_session
                 .report_interactive_client_status();
         } else if selected {
-            self.runtime
-                .control_session
-                .wake_for_interactive_control();
+            self.runtime.control_session.wake_for_interactive_control();
         }
     }
     pub fn exit_node_state(&self) -> ExitNodeLocalState {
@@ -973,6 +983,37 @@ impl Sdl {
             .routes()
             .snapshot_route_states(current_device.virtual_gateway)
     }
+
+    /// Pure read-only route view snapshot shared by `sdl route` and JSON
+    /// diagnostics (SDL-ARCH-005 §4.2 & §5). Uses one consistent `now` and the
+    /// same channel/path/relay selection rules as data-plane forwarding,
+    /// without mutating peer activity, hysteresis, or gateway state.
+    pub fn route_view_snapshot(&self) -> Vec<PeerRouteViewEntry> {
+        let now = std::time::Instant::now();
+        let current_device = self.runtime.state.current_device.load();
+        let global_channel_type = self.runtime.routes().use_channel_type();
+        let peers = self.runtime.state.peers.list();
+        let active_peers = self.runtime.routes().active_peers_at(now);
+        let route_entries = self
+            .runtime
+            .routes()
+            .snapshot_route_states_at(current_device.virtual_gateway, now);
+        build_peer_route_view(
+            current_device,
+            global_channel_type,
+            &peers,
+            &active_peers,
+            route_entries,
+            |peer| {
+                let peer_id = peer.identity();
+                self.runtime
+                    .data_plane
+                    .gateway_sessions
+                    .select_relay_endpoint_for_peer(Some(&peer_id), now)
+            },
+        )
+    }
+
     pub fn up_stream(&self) -> u64 {
         self.runtime.state.data_plane_stats.up_traffic_total()
     }
@@ -1151,6 +1192,114 @@ impl Drop for Sdl {
     }
 }
 
+fn build_peer_route_view(
+    current_device: CurrentDeviceInfo,
+    global_channel_type: crate::data_plane::use_channel_type::UseChannelType,
+    peers: &[PeerInfo],
+    active_peers: &[Ipv4Addr],
+    route_entries: Vec<(
+        Ipv4Addr,
+        Vec<RouteState>,
+        Option<crate::data_plane::route_table::DirectRouteSelection>,
+    )>,
+    relay_lookup: impl Fn(
+        &PeerInfo,
+    ) -> Option<crate::data_plane::gateway_session::SelectedRelayEndpoint>,
+) -> Vec<PeerRouteViewEntry> {
+    let peer_map: HashMap<Ipv4Addr, &PeerInfo> =
+        peers.iter().map(|peer| (peer.virtual_ip(), peer)).collect();
+    let mut by_peer: HashMap<
+        Ipv4Addr,
+        (
+            Vec<RouteState>,
+            Option<crate::data_plane::route_table::DirectRouteSelection>,
+        ),
+    > = HashMap::with_capacity(route_entries.len() + active_peers.len());
+    for (peer_ip, routes, selected) in route_entries {
+        if current_device.is_control_vip(&peer_ip) {
+            continue;
+        }
+        by_peer.insert(peer_ip, (routes, selected));
+    }
+
+    // Only authorized peers with existing routes OR active traffic qualify
+    // for a synthesized gateway-relay row (§5).
+    for &peer_ip in active_peers {
+        if current_device.is_control_vip(&peer_ip)
+            || current_device.is_gateway_vip(&peer_ip)
+            || !peer_map.contains_key(&peer_ip)
+        {
+            continue;
+        }
+        by_peer.entry(peer_ip).or_insert_with(|| (Vec::new(), None));
+    }
+
+    let mut out = Vec::with_capacity(by_peer.len());
+    for (peer_ip, (mut routes, selected_direct)) in by_peer {
+        if peer_ip == current_device.virtual_gateway {
+            for state in &mut routes {
+                state.active = false;
+                state.selection_reason = None;
+            }
+            out.push(PeerRouteViewEntry {
+                peer_ip,
+                routes,
+                active_relay: None,
+            });
+            continue;
+        }
+
+        let peer_info = peer_map.get(&peer_ip).copied();
+        let effective_channel = crate::data_plane::runtime::resolve_effective_channel_type(
+            global_channel_type,
+            peer_info.map(|p| p.preferred_channel_mode),
+        );
+        let decision = crate::data_plane::runtime::select_payload_path(
+            false,
+            effective_channel,
+            selected_direct.map(|sel| sel.route),
+        );
+        let mut active_relay = None;
+        match decision {
+            Some(crate::data_plane::runtime::PayloadPath::P2pUdp(_)) => {}
+            Some(crate::data_plane::runtime::PayloadPath::GatewayRelay) => {
+                for state in &mut routes {
+                    state.active = false;
+                    state.selection_reason = None;
+                }
+                if let Some(peer) = peer_info {
+                    if let Some(relay) = relay_lookup(peer) {
+                        if let Some(existing) = routes.iter_mut().find(|r| {
+                            r.kind == crate::data_plane::route_state::RouteKind::GatewayRelay
+                                && r.endpoint == relay.endpoint
+                        }) {
+                            existing.active = true;
+                            existing.selection_reason =
+                                Some(crate::data_plane::route_state::SelectionReason::GatewayRelay);
+                        } else {
+                            active_relay = Some(relay);
+                        }
+                    }
+                }
+            }
+            None => {
+                for state in &mut routes {
+                    state.active = false;
+                    state.selection_reason = None;
+                }
+            }
+        }
+
+        out.push(PeerRouteViewEntry {
+            peer_ip,
+            routes,
+            active_relay,
+        });
+    }
+    out.sort_by_key(|entry| entry.peer_ip);
+    out
+}
+
 fn is_peer_rendezvous_unreachable(
     control_online: bool,
     direct_path_count: usize,
@@ -1192,5 +1341,117 @@ mod tests {
             1,
             "no_reachable_gateway"
         ));
+    }
+
+    #[test]
+    fn route_view_handles_relay_fallback_p2p_only_forced_relay_and_idle_member_filtering() {
+        use super::build_peer_route_view;
+        use crate::core::PeerInfo;
+        use crate::data_plane::gateway_session::SelectedRelayEndpoint;
+        use crate::data_plane::route::Route;
+        use crate::data_plane::route_table::RouteTable;
+        use crate::data_plane::use_channel_type::UseChannelType;
+        use crate::handle::CurrentDeviceInfo;
+        use crate::proto::message::ChannelMode;
+        use crate::transport::{ConnectProtocol, TransportEndpoint};
+        use std::net::Ipv4Addr;
+        use std::time::{Duration, Instant};
+
+        let gw_vip = Ipv4Addr::new(10, 26, 0, 1);
+        let dev = CurrentDeviceInfo::new(
+            Ipv4Addr::new(10, 26, 0, 99),
+            Ipv4Addr::new(255, 255, 255, 0),
+            gw_vip,
+        );
+        let stale = Duration::from_secs(30);
+        let now = Instant::now();
+        let sample_relay = SelectedRelayEndpoint {
+            endpoint: TransportEndpoint::new(
+                ConnectProtocol::UDP,
+                "198.51.100.1:29901".parse().unwrap(),
+            ),
+            gateway_id: "gw-1".into(),
+            channel_name: "udp".into(),
+        };
+
+        let mk_peer = |idx: u8, mode: ChannelMode| {
+            PeerInfo::new(
+                Ipv4Addr::new(10, 26, 0, idx),
+                format!("peer-{idx}"),
+                0,
+                format!("dev-{idx}"),
+                vec![idx; 32],
+                vec![],
+                mode,
+                false,
+                false,
+                false,
+            )
+        };
+
+        // 50 idle peers with no routes must NOT produce synthesized relay rows.
+        let mut peers: Vec<PeerInfo> = (10u8..60u8)
+            .map(|idx| mk_peer(idx, ChannelMode::CHANNEL_MODE_AUTO))
+            .collect();
+        peers.push(mk_peer(2, ChannelMode::CHANNEL_MODE_AUTO));
+        peers.push(mk_peer(3, ChannelMode::CHANNEL_MODE_RELAY));
+
+        let table = RouteTable::new(UseChannelType::Auto, false);
+        table.activate_peer_at(&Ipv4Addr::new(10, 26, 0, 2), stale, now);
+        table.add_route_at(
+            Ipv4Addr::new(10, 26, 0, 3),
+            Route::new(
+                TransportEndpoint::new(ConnectProtocol::UDP, "192.168.1.3:29873".parse().unwrap()),
+                1,
+                5,
+            ),
+            now,
+        );
+
+        let view = build_peer_route_view(
+            dev,
+            table.use_channel_type(),
+            &peers,
+            &table.active_peers_at(stale, now),
+            table.snapshot_route_states_at(gw_vip, stale, now),
+            |_| Some(sample_relay.clone()),
+        );
+        assert_eq!(view.len(), 2);
+        assert_eq!(view[0].peer_ip, Ipv4Addr::new(10, 26, 0, 2));
+        assert!(view[0].routes.is_empty());
+        assert_eq!(view[0].active_relay, Some(sample_relay.clone()));
+        assert_eq!(view[1].peer_ip, Ipv4Addr::new(10, 26, 0, 3));
+        assert_eq!(view[1].routes.len(), 1);
+        assert!(!view[1].routes[0].active);
+        assert_eq!(view[1].active_relay, Some(sample_relay.clone()));
+
+        // Unavailable relay -> NO row marked Active.
+        let view_none = build_peer_route_view(
+            dev,
+            table.use_channel_type(),
+            &peers,
+            &table.active_peers_at(stale, now),
+            table.snapshot_route_states_at(gw_vip, stale, now),
+            |_| None,
+        );
+        for entry in &view_none {
+            assert!(entry.active_relay.is_none());
+            assert!(entry.routes.iter().all(|r| !r.active));
+        }
+
+        // Direct-only mode without direct route -> NO Active row.
+        let p2p_table = RouteTable::new(UseChannelType::P2p, false);
+        p2p_table.activate_peer_at(&Ipv4Addr::new(10, 26, 0, 2), stale, now);
+        let view_p2p = build_peer_route_view(
+            dev,
+            p2p_table.use_channel_type(),
+            &peers,
+            &p2p_table.active_peers_at(stale, now),
+            p2p_table.snapshot_route_states_at(gw_vip, stale, now),
+            |_| Some(sample_relay.clone()),
+        );
+        assert_eq!(view_p2p.len(), 1);
+        assert!(view_p2p[0].active_relay.is_none());
+        assert!(view_p2p[0].routes.is_empty());
     }
 }
