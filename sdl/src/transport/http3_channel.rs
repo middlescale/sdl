@@ -30,8 +30,8 @@ const CONTROL_HTTP3_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_HTTP3_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) enum Http3Command {
-    Send(Vec<u8>),
-    Close,
+    Send { config_rev: u64, data: Vec<u8> },
+    Close { config_rev: u64 },
 }
 
 enum Http3ReadEvent {
@@ -160,8 +160,10 @@ impl Http3Channel {
     }
 
     pub fn reset_connection(&self) {
-        self.config_rev.fetch_add(1, Ordering::SeqCst);
-        let _ = self.sender.try_send(Http3Command::Close);
+        let new_rev = self.config_rev.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self
+            .sender
+            .try_send(Http3Command::Close { config_rev: new_rev });
     }
 
     #[cfg(test)]
@@ -175,8 +177,12 @@ impl Http3Channel {
     }
 
     pub fn send_packet<B: AsRef<[u8]>>(&self, packet: &NetPacket<B>) -> io::Result<()> {
+        let config_rev = self.config_rev.load(Ordering::Acquire);
         self.sender
-            .try_send(Http3Command::Send(packet.buffer().to_vec()))
+            .try_send(Http3Command::Send {
+                config_rev,
+                data: packet.buffer().to_vec(),
+            })
             .map_err(|e| match e {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => {
                     io::Error::new(io::ErrorKind::WouldBlock, "control http3 queue full")
@@ -206,22 +212,42 @@ async fn run_http3_worker(
                 let Some(event) = maybe_event else {
                     continue;
                 };
-                handle_read_event(&mut active, event, &on_transport_error);
+                handle_read_event(&mut active, &config_rev, event, &on_transport_error);
             }
             maybe_command = receiver.recv() => {
                 let Some(command) = maybe_command else {
                     break;
                 };
                 match command {
-                    Http3Command::Close => {
-                        if let Some(connection) = active.take() {
-                            connection.close();
+                    Http3Command::Close {
+                        config_rev: close_rev,
+                    } => {
+                        if active
+                            .as_ref()
+                            .is_some_and(|conn| should_close_connection(conn.config_rev, close_rev))
+                        {
+                            if let Some(connection) = active.take() {
+                                connection.close();
+                            }
                         }
                     }
-                    Http3Command::Send(data) => {
+                    Http3Command::Send {
+                        config_rev: cmd_rev,
+                        data,
+                    } => {
+                        let Some(current_rev) = is_send_command_current(cmd_rev, &config_rev)
+                        else {
+                            log::debug!(
+                                "dropping stale queued control http3 packet rev={} (current={})",
+                                cmd_rev,
+                                config_rev.load(Ordering::Acquire)
+                            );
+                            continue;
+                        };
                         let addr = server_addr.load();
-                        let current_rev = config_rev.load(Ordering::Acquire);
-                        if active.as_ref().map(|conn| (conn.addr, conn.config_rev)) != Some((addr, current_rev)) {
+                        if active.as_ref().map(|conn| (conn.addr, conn.config_rev))
+                            != Some((addr, current_rev))
+                        {
                             if let Some(connection) = active.take() {
                                 connection.close();
                             }
@@ -254,13 +280,11 @@ async fn run_http3_worker(
                                 }
                                 Err(e) => {
                                     log::warn!("control http3 connect failed {}: {:?}", addr, e);
-                                    handle_send_failure(
+                                    invalidate_failed_revision(
                                         current_rev,
                                         &config_rev,
-                                        &mut receiver,
                                         &on_transport_error,
                                         format!("control http3 connect failed {}: {:?}", addr, e),
-                                        addr,
                                     );
                                     continue;
                                 }
@@ -281,15 +305,14 @@ async fn run_http3_worker(
                             // new HTTP/3 Control stream: Control tracks handshake nonce and
                             // registration state per stream, so replaying DNSQuery/ClientStatusInfo/
                             // RegistrationRequest on a fresh stream produces unregistered-session
-                            // or invalid-signature rejections. Report transport failure instead so
-                            // ControlSession resets and performs a clean handshake + registration.
-                            handle_send_failure(
+                            // or invalid-signature rejections. Atomically invalidate this revision
+                            // and report transport failure so stale queued commands are dropped by
+                            // revision filtering while ControlSession performs a clean handshake.
+                            invalidate_failed_revision(
                                 current_rev,
                                 &config_rev,
-                                &mut receiver,
                                 &on_transport_error,
                                 format!("control http3 send failed {}: {:?}", addr, e),
-                                addr,
                             );
                         }
                     }
@@ -388,8 +411,26 @@ fn spawn_h3_reader(
     })
 }
 
+fn handle_read_close_event<C>(
+    active: &mut Option<C>,
+    match_rev: impl FnOnce(&C) -> Option<u64>,
+    close_conn: impl FnOnce(C),
+    active_config_rev: &AtomicU64,
+    on_transport_error: &TransportErrorCallback,
+    reason: String,
+) -> bool {
+    let Some(failed_rev) = active.as_ref().and_then(match_rev) else {
+        return false;
+    };
+    if let Some(connection) = active.take() {
+        close_conn(connection);
+    }
+    invalidate_failed_revision(failed_rev, active_config_rev, on_transport_error, reason)
+}
+
 fn handle_read_event(
     active: &mut Option<ActiveConnection>,
+    active_config_rev: &AtomicU64,
     event: Http3ReadEvent,
     on_transport_error: &TransportErrorCallback,
 ) {
@@ -398,13 +439,14 @@ fn handle_read_event(
             connection_id,
             reason,
         } => {
-            if active.as_ref().map(|conn| conn.connection_id) != Some(connection_id) {
-                return;
-            }
-            if let Some(connection) = active.take() {
-                connection.close();
-            }
-            on_transport_error(reason);
+            handle_read_close_event(
+                active,
+                |conn| (conn.connection_id == connection_id).then_some(conn.config_rev),
+                ActiveConnection::close,
+                active_config_rev,
+                on_transport_error,
+                reason,
+            );
         }
     }
 }
@@ -428,6 +470,15 @@ async fn send_h3_data(
         .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("{e:?}")))
 }
 
+fn is_send_command_current(cmd_rev: u64, active_config_rev: &AtomicU64) -> Option<u64> {
+    let current_rev = active_config_rev.load(Ordering::Acquire);
+    (cmd_rev == current_rev).then_some(current_rev)
+}
+
+fn should_close_connection(active_rev: u64, close_rev: u64) -> bool {
+    active_rev < close_rev
+}
+
 fn is_connection_revision_current(
     expected_rev: u64,
     expected_addr: SocketAddr,
@@ -437,48 +488,30 @@ fn is_connection_revision_current(
     active_config_rev.load(Ordering::Acquire) == expected_rev && server_addr.load() == expected_addr
 }
 
-fn handle_send_failure(
+fn invalidate_failed_revision(
     expected_rev: u64,
     active_config_rev: &AtomicU64,
-    receiver: &mut Receiver<Http3Command>,
     on_transport_error: &TransportErrorCallback,
     reason: String,
-    addr: SocketAddr,
 ) -> bool {
-    if active_config_rev.load(Ordering::Acquire) != expected_rev {
+    // Atomically invalidate `expected_rev` on both read and write failures so
+    // any remaining queued commands from the failed connection are dropped via
+    // revision filtering—even if `on_transport_error` returns early without
+    // calling `reset_connection()`—while preserving newer commands enqueued
+    // after a concurrent `reset_connection()`.
+    if active_config_rev
+        .compare_exchange(
+            expected_rev,
+            expected_rev.wrapping_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
         return false;
     }
-    report_transport_failure(receiver, on_transport_error, reason, addr);
-    true
-}
-
-fn report_transport_failure(
-    receiver: &mut Receiver<Http3Command>,
-    on_transport_error: &TransportErrorCallback,
-    reason: String,
-    addr: SocketAddr,
-) {
-    let drained = drain_pending_commands(receiver);
-    if drained > 0 {
-        log::warn!(
-            "dropped {} queued control http3 packets after transport failure {}",
-            drained,
-            addr
-        );
-    }
     on_transport_error(reason);
-}
-
-fn drain_pending_commands(receiver: &mut Receiver<Http3Command>) -> usize {
-    let mut drained = 0usize;
-    loop {
-        match receiver.try_recv() {
-            Ok(Http3Command::Send(_)) => drained += 1,
-            Ok(Http3Command::Close) => {}
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return drained,
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return drained,
-        }
-    }
+    true
 }
 
 fn timeout_io_error(stage: &str, timeout: Duration) -> io::Error {
@@ -632,9 +665,11 @@ async fn read_h3_packets(
 #[cfg(test)]
 mod tests {
     use super::{
-        drain_pending_commands, handle_send_failure, is_connection_revision_current,
-        timeout_io_error, Http3Channel, Http3Command, TransportErrorCallback,
+        handle_read_close_event, invalidate_failed_revision, is_connection_revision_current,
+        is_send_command_current, should_close_connection, timeout_io_error, Http3Channel,
+        Http3Command, TransportErrorCallback,
     };
+    use crate::protocol::NetPacket;
     use crossbeam_utils::atomic::AtomicCell;
     use parking_lot::Mutex;
     use std::io;
@@ -642,7 +677,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::mpsc::channel;
 
     #[test]
     fn timeout_io_error_marks_timed_out_stage() {
@@ -654,25 +688,24 @@ mod tests {
     }
 
     #[test]
-    fn drain_pending_commands_clears_queued_packets() {
-        let (sender, mut receiver) = channel(4);
-        sender.try_send(Http3Command::Send(vec![1])).unwrap();
-        sender.try_send(Http3Command::Send(vec![2])).unwrap();
-        sender.try_send(Http3Command::Send(vec![3])).unwrap();
-
-        assert_eq!(drain_pending_commands(&mut receiver), 3);
-        assert_eq!(drain_pending_commands(&mut receiver), 0);
-    }
-
-    #[test]
-    fn reset_connection_bumps_revision_and_queues_close() {
+    fn reset_connection_bumps_revision_and_queues_close_with_new_rev() {
         let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let channel = Http3Channel::new(addr, "https://control.example.com/control").unwrap();
         let before = channel.config_rev.load(Ordering::Relaxed);
         channel.reset_connection();
         assert_eq!(channel.config_rev.load(Ordering::Relaxed), before + 1);
         let mut rx = channel.receiver.lock().take().expect("receiver");
-        assert!(matches!(rx.try_recv(), Ok(Http3Command::Close)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Http3Command::Close { config_rev }) if config_rev == before + 1
+        ));
+    }
+
+    #[test]
+    fn close_command_only_closes_older_connection_revisions() {
+        assert!(should_close_connection(3, 4));
+        assert!(!should_close_connection(4, 4));
+        assert!(!should_close_connection(5, 4));
     }
 
     #[test]
@@ -687,54 +720,123 @@ mod tests {
     }
 
     #[test]
-    fn send_failure_reports_transport_error_and_drains_stale_packets() {
-        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    fn send_failure_invalidates_revision_without_draining_newer_commands() {
         let rev = AtomicU64::new(3);
-        let (sender, mut receiver) = channel(4);
-        sender.try_send(Http3Command::Send(vec![1])).unwrap();
-        sender.try_send(Http3Command::Send(vec![2])).unwrap();
-
         let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let errors_cb = errors.clone();
         let cb: TransportErrorCallback = Arc::new(move |reason| {
             errors_cb.lock().push(reason);
         });
 
-        assert!(handle_send_failure(
+        assert!(invalidate_failed_revision(
             3,
             &rev,
-            &mut receiver,
             &cb,
             "control http3 send failed".to_string(),
-            addr,
         ));
         assert_eq!(errors.lock().len(), 1);
-        assert!(receiver.try_recv().is_err());
+        assert_eq!(rev.load(Ordering::Acquire), 4);
+        // Any remaining queued commands stamped with rev=3 are now filtered out.
+        assert_eq!(is_send_command_current(3, &rev), None);
+        // Commands stamped with rev=4 remain valid.
+        assert_eq!(is_send_command_current(4, &rev), Some(4));
     }
 
     #[test]
-    fn send_failure_on_superseded_revision_preserves_newer_commands_and_skips_error() {
-        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    fn send_failure_on_superseded_revision_does_not_bump_or_report_error() {
         let rev = AtomicU64::new(4);
-        let (sender, mut receiver) = channel(4);
-        sender.try_send(Http3Command::Send(vec![9])).unwrap();
-
         let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let errors_cb = errors.clone();
         let cb: TransportErrorCallback = Arc::new(move |reason| {
             errors_cb.lock().push(reason);
         });
 
-        assert!(!handle_send_failure(
+        assert!(!invalidate_failed_revision(
             3,
             &rev,
-            &mut receiver,
             &cb,
             "stale send failed".to_string(),
-            addr,
         ));
         assert!(errors.lock().is_empty());
-        assert!(matches!(receiver.try_recv(), Ok(Http3Command::Send(v)) if v == vec![9]));
+        assert_eq!(rev.load(Ordering::Acquire), 4);
+        assert_eq!(is_send_command_current(4, &rev), Some(4));
+    }
+
+    #[test]
+    fn read_failure_invalidates_revision_so_queued_commands_become_stale() {
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let channel = Http3Channel::new(addr, "https://control.example.com/control").unwrap();
+        let rev_arc = channel.config_rev_arc_for_test();
+        let mut rx = channel.take_receiver_for_test().expect("receiver");
+
+        // Enqueue a command on rev=0 (e.g. RegistrationRequest on an active stream).
+        let pkt = NetPacket::new0(16, vec![7u8; 16]).unwrap();
+        channel.send_packet(&pkt).unwrap();
+
+        // Simulate read-loop close while on_transport_error does NOT call reset_connection()
+        // (matching early-return branches in ControlSession::force_reconnect_without_callback).
+        let mut active: Option<(u64, u64)> = Some((10, 0));
+        let mut closed = false;
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let errors_cb = errors.clone();
+        let cb: TransportErrorCallback = Arc::new(move |reason| {
+            errors_cb.lock().push(reason);
+        });
+
+        assert!(handle_read_close_event(
+            &mut active,
+            |&(id, rev)| (id == 10).then_some(rev),
+            |_| closed = true,
+            &rev_arc,
+            &cb,
+            "control http3 read failed".to_string(),
+        ));
+        assert!(closed);
+        assert!(active.is_none());
+        assert_eq!(errors.lock().len(), 1);
+        assert_eq!(rev_arc.load(Ordering::Acquire), 1);
+
+        // The previously queued rev=0 command must now be filtered out as stale.
+        match rx.try_recv().expect("queued command") {
+            Http3Command::Send { config_rev, .. } => {
+                assert_eq!(config_rev, 0);
+                assert_eq!(is_send_command_current(config_rev, &rev_arc), None);
+            }
+            Http3Command::Close { .. } => panic!("expected Send command"),
+        }
+    }
+
+    #[test]
+    fn send_packet_stamps_config_rev_and_drops_stale_queued_commands_after_reset() {
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let channel = Http3Channel::new(addr, "https://control.example.com/control").unwrap();
+        let rev_arc = channel.config_rev_arc_for_test();
+        let mut rx = channel.take_receiver_for_test().expect("receiver");
+
+        let pkt1 = NetPacket::new0(16, vec![0u8; 16]).unwrap();
+        channel.send_packet(&pkt1).unwrap();
+        channel.reset_connection();
+        let pkt2 = NetPacket::new0(16, vec![1u8; 16]).unwrap();
+        channel.send_packet(&pkt2).unwrap();
+
+        match rx.try_recv().expect("first send") {
+            Http3Command::Send { config_rev, .. } => {
+                assert_eq!(config_rev, 0);
+                assert_eq!(is_send_command_current(config_rev, &rev_arc), None);
+            }
+            Http3Command::Close { .. } => panic!("expected queued Send before Close"),
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Http3Command::Close { config_rev: 1 })
+        ));
+        match rx.try_recv().expect("second send") {
+            Http3Command::Send { config_rev, .. } => {
+                assert_eq!(config_rev, 1);
+                assert_eq!(is_send_command_current(config_rev, &rev_arc), Some(1));
+            }
+            Http3Command::Close { .. } => panic!("expected post-reset Send after Close"),
+        }
     }
 
     #[test]
