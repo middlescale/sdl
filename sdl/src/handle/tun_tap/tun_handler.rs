@@ -201,12 +201,23 @@ pub(crate) fn handle(
                 let dns_client_port = udp_packet.source_port();
                 let dns_payload = udp_packet.payload().to_vec();
                 let profile = runtime.state.dns.profile.read().clone();
+                let now_ms = runtime.state.trusted_time.now_unix_ms();
+                let self_peer = runtime
+                    .state
+                    .manifest_authority
+                    .read()
+                    .active_self_dns_record(
+                        &runtime.config.device_id,
+                        &runtime.config.device_pub_key,
+                        now_ms,
+                    );
                 let decision = {
                     let guard = peer_table.read();
                     crate::net::dns::local::resolve_local_query(
                         udp_packet.payload(),
                         profile.as_ref(),
                         guard.devices(),
+                        self_peer.as_ref().map(|(name, ip)| (name.as_str(), *ip)),
                     )
                 };
                 if let LocalDnsResolution::Answered(dns_response_payload) = decision {
