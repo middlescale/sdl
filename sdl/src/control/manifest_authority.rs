@@ -410,6 +410,35 @@ impl ManifestAuthorityState {
         self.self_revoked
     }
 
+    /// Returns the authoritative `(name, virtual_ip)` of the local device from
+    /// the active verified `NetworkManifest`, matching `(self_device_id, self_pub_key)`
+    /// while both the manifest and the member authorization remain valid at `now_ms`.
+    pub(crate) fn active_self_dns_record(
+        &self,
+        self_device_id: &str,
+        self_pub_key: &[u8],
+        now_ms: i64,
+    ) -> Option<(String, Ipv4Addr)> {
+        if self.self_revoked {
+            return None;
+        }
+        let active = self.active.as_ref()?;
+        if active.expires_at_unix_ms <= now_ms {
+            return None;
+        }
+        let member = active.config.members.iter().find(|m| {
+            m.device_id == self_device_id && m.device_pub_key.as_slice() == self_pub_key
+        })?;
+        if member.authorized_until_unix_ms <= now_ms {
+            return None;
+        }
+        let vip = Ipv4Addr::from(member.virtual_ip);
+        if vip.is_unspecified() || member.name.trim().is_empty() {
+            return None;
+        }
+        Some((member.name.clone(), vip))
+    }
+
     #[allow(dead_code)]
     pub(crate) fn system_config_degraded(&self) -> Option<&str> {
         self.system_config_degraded.as_deref()
@@ -1602,6 +1631,122 @@ mod tests {
         assert_eq!(policy_rev, 9);
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].gateway_id, "gw-3m-ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_self_dns_record_tracks_verified_manifest_rename_and_revocation() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-ma-self-dns-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pin_path = dir.join(AUTHORITY_PIN_FILE_NAME);
+        let inst = [0x66u8; 16];
+        let now_ms = 1_760_000_000_000i64;
+
+        let mut st = ManifestAuthorityState::load_from_path(pin_path);
+        st.activate_for_instance("ctrl-dns", &inst).unwrap();
+        assert_eq!(st.active_self_dns_record("self-1", &[0x11; 32], now_ms), None);
+
+        let make_member = |id: &str, key_byte: u8, vip: Ipv4Addr, name: &str| {
+            let mut m = ManifestMember::new();
+            m.device_id = id.into();
+            m.device_pub_key = vec![key_byte; 32];
+            m.virtual_ip = u32::from(vip);
+            m.name = name.into();
+            m.authorized_until_unix_ms = now_ms + 3_600_000;
+            m
+        };
+
+        let make_staged = |rev: u64, members: Vec<ManifestMember>| {
+            let mut cfg = ManifestNetworkConfig::new();
+            cfg.virtual_gateway = u32::from(Ipv4Addr::new(10, 26, 0, 1));
+            cfg.virtual_netmask = u32::from(Ipv4Addr::new(255, 255, 255, 0));
+            cfg.members = members;
+            let mut m = crate::proto::message::NetworkManifest::new();
+            m.issuer = "ctrl-dns".into();
+            m.network_key = "sales.ms.net".into();
+            m.network_instance_id = inst.to_vec();
+            m.revision = rev;
+            m.issuance_seq = rev;
+            m.issued_at_unix_ms = now_ms;
+            m.expires_at_unix_ms = now_ms + 3_600_000;
+            m.config_payload = cfg.write_to_bytes().unwrap();
+            StagedShadowManifest {
+                manifest: m,
+                config: cfg,
+                wire: vec![1, 2, 3],
+                signed_payload: vec![],
+            }
+        };
+
+        // v1: self is named "desktop-linux".
+        let s1 = make_staged(
+            1,
+            vec![make_member(
+                "self-1",
+                0x11,
+                Ipv4Addr::new(10, 26, 0, 2),
+                "desktop-linux",
+            )],
+        );
+        assert!(matches!(
+            st.apply_verified_manifest(&s1, "self-1", &[0x11; 32], now_ms),
+            AuthorityApplyPlan::ApplyConfig { .. }
+        ));
+        assert_eq!(
+            st.active_self_dns_record("self-1", &[0x11; 32], now_ms),
+            Some(("desktop-linux".to_string(), Ipv4Addr::new(10, 26, 0, 2)))
+        );
+        // Once manifest or member authorization naturally expires, stop answering self DNS.
+        assert_eq!(
+            st.active_self_dns_record("self-1", &[0x11; 32], now_ms + 3_600_000),
+            None
+        );
+
+        // v2: self renamed to "desktop" with shorter member authorization; another device takes "desktop-linux".
+        let mut self_v2 = make_member("self-1", 0x11, Ipv4Addr::new(10, 26, 0, 2), "desktop");
+        self_v2.authorized_until_unix_ms = now_ms + 60_000;
+        let s2 = make_staged(
+            2,
+            vec![
+                self_v2,
+                make_member("peer-2", 0x22, Ipv4Addr::new(10, 26, 0, 9), "desktop-linux"),
+            ],
+        );
+        assert!(matches!(
+            st.apply_verified_manifest(&s2, "self-1", &[0x11; 32], now_ms),
+            AuthorityApplyPlan::ApplyConfig { .. }
+        ));
+        assert_eq!(
+            st.active_self_dns_record("self-1", &[0x11; 32], now_ms),
+            Some(("desktop".to_string(), Ipv4Addr::new(10, 26, 0, 2)))
+        );
+        // Member auth expires at now_ms + 60_000 even while manifest is valid until +3_600_000.
+        assert_eq!(
+            st.active_self_dns_record("self-1", &[0x11; 32], now_ms + 60_000),
+            None
+        );
+
+        // v3: self revoked -> no longer returns a local self DNS record.
+        let s3 = make_staged(
+            3,
+            vec![make_member(
+                "peer-2",
+                0x22,
+                Ipv4Addr::new(10, 26, 0, 9),
+                "desktop-linux",
+            )],
+        );
+        assert!(matches!(
+            st.apply_verified_manifest(&s3, "self-1", &[0x11; 32], now_ms),
+            AuthorityApplyPlan::SelfRevoked { .. }
+        ));
+        assert_eq!(st.active_self_dns_record("self-1", &[0x11; 32], now_ms), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
