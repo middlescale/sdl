@@ -318,10 +318,9 @@ pub fn command_list(sdl: &Sdl) -> Vec<DeviceItem> {
             .is_some_and(|next_hop| info.is_gateway_vip(&next_hop));
         let last_path = route_path_label(route.as_ref(), next_hop_is_gateway).unwrap_or_default();
         let (nat_traversal_type, rt) = device_path_label(route, next_hop_is_gateway, peer_active);
+        let reachability = sdl.peer_local_reachability(peer_virtual_ip);
         let status = if sdl.is_manifest_authority_enabled() {
-            sdl.peer_local_reachability_status(peer_virtual_ip)
-                .as_str()
-                .to_string()
+            reachability.status.as_str().to_string()
         } else if sdl.peer_rendezvous_unreachable(peer_virtual_ip) {
             "Unknown".to_string()
         } else {
@@ -355,6 +354,8 @@ pub fn command_list(sdl: &Sdl) -> Vec<DeviceItem> {
             last_relay_receive_unix_ms: relay_health.last_relay_receive_unix_ms,
             last_relay_probe_unix_ms: relay_health.last_probe_unix_ms,
             relay_probe_failures: relay_health.consecutive_probe_failures,
+            last_seen_age_secs: reachability.last_seen_age_secs,
+            last_seen_unix_ms: reachability.last_seen_unix_ms,
             status,
         };
         list.push(item);
