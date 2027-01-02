@@ -248,7 +248,53 @@ pub struct DeviceItem {
     pub last_relay_probe_unix_ms: i64,
     #[serde(default)]
     pub relay_probe_failures: u32,
+    #[serde(default)]
+    pub last_seen_age_secs: Option<u64>,
+    #[serde(default)]
+    pub last_seen_unix_ms: Option<i64>,
     pub status: String,
+}
+
+#[cfg(test)]
+mod device_item_tests {
+    use super::DeviceItem;
+
+    #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+    struct LegacyDeviceItem {
+        name: String,
+        virtual_ip: String,
+        status: String,
+    }
+
+    #[test]
+    fn device_item_last_seen_fields_are_backwards_compatible() {
+        let old_payload = r#"{
+            "name": "peer-a",
+            "virtual_ip": "10.26.0.2",
+            "nat_type": "Cone",
+            "public_ips": "",
+            "local_ip": "None",
+            "ipv6": "None",
+            "nat_traversal_type": "idle",
+            "rt": "",
+            "status": "Unknown"
+        }"#;
+        let parsed: DeviceItem =
+            serde_json::from_str(old_payload).expect("new CLI parses old DeviceItem");
+        assert_eq!(parsed.last_seen_age_secs, None);
+        assert_eq!(parsed.last_seen_unix_ms, None);
+
+        let new_item = DeviceItem {
+            last_seen_age_secs: Some(125),
+            last_seen_unix_ms: Some(1_798_800_000_000),
+            ..parsed
+        };
+        let encoded = serde_json::to_string(&new_item).expect("serialize new DeviceItem");
+        let legacy: LegacyDeviceItem =
+            serde_json::from_str(&encoded).expect("old CLI parses new DeviceItem");
+        assert_eq!(legacy.name, "peer-a");
+        assert_eq!(legacy.status, "Unknown");
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]

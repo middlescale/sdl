@@ -90,6 +90,7 @@ struct DeviceListUpdate {
 struct PeerIdentityPlan {
     active_identities: HashSet<crate::core::PeerIdentity>,
     reset_identities: HashSet<crate::core::PeerIdentity>,
+    rebound_vips: HashSet<Ipv4Addr>,
 }
 
 impl<Call: SdlCallback> ServerPacketHandler<Call> {

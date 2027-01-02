@@ -361,31 +361,85 @@ pub fn console_exit_node_list(mut list: Vec<ExitNodeItem>) {
     table::println_table(out_list)
 }
 
+fn device_status_sort_rank(status: &str) -> u8 {
+    match status {
+        "Online" => 0,
+        "Unknown" => 1,
+        "Offline" => 2,
+        _ => 3,
+    }
+}
+
+fn compare_virtual_ip(a: &str, b: &str) -> std::cmp::Ordering {
+    match (
+        a.parse::<std::net::Ipv4Addr>(),
+        b.parse::<std::net::Ipv4Addr>(),
+    ) {
+        (Ok(ip_a), Ok(ip_b)) => ip_a.cmp(&ip_b),
+        _ => a.cmp(b),
+    }
+}
+
+fn sort_device_list(list: &mut [DeviceItem]) {
+    list.sort_by(|t1, t2| {
+        let rank1 = device_status_sort_rank(&t1.status);
+        let rank2 = device_status_sort_rank(&t2.status);
+        if rank1 != rank2 {
+            return rank1.cmp(&rank2);
+        }
+        if t1.status != "Online" {
+            let age_ord = match (t1.last_seen_age_secs, t2.last_seen_age_secs) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            if age_ord != std::cmp::Ordering::Equal {
+                return age_ord;
+            }
+        }
+        compare_virtual_ip(&t1.virtual_ip, &t2.virtual_ip)
+    });
+}
+
+fn format_last_seen(age_secs: Option<u64>) -> String {
+    match age_secs {
+        None => "-".to_string(),
+        Some(s) if s < 5 => "just now".to_string(),
+        Some(s) if s < 60 => format!("{s}s ago"),
+        Some(s) if s < 3_600 => format!("{}m ago", s / 60),
+        Some(s) if s < 86_400 => format!("{}h ago", s / 3_600),
+        Some(s) => format!("{}d ago", s / 86_400),
+    }
+}
+
 pub fn console_device_list(mut list: Vec<DeviceItem>) {
     if list.is_empty() {
         println!("No other devices found");
         return;
     }
-    list.sort_by(|t1, t2| t1.virtual_ip.cmp(&t2.virtual_ip));
-    list.sort_by(|t1, t2| t1.status.cmp(&t2.status));
-    let mut out_list = Vec::with_capacity(list.len());
+    sort_device_list(&mut list);
+    let mut out_list = Vec::with_capacity(list.len() + 1);
     //表头
     out_list.push(vec![
         ("Name".to_string(), Style::new()),
         ("Virtual Ip".to_string(), Style::new()),
         ("Status".to_string(), Style::new()),
+        ("Last Seen".to_string(), Style::new()),
         ("P2P/Relay".to_string(), Style::new()),
         ("Rt".to_string(), Style::new()),
         ("Speed".to_string(), Style::new()),
     ]);
     for item in list {
         let name = item.name;
+        let last_seen = format_last_seen(item.last_seen_age_secs);
         if &item.status == "Online" {
             if item.nat_traversal_type == "idle" {
                 out_list.push(vec![
                     (name, Style::new().green()),
                     (item.virtual_ip, Style::new().green()),
                     (item.status, Style::new().green()),
+                    (last_seen, Style::new().green()),
                     (item.nat_traversal_type, Style::new().color256(102)),
                     (item.rt, Style::new().color256(102)),
                     (
@@ -398,6 +452,7 @@ pub fn console_device_list(mut list: Vec<DeviceItem>) {
                     (name, Style::new().green()),
                     (item.virtual_ip, Style::new().green()),
                     (item.status, Style::new().green()),
+                    (last_seen, Style::new().green()),
                     (item.nat_traversal_type, Style::new().green()),
                     (item.rt, Style::new().green()),
                     (
@@ -410,6 +465,7 @@ pub fn console_device_list(mut list: Vec<DeviceItem>) {
                     (name, Style::new().yellow()),
                     (item.virtual_ip, Style::new().yellow()),
                     (item.status, Style::new().yellow()),
+                    (last_seen, Style::new().yellow()),
                     (item.nat_traversal_type, Style::new().yellow()),
                     (item.rt, Style::new().yellow()),
                     (
@@ -423,6 +479,7 @@ pub fn console_device_list(mut list: Vec<DeviceItem>) {
                 (name, Style::new().color256(102)),
                 (item.virtual_ip, Style::new().color256(102)),
                 (item.status, Style::new().color256(102)),
+                (last_seen, Style::new().color256(102)),
                 ("".to_string(), Style::new().color256(102)),
                 ("".to_string(), Style::new().color256(102)),
                 ("".to_string(), Style::new().color256(102)),
@@ -437,14 +494,14 @@ pub fn console_device_list_all(mut list: Vec<DeviceItem>) {
         println!("No other devices found");
         return;
     }
-    list.sort_by(|t1, t2| t1.virtual_ip.cmp(&t2.virtual_ip));
-    list.sort_by(|t1, t2| t1.status.cmp(&t2.status));
-    let mut out_list = Vec::with_capacity(list.len());
+    sort_device_list(&mut list);
+    let mut out_list = Vec::with_capacity(list.len() + 1);
     //表头
     out_list.push(vec![
         ("Name".to_string(), Style::new()),
         ("Virtual Ip".to_string(), Style::new()),
         ("Status".to_string(), Style::new()),
+        ("Last Seen".to_string(), Style::new()),
         ("P2P/Relay".to_string(), Style::new()),
         ("Rt".to_string(), Style::new()),
         ("Speed".to_string(), Style::new()),
@@ -454,12 +511,14 @@ pub fn console_device_list_all(mut list: Vec<DeviceItem>) {
         ("IPv6".to_string(), Style::new()),
     ]);
     for item in list {
+        let last_seen = format_last_seen(item.last_seen_age_secs);
         if &item.status == "Online" {
             if item.nat_traversal_type == "idle" {
                 out_list.push(vec![
                     (item.name, Style::new().green()),
                     (item.virtual_ip, Style::new().green()),
                     (item.status, Style::new().green()),
+                    (last_seen, Style::new().green()),
                     (item.nat_traversal_type, Style::new().color256(102)),
                     (item.rt, Style::new().color256(102)),
                     (
@@ -476,6 +535,7 @@ pub fn console_device_list_all(mut list: Vec<DeviceItem>) {
                     (item.name, Style::new().green()),
                     (item.virtual_ip, Style::new().green()),
                     (item.status, Style::new().green()),
+                    (last_seen, Style::new().green()),
                     (item.nat_traversal_type, Style::new().green()),
                     (item.rt, Style::new().green()),
                     (
@@ -492,6 +552,7 @@ pub fn console_device_list_all(mut list: Vec<DeviceItem>) {
                     (item.name, Style::new().yellow()),
                     (item.virtual_ip, Style::new().yellow()),
                     (item.status, Style::new().yellow()),
+                    (last_seen, Style::new().yellow()),
                     (item.nat_traversal_type, Style::new().yellow()),
                     (item.rt, Style::new().yellow()),
                     (
@@ -509,6 +570,7 @@ pub fn console_device_list_all(mut list: Vec<DeviceItem>) {
                 (item.name, Style::new().color256(102)),
                 (item.virtual_ip, Style::new().color256(102)),
                 (item.status, Style::new().color256(102)),
+                (last_seen, Style::new().color256(102)),
                 ("".to_string(), Style::new().color256(102)),
                 ("".to_string(), Style::new().color256(102)),
                 ("".to_string(), Style::new().color256(102)),
@@ -675,6 +737,71 @@ mod tests {
                 "Clock status: untrusted",
                 "Clock offset: +0s",
                 "Clock source: system",
+            ]
+        );
+    }
+
+    #[test]
+    fn format_last_seen_covers_never_and_relative_units() {
+        assert_eq!(format_last_seen(None), "-");
+        assert_eq!(format_last_seen(Some(0)), "just now");
+        assert_eq!(format_last_seen(Some(4)), "just now");
+        assert_eq!(format_last_seen(Some(5)), "5s ago");
+        assert_eq!(format_last_seen(Some(59)), "59s ago");
+        assert_eq!(format_last_seen(Some(60)), "1m ago");
+        assert_eq!(format_last_seen(Some(3_599)), "59m ago");
+        assert_eq!(format_last_seen(Some(3_600)), "1h ago");
+        assert_eq!(format_last_seen(Some(86_399)), "23h ago");
+        assert_eq!(format_last_seen(Some(86_400)), "1d ago");
+        assert_eq!(format_last_seen(Some(259_200)), "3d ago");
+    }
+
+    #[test]
+    fn sort_device_list_orders_online_then_unknown_by_recency_then_offline() {
+        let mk = |name: &str, ip: &str, status: &str, age: Option<u64>| DeviceItem {
+            name: name.to_string(),
+            virtual_ip: ip.to_string(),
+            nat_type: String::new(),
+            public_ips: String::new(),
+            local_ip: String::new(),
+            ipv6: String::new(),
+            nat_traversal_type: String::new(),
+            last_path: String::new(),
+            rendezvous_status: String::new(),
+            rt: String::new(),
+            up_rate: 0,
+            down_rate: 0,
+            up_connection_speed: 0,
+            down_connection_speed: 0,
+            last_relay_receive_unix_ms: 0,
+            last_relay_probe_unix_ms: 0,
+            relay_probe_failures: 0,
+            last_seen_age_secs: age,
+            last_seen_unix_ms: None,
+            status: status.to_string(),
+        };
+
+        let mut list = vec![
+            mk("offline-never", "10.26.0.8", "Offline", None),
+            mk("unknown-never", "10.26.0.7", "Unknown", None),
+            mk("online-10", "10.26.0.10", "Online", Some(1)),
+            mk("unknown-old", "10.26.0.6", "Unknown", Some(600)),
+            mk("offline-recent", "10.26.0.5", "Offline", Some(120)),
+            mk("online-2", "10.26.0.2", "Online", Some(20)),
+            mk("unknown-recent", "10.26.0.4", "Unknown", Some(90)),
+        ];
+        sort_device_list(&mut list);
+        let names: Vec<&str> = list.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "online-2",
+                "online-10",
+                "unknown-recent",
+                "unknown-old",
+                "unknown-never",
+                "offline-recent",
+                "offline-never",
             ]
         );
     }

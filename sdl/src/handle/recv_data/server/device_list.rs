@@ -624,12 +624,6 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
                 self.notify_phase4_manifest_applied(staged, source);
                 // Phase 1B invariant: FIRST stop/clear removed or rebound peer sessions
                 // and routes, THEN apply local system config (TUN / DNS).
-                let allowed_vips: HashSet<Ipv4Addr> = peers.keys().copied().collect();
-                self.runtime
-                    .state
-                    .reachability
-                    .write()
-                    .retain_peers(&allowed_vips);
                 let ip_list: Vec<PeerInfo> = peers.values().cloned().collect();
                 let approved_exit_node_needs_dynamic = ip_list
                     .iter()
@@ -857,6 +851,13 @@ impl<Call: SdlCallback> ServerPacketHandler<Call> {
             .peers
             .crypto
             .clear_previous_ciphers_for(&identity_plan.reset_identities);
+        {
+            let mut reachability = self.runtime.state.reachability.write();
+            for vip in &identity_plan.rebound_vips {
+                reachability.remove_peer(*vip);
+            }
+            reachability.retain_peers(&active_vips);
+        }
         self.runtime.apply_selected_exit_node_route();
         self.callback.peer_client_list(
             ip_list
@@ -907,6 +908,7 @@ pub(in crate::handle::recv_data) mod tests {
         assert!(plan.active_identities.contains(&new_peer.identity()));
         assert!(!plan.active_identities.contains(&old_peer.identity()));
         assert!(plan.reset_identities.contains(&old_peer.identity()));
+        assert!(plan.rebound_vips.contains(&vip));
     }
 
     #[test]
@@ -919,6 +921,7 @@ pub(in crate::handle::recv_data) mod tests {
 
         assert!(plan.active_identities.contains(&peer.identity()));
         assert!(plan.reset_identities.contains(&peer.identity()));
+        assert!(!plan.rebound_vips.contains(&vip));
     }
 
     #[test]
@@ -2439,6 +2442,102 @@ pub(in crate::handle::recv_data) mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn set_device_info_list_clears_reachability_on_vip_rebind_and_removal_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "sdl-reachability-rebind-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let self_pub = vec![0x11u8; 32];
+        let handler = build_test_handler(
+            "dev-self",
+            self_pub,
+            &dir,
+            TestRegisterCallback {
+                allow_register: true,
+                register_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        );
+
+        let vip_rebound = Ipv4Addr::new(10, 26, 0, 4);
+        let vip_relay_toggle = Ipv4Addr::new(10, 26, 0, 5);
+        let vip_removed = Ipv4Addr::new(10, 26, 0, 6);
+
+        let peer_a_old = test_peer(vip_rebound, 1, ChannelMode::CHANNEL_MODE_AUTO);
+        let peer_a_new = test_peer(vip_rebound, 2, ChannelMode::CHANNEL_MODE_AUTO);
+        let peer_b_auto = test_peer(vip_relay_toggle, 3, ChannelMode::CHANNEL_MODE_AUTO);
+        let peer_b_relay = test_peer(vip_relay_toggle, 3, ChannelMode::CHANNEL_MODE_RELAY);
+        let peer_c = test_peer(vip_removed, 4, ChannelMode::CHANNEL_MODE_AUTO);
+
+        let t0 = crate::control::trusted_time::ContinuousInstant::from_millis_for_test(100_000);
+        {
+            let mut reachability = handler.runtime.state.reachability.write();
+            reachability.record_authenticated_rx(vip_rebound, t0);
+            reachability.record_authenticated_rx(vip_relay_toggle, t0);
+            reachability.record_authenticated_rx(vip_removed, t0);
+        }
+
+        let previous_peers = HashMap::from([
+            (vip_rebound, peer_a_old),
+            (vip_relay_toggle, peer_b_auto),
+            (vip_removed, peer_c),
+        ]);
+        handler.set_device_info_list(DeviceListUpdate {
+            previous_peers,
+            ip_list: vec![peer_a_new, peer_b_relay],
+        });
+
+        let reachability = handler.runtime.state.reachability.read();
+        let rebound_snap = reachability.snapshot(
+            vip_rebound,
+            crate::data_plane::use_channel_type::UseChannelType::Auto,
+            false,
+            t0,
+        );
+        assert_eq!(
+            rebound_snap.status,
+            crate::core::reachability::PeerReachabilityStatus::Unknown
+        );
+        assert_eq!(
+            rebound_snap.last_seen_age, None,
+            "rebound VIP must not inherit previous device's Last Seen"
+        );
+
+        let relay_snap = reachability.snapshot(
+            vip_relay_toggle,
+            crate::data_plane::use_channel_type::UseChannelType::Auto,
+            false,
+            t0,
+        );
+        assert_eq!(
+            relay_snap.status,
+            crate::core::reachability::PeerReachabilityStatus::Online
+        );
+        assert_eq!(
+            relay_snap.last_seen_age,
+            Some(std::time::Duration::ZERO),
+            "same identity toggling relay mode must preserve Last Seen"
+        );
+
+        let removed_snap = reachability.snapshot(
+            vip_removed,
+            crate::data_plane::use_channel_type::UseChannelType::Auto,
+            false,
+            t0,
+        );
+        assert_eq!(
+            removed_snap.status,
+            crate::core::reachability::PeerReachabilityStatus::Unknown
+        );
+        assert_eq!(removed_snap.last_seen_age, None);
+
+        drop(reachability);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 pub(super) fn plan_peer_identity_update(
@@ -2446,16 +2545,21 @@ pub(super) fn plan_peer_identity_update(
     ip_list: &[PeerInfo],
 ) -> PeerIdentityPlan {
     let active_identities: HashSet<_> = ip_list.iter().map(PeerInfo::identity).collect();
-    let current_by_vip: HashMap<Ipv4Addr, _> = ip_list
+    let current_by_vip: HashMap<Ipv4Addr, &PeerInfo> = ip_list
         .iter()
-        .map(|peer| (peer.virtual_ip, peer.identity()))
+        .map(|peer| (peer.virtual_ip, peer))
         .collect();
     let mut reset_identities = HashSet::new();
+    let mut rebound_vips = HashSet::new();
     for (vip, previous_peer) in previous_peers {
-        if let Some(next_identity) = current_by_vip.get(vip) {
+        if let Some(next_peer) = current_by_vip.get(vip) {
             let previous_identity = previous_peer.identity();
-            if &previous_identity != next_identity {
+            let next_identity = next_peer.identity();
+            if previous_identity != next_identity {
                 reset_identities.insert(previous_identity);
+                rebound_vips.insert(*vip);
+            } else if previous_peer.device_id != next_peer.device_id {
+                rebound_vips.insert(*vip);
             }
         }
     }
@@ -2467,5 +2571,6 @@ pub(super) fn plan_peer_identity_update(
     PeerIdentityPlan {
         active_identities,
         reset_identities,
+        rebound_vips,
     }
 }

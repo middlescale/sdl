@@ -155,7 +155,10 @@ impl ClientPacketHandler {
                     .state
                     .reachability
                     .write()
-                    .record_authenticated_rx(*peer_ip, std::time::Instant::now());
+                    .record_authenticated_rx(
+                        *peer_ip,
+                        crate::control::trusted_time::ContinuousInstant::now(),
+                    );
                 Ok(true)
             }
             Err(err) => {
@@ -515,7 +518,10 @@ impl ClientPacketHandler {
                                 .state
                                 .reachability
                                 .write()
-                                .record_authenticated_rx(est.peer_vip, now);
+                                .record_authenticated_rx(
+                                    est.peer_vip,
+                                    crate::control::trusted_time::ContinuousInstant::now(),
+                                );
                             if est.peer_manifest_revision > 0 || est.peer_manifest_issuance_seq > 0
                             {
                                 let supports_sync = (est.peer_capabilities

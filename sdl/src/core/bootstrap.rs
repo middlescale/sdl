@@ -354,7 +354,7 @@ impl Sdl {
                                             peer_vip,
                                             runtime.routes().use_channel_type(),
                                             false,
-                                            now,
+                                            crate::control::trusted_time::ContinuousInstant::now(),
                                         ) == crate::core::reachability::PeerReachabilityStatus::Online;
                                     if is_active {
                                         runtime.initiate_peer_handshake(peer_vip, false);
@@ -824,21 +824,50 @@ impl Sdl {
     }
 
     /// Pure read-only local three-state reachability (`Online | Offline | Unknown`)
+    /// plus sleep-inclusive `last_seen` diagnostics per Architecture §8.1.
+    /// Sends ZERO network packets.
+    pub fn peer_local_reachability(
+        &self,
+        ip: Ipv4Addr,
+    ) -> crate::core::reachability::PeerReachabilityView {
+        let local_gw_unavailable = matches!(
+            self.peer_rendezvous_status(ip),
+            "no_reachable_gateway" | "rendezvous_budget_exhausted"
+        );
+        let now_cont = crate::control::trusted_time::ContinuousInstant::now();
+        let snap = self.runtime.state.reachability.read().snapshot(
+            ip,
+            self.runtime.routes().use_channel_type(),
+            local_gw_unavailable,
+            now_cont,
+        );
+        let last_seen_age_secs = snap.last_seen_age.map(|d| d.as_secs());
+        let last_seen_unix_ms = snap.last_seen_age.and_then(|d| {
+            if self.runtime.state.trusted_time.is_clock_untrusted() {
+                return None;
+            }
+            let now_ms = self.runtime.state.trusted_time.now_unix_ms_at(
+                crate::control::trusted_time::raw_wall_clock_unix_ms(),
+                now_cont,
+            );
+            let age_ms = i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+            let ts = now_ms.saturating_sub(age_ms);
+            (ts > 0).then_some(ts)
+        });
+        crate::core::reachability::PeerReachabilityView {
+            status: snap.status,
+            last_seen_age_secs,
+            last_seen_unix_ms,
+        }
+    }
+
+    /// Pure read-only local three-state reachability (`Online | Offline | Unknown`)
     /// per Architecture §8.1. Sends ZERO network packets.
     pub fn peer_local_reachability_status(
         &self,
         ip: Ipv4Addr,
     ) -> crate::core::reachability::PeerReachabilityStatus {
-        let local_gw_unavailable = matches!(
-            self.peer_rendezvous_status(ip),
-            "no_reachable_gateway" | "rendezvous_budget_exhausted"
-        );
-        self.runtime.state.reachability.read().evaluate(
-            ip,
-            self.runtime.routes().use_channel_type(),
-            local_gw_unavailable,
-            std::time::Instant::now(),
-        )
+        self.peer_local_reachability(ip).status
     }
 
     pub fn control_sync_status_snapshot(
